@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v2.0.0] - 2026-11-29
 
 ### Added
 - **Precursors re-determined from MS1 for crosslink searches** (`crosslink.precursors`, **Precursors** on sage-gui's Crosslinking tab). The instrument records one precursor per MS2 scan, picked while it acquires; for heavy, highly charged crosslinked peptides that pick is often another isotope peak, another charge, or one of several ions isolated together. On two HEK293T BS3 runs (Cao et al. 2026, PXD071417), 30% of pLink 3's crosslink-spectrum matches used such a precursor. Three choices:
