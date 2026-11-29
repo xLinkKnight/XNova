@@ -43,7 +43,7 @@ use crate::mass::{Tolerance, NEUTRON, PROTON};
 use crate::modification::Modifications;
 use crate::peptide::Peptide;
 use crate::scoring::{ScoreType, Scorer};
-use crate::spectrum::{select_most_intense_peak, ProcessedSpectrum};
+use crate::spectrum::{select_most_intense_peak, Precursor, ProcessedSpectrum};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -222,6 +222,89 @@ pub fn pairable(a: u8, b: u8) -> bool {
     (a & SITE1 != 0 && b & SITE2 != 0) || (a & SITE2 != 0 && b & SITE1 != 0)
 }
 
+/// Where an amine wins a tie of scores between link sites (see
+/// [`CrosslinkSettings::favor_lysine`]): the link-site roles of the linker
+/// ends that favour amines, and of those, the ends that take the protein
+/// N-terminus
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AmineFavor {
+    roles: u8,
+    nterm: u8,
+}
+
+impl AmineFavor {
+    /// The ends of `settings`' linker that favour amines: none with
+    /// `favor_lysine` off, else each end that reacts with K and also with S,
+    /// T or Y, and with nothing else (an NHS ester). EDC's and DMTMM's amine
+    /// end has no S, T or Y to choose against; SDA's carbene end takes any
+    /// residue and favours none.
+    pub fn of(settings: &CrosslinkSettings) -> Self {
+        if !settings.favor_lysine {
+            return Self::default();
+        }
+        let amine = |spec: &str| {
+            let letters = spec.bytes().filter(u8::is_ascii_uppercase).collect::<Vec<_>>();
+            letters.contains(&b'K')
+                && letters.iter().any(|c| b"STY".contains(c))
+                && letters.iter().all(|c| b"KSTY".contains(c))
+        };
+        let mut favor = Self::default();
+        match settings.hetero_sites() {
+            None => {
+                if amine(&settings.residues) {
+                    favor.roles = SITE1 | SITE2;
+                    if settings.protein_nterm {
+                        favor.nterm = SITE1 | SITE2;
+                    }
+                }
+            }
+            Some((site1, site2)) => {
+                for (spec, role) in [(&site1, SITE1), (&site2, SITE2)] {
+                    if amine(spec) {
+                        favor.roles |= role;
+                        if spec.contains('[') {
+                            favor.nterm |= role;
+                        }
+                    }
+                }
+            }
+        }
+        favor
+    }
+
+    /// Does any end favour amines?
+    pub fn any(self) -> bool {
+        self.roles != 0
+    }
+
+    /// Is `site` of `peptide`, taking the linker end(s) of `role`, an amine
+    /// that end favours: a K, or the free protein N-terminus (residue 0 of a
+    /// protein N-terminal peptide) where that end takes it?
+    pub fn at(self, peptide: &Peptide, site: usize, role: u8) -> bool {
+        role & self.roles != 0
+            && (peptide.sequence.get(site) == Some(&b'K')
+                || (site == 0
+                    && role & self.nterm != 0
+                    && matches!(peptide.position, Position::Nterm | Position::Full)
+                    && peptide.nterm.is_none()))
+    }
+
+    /// Amine ends of a link from `site_a` of `a` to `site_b` of `b` (roles as
+    /// [`CrosslinkSettings::link_site_roles`] gives them), at the assignment
+    /// of the linker's two ends that has the most
+    pub fn ends(self, a: &Peptide, site_a: usize, roles_a: u8, b: &Peptide, site_b: usize, roles_b: u8) -> u8 {
+        if self.roles == 0 {
+            return 0;
+        }
+        [(SITE1, SITE2), (SITE2, SITE1)]
+            .into_iter()
+            .filter(|&(ra, rb)| roles_a & ra != 0 && roles_b & rb != 0)
+            .map(|(ra, rb)| self.at(a, site_a, ra) as u8 + self.at(b, site_b, rb) as u8)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 impl Reagent {
     pub fn mass(self) -> f32 {
         match self {
@@ -344,6 +427,44 @@ pub enum Backend {
     Auto,
 }
 
+/// The precursors each MS2 spectrum is searched at (`precursors`).
+///
+/// The instrument records one precursor per MS2 scan, picked while it
+/// acquires; for heavy, highly charged crosslinked peptides it is often
+/// another isotope peak, another charge, or one of several ions isolated
+/// together. The other two choices search more precursors per spectrum and
+/// keep its best match; the `precursor` column says which it explains.
+#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PrecursorSource {
+    /// The instrument's precursor only
+    Instrument,
+    /// The default: also those XNova finds in the spectrum's MS1 scans
+    /// ([`crate::precursor_finder`]), in Thermo `.raw` and mzML files. Bruker
+    /// `.d` files keep the instrument's precursor (on Pol II DSSO timsTOF runs
+    /// the finder gave 13% more crosslink-spectrum matches at 1% FDR but 5%
+    /// fewer unique crosslinks, for 45% more time and three times the
+    /// memory), and MGF files, which have no MS1 scans, too. In Bruker files a
+    /// precursor without a charge gets the charges its ion mobility allows.
+    #[default]
+    Ms1,
+    /// Also those listed in `precursor_lists` by another program, such as
+    /// PepPre or Bullseye ([`crate::precursor_list`])
+    File,
+}
+
+impl PrecursorSource {
+    pub const ALL: [PrecursorSource; 3] = [PrecursorSource::Instrument, PrecursorSource::Ms1, PrecursorSource::File];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            PrecursorSource::Instrument => "instrument",
+            PrecursorSource::Ms1 => "ms1",
+            PrecursorSource::File => "file",
+        }
+    }
+}
+
 /// Crosslinker chemistry and search settings (the `crosslink` block of the
 /// Sage JSON configuration)
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -384,6 +505,18 @@ pub struct CrosslinkSettings {
     /// by trypsin, so it can't be the C-terminal residue of an internal peptide.
     #[serde(default)]
     pub allow_cterm_residue: bool,
+    /// When a K (or the free protein N-terminus) and an S, T or Y explain a
+    /// spectrum equally well, link the K. NHS esters react mostly with
+    /// amines, and a spectrum without ions between the two residues cannot
+    /// tell them apart; without this the residue nearer the peptide's
+    /// N-terminus wins the tie. Only ties change, no score does, and only at
+    /// linker ends that react with K and S, T or Y and nothing else (see
+    /// [`AmineFavor`]). On two HEK293T BS3 runs searched with residues KSTY
+    /// and `min_linked_peaks` 0, a fifth of the CSMs at 1% FDR had such a
+    /// tie, and settling it on the K put 6 points more of pLink 3's CSMs
+    /// (searched with K only) at pLink's sites. On unless set to `false`.
+    #[serde(default = "default_true")]
+    pub favor_lysine: bool,
     /// Also search for loop-links (both ends of the linker on one peptide)
     #[serde(default = "default_true")]
     pub loop_links: bool,
@@ -456,6 +589,22 @@ pub struct CrosslinkSettings {
     /// strong peptide with a barely matched partner, passes as a crosslink.
     #[serde(default = "default_linked_peaks")]
     pub min_linked_peaks: u16,
+    /// The precursors each MS2 spectrum is searched at, see
+    /// [`PrecursorSource`]: `ms1` (the default: the instrument's, and the
+    /// isotope envelopes XNova finds inside the isolation window of its MS1
+    /// scans, as pParse does for pLink), `instrument` (its own only) or `file`
+    /// (the instrument's and those of `precursor_lists`). On two HEK293T BS3
+    /// runs, `ms1` found 25% more true crosslink-spectrum matches at 1% FDR
+    /// than `instrument`, and made the crosslink search 2.7 times as long.
+    #[serde(default)]
+    pub precursors: PrecursorSource,
+    /// `precursors` `file`: the lists, as files or folders (every `.tsv`,
+    /// `.csv`, `.txt` and `.ms2` file in a folder and its subfolders): PepPre's
+    /// `<run>.precursor.tsv`, Bullseye's `bullseye.pid.ms2`, or a table with
+    /// the columns `file`, `scan`, `mz` and `charge` (see
+    /// [`crate::precursor_list`])
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub precursor_lists: Vec<String>,
     /// SILAC label modifications (set from the database, not configured): a
     /// labelled residue is still free to react, unlike a modified one
     #[serde(skip)]
@@ -479,6 +628,7 @@ impl Default for CrosslinkSettings {
             site2: None,
             protein_nterm: true,
             allow_cterm_residue: false,
+            favor_lysine: true,
             loop_links: true,
             multivalent: None,
             candidates: default_candidates(),
@@ -493,6 +643,8 @@ impl Default for CrosslinkSettings {
             skip_linear_spectra: false,
             linear_spectrum_fdr: default_linear_protein_fdr(),
             min_linked_peaks: default_linked_peaks(),
+            precursors: PrecursorSource::Ms1,
+            precursor_lists: Vec::new(),
             labels: Vec::new(),
             gpu_device: None,
         }
@@ -519,6 +671,15 @@ impl CrosslinkSettings {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        match (self.precursors, self.precursor_lists.is_empty()) {
+            (PrecursorSource::File, true) => {
+                return Err("crosslink.precursors `file` needs `precursor_lists`: the lists' files or folders".into())
+            }
+            (PrecursorSource::Instrument | PrecursorSource::Ms1, false) => {
+                return Err("crosslink.precursor_lists are read only with `precursors` set to `file`".into())
+            }
+            _ => {}
+        }
         if self.reagent.is_some() && self.mass.is_some() {
             return Err(
                 "crosslink: set either `reagent`, or a custom `mass` (+ `cleavable`), not both"
@@ -935,6 +1096,10 @@ pub struct CrosslinkMatch {
     /// the matches a spectrum keeps
     pub overlap: Overlap,
     pub charge: u8,
+    /// Which of its spectrum's precursors the match explains: 0 the
+    /// instrument's, 1 and up those found in its MS1 scans or listed for it
+    /// (`precursors`)
+    pub precursor: u8,
     pub rt: f32,
     pub expmass: f32,
     pub calcmass: f32,
@@ -1217,6 +1382,8 @@ const SPECTRA_PER_KERNEL_CALL: usize = 2048;
 
 /// A precursor hypothesis of the chain-reflection search
 struct Hypothesis {
+    /// which of the spectrum's precursors (see [`CrosslinkMatch::precursor`])
+    precursor: u8,
     charge: u8,
     /// the precursor's neutral mass at this charge
     mass: f32,
@@ -1248,6 +1415,8 @@ pub struct CrosslinkScorer<'a, 'db> {
     pub settings: &'a CrosslinkSettings,
     /// Chain-scoring kernel for the `reflect`/`gpu` backends (non-cleavable only)
     pub kernel: Option<&'a dyn ChainKernel>,
+    /// The linker ends where an amine wins a tie of scores (`favor_lysine`)
+    pub(crate) amine_favor: AmineFavor,
 }
 
 impl<'a, 'db> CrosslinkScorer<'a, 'db> {
@@ -1256,6 +1425,7 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
             scorer,
             settings,
             kernel: None,
+            amine_favor: AmineFavor::of(settings),
         }
     }
 
@@ -1352,25 +1522,34 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
         let ta = tallies(a, b, sites_a);
         let tb = tallies(b, a, sites_b);
 
-        let mut best: Option<PairEval> = None;
+        // on equal scores, the combination with more amine ends (`favor_lysine`)
+        let favor = self.amine_favor;
+        let mut best: Option<(u8, PairEval)> = None;
         for &(site_a, roles_a, tally_a) in &ta {
             for &(site_b, roles_b, tally_b) in &tb {
                 if !pairable(roles_a, roles_b) {
                     continue;
                 }
                 let score = tally_a.combine(&tally_b).score(self.scorer.score_type);
-                if best.as_ref().map_or(true, |x| score > x.score) {
-                    best = Some(PairEval {
-                        score,
-                        site_a,
-                        site_b,
-                        tally_a,
-                        tally_b,
-                    });
+                let amines = favor.ends(a, site_a, roles_a, b, site_b, roles_b);
+                if best
+                    .as_ref()
+                    .is_none_or(|(n, e)| score > e.score || (score == e.score && amines > *n))
+                {
+                    best = Some((
+                        amines,
+                        PairEval {
+                            score,
+                            site_a,
+                            site_b,
+                            tally_a,
+                            tally_b,
+                        },
+                    ));
                 }
             }
         }
-        best
+        best.map(|(_, eval)| eval)
     }
 
     /// Best pair of link sites for a loop-link on a single peptide
@@ -1382,7 +1561,10 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
         max_fragment_charge: u8,
     ) -> Option<(f64, usize, usize, Tally)> {
         let db = self.scorer.db;
+        // on equal scores, the pair of sites with more amine ends (`favor_lysine`)
+        let favor = self.amine_favor;
         let mut best: Option<(f64, usize, usize, Tally)> = None;
+        let mut best_amines = 0u8;
         for (x, &(first, roles_first)) in sites.iter().enumerate() {
             for &(second, roles_second) in &sites[x + 1..] {
                 if !pairable(roles_first, roles_second) {
@@ -1403,8 +1585,10 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                     continue;
                 }
                 let score = tally.score(self.scorer.score_type);
-                if best.as_ref().map_or(true, |x| score > x.0) {
+                let amines = favor.ends(a, first, roles_first, a, second, roles_second);
+                if best.as_ref().is_none_or(|b| score > b.0 || (score == b.0 && amines > best_amines)) {
                     best = Some((score, first, second, tally));
+                    best_amines = amines;
                 }
             }
         }
@@ -1491,6 +1675,45 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
             .collect()
     }
 
+    /// A spectrum's precursor hypotheses before isotope errors, as
+    /// The charges `precursor` is searched at, each with its neutral mass and
+    /// the isotope errors to try (lowest, highest): its recorded charge, else
+    /// every charge of `precursor_charge` its ion mobility allows
+    /// (`allowed_charges`, Bruker files; not with `precursors` `instrument`)
+    pub(crate) fn precursor_hypotheses(&self, precursor: &Precursor) -> Vec<(f32, u8, i8, i8)> {
+        let sc = self.scorer;
+        let corrected = self.settings.precursors != PrecursorSource::Instrument;
+        // Sage operates on masses without protons; [M] instead of [MH+]
+        let mz = precursor.mz - PROTON;
+        let charges: Vec<u8> = match precursor.charge {
+            Some(z) if !sc.override_precursor_charge => vec![z],
+            _ => (sc.min_precursor_charge..=sc.max_precursor_charge)
+                .filter(|&z| !corrected || precursor.allowed_charges.map_or(true, |m| z < 32 && m & (1 << z) != 0))
+                .collect(),
+        };
+        charges
+            .into_iter()
+            .map(|charge| (mz * charge as f32, charge, sc.min_isotope_err, sc.max_isotope_err))
+            .collect()
+    }
+
+    /// Every precursor's hypotheses ([`Self::precursor_hypotheses`]): each of
+    /// its precursors (the instrument's first, then any found in its MS1 scans
+    /// or listed for it) as (precursor index, mass, charge, lowest and highest
+    /// isotope error). A precursor the same as one before it at a charge adds
+    /// nothing.
+    fn precursor_charges(&self, query: &ProcessedSpectrum) -> Vec<(u8, f32, u8, i8, i8)> {
+        let mut out: Vec<(u8, f32, u8, i8, i8)> = Vec::new();
+        for (index, precursor) in query.precursors.iter().enumerate().take(u8::MAX as usize) {
+            for (mass, charge, lo, hi) in self.precursor_hypotheses(precursor) {
+                if !out.iter().any(|&(_, m, z, _, _)| z == charge && (m - mass).abs() <= 1e-6 * mass) {
+                    out.push((index as u8, mass, charge, lo, hi));
+                }
+            }
+        }
+        out
+    }
+
     fn score_spectrum(&self, query: &ProcessedSpectrum) -> Vec<CrosslinkMatch> {
         let sc = self.scorer;
         let cfg = self.settings;
@@ -1502,32 +1725,22 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
         if let Some(kernel) = self.kernel {
             return self.score_reflect(query, kernel);
         }
-        let Some(precursor) = query.precursors.first() else {
-            return Vec::new();
-        };
-        if db.peptides.is_empty() {
+        let hypotheses = self.precursor_charges(query);
+        if hypotheses.is_empty() || db.peptides.is_empty() {
             return Vec::new();
         }
         let min_peptide_mass = db.peptides[0].monoisotopic;
         let linker_mass = cfg.linker_mass();
-        // Sage operates on masses without protons; [M] instead of [MH+]
-        let mz = precursor.mz - PROTON;
-
-        let charges: Vec<u8> = match precursor.charge {
-            Some(z) if !sc.override_precursor_charge => vec![z],
-            _ => (sc.min_precursor_charge..=sc.max_precursor_charge).collect(),
-        };
 
         let mut found: Vec<CrosslinkMatch> = Vec::new();
         let mut pairs_scored = 0u32;
 
-        for charge in charges {
-            let mass = mz * charge as f32;
+        for (precursor, mass, charge, iso_lo, iso_hi) in hypotheses {
             let max_fc = frag_charge_bound(sc.max_fragment_charge, charge);
 
             let largest = sc
                 .precursor_tol
-                .bounds(mass - sc.min_isotope_err as f32 * NEUTRON)
+                .bounds(mass - iso_lo as f32 * NEUTRON)
                 .1;
             let seed_limit = if cfg.loop_links && !db.two_databases() {
                 largest - linker_mass
@@ -1546,7 +1759,7 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                     continue;
                 }
 
-                for iso in sc.min_isotope_err..=sc.max_isotope_err {
+                for iso in iso_lo..=iso_hi {
                     let m = mass - iso as f32 * NEUTRON;
                     let (lo, hi) = sc.precursor_tol.bounds(m);
 
@@ -1575,6 +1788,7 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                                 beta_site: second as u16,
                                 intra_protein: true,
                                 charge,
+                                precursor,
                                 rt: query.scan_start_time,
                                 expmass: mass,
                                 calcmass: loop_mass,
@@ -1662,6 +1876,7 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                             beta_site: b_site as u16,
                             intra_protein: a.proteins.iter().any(|p| b.proteins.contains(p)),
                             charge,
+                            precursor,
                             rt: query.scan_start_time,
                             expmass: mass,
                             calcmass: calc,
@@ -1756,20 +1971,14 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
     fn reflect_hypotheses(&self, query: &ProcessedSpectrum) -> Option<Vec<Hypothesis>> {
         let sc = self.scorer;
         let cfg = self.settings;
-        let precursor = query.precursors.first()?;
-        if sc.db.peptides.is_empty() {
+        let hypotheses = self.precursor_charges(query);
+        if hypotheses.is_empty() || sc.db.peptides.is_empty() {
             return None;
         }
-        let mz = precursor.mz - PROTON;
-        let charges: Vec<u8> = match precursor.charge {
-            Some(z) if !sc.override_precursor_charge => vec![z],
-            _ => (sc.min_precursor_charge..=sc.max_precursor_charge).collect(),
-        };
         let mut out = Vec::new();
-        for charge in charges {
-            let mass = mz * charge as f32;
+        for (precursor, mass, charge, iso_lo, iso_hi) in hypotheses {
             let max_fc = frag_charge_bound(sc.max_fragment_charge, charge);
-            for iso in sc.min_isotope_err..=sc.max_isotope_err {
+            for iso in iso_lo..=iso_hi {
                 let m = mass - iso as f32 * NEUTRON;
                 let (lo, hi) = sc.precursor_tol.bounds(m);
                 let params = KernelParams {
@@ -1780,7 +1989,7 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                     min_matched: cfg.min_chain_peaks,
                     max_survivors: cfg.chain_survivors,
                 };
-                out.push(Hypothesis { charge, mass, iso, lo, hi, max_fc, params });
+                out.push(Hypothesis { precursor, charge, mass, iso, lo, hi, max_fc, params });
             }
         }
         Some(out)
@@ -1803,7 +2012,7 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
         let mut seen: HashSet<(u32, u32)> = HashSet::new();
 
         for (h, survivors) in hypotheses.iter().zip(survivors) {
-            let &Hypothesis { charge, mass, iso, lo, hi, max_fc, .. } = h;
+            let &Hypothesis { precursor, charge, mass, iso, lo, hi, max_fc, .. } = h;
             {
                 // ---- loop-links: one peptide + linker explains the precursor
                 if cfg.loop_links && !db.two_databases() {
@@ -1834,6 +2043,7 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                                 beta_site: second as u16,
                                 intra_protein: true,
                                 charge,
+                                precursor,
                                 rt: query.scan_start_time,
                                 expmass: mass,
                                 calcmass: calc,
@@ -1881,7 +2091,8 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                     }
                     pairs_scored += 1;
                     if let Some(eval) = self.score_pair(query, a, b, &sites_a, &sites_b, max_fc) {
-                        found.push(self.inter_match(query, PeptideIx(ix_a), PeptideIx(ix_b), &eval, charge, mass, iso));
+                        let m = self.inter_match(query, PeptideIx(ix_a), PeptideIx(ix_b), &eval, charge, mass, iso);
+                        found.push(CrosslinkMatch { precursor, ..m });
                     }
                 }
             }
@@ -2082,7 +2293,9 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
             return [None, None];
         }
         let all_stubs = arm.all();
-        let mut best: [Option<(usize, Tally, f64)>; 2] = [None, None];
+        // per end: site, tally, score, and whether the site is an amine that
+        // end favours (it wins a tie of scores, `favor_lysine`)
+        let mut best: [Option<(usize, Tally, f64, bool)>; 2] = [None, None];
         for &(site, roles) in &sites {
             let with_stub = |shift: f32| {
                 chain_ions(
@@ -2114,12 +2327,16 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
             }
             let score = tally.score(self.scorer.score_type);
             for (end, role) in [SITE1, SITE2].into_iter().enumerate() {
-                if roles & role != 0 && best[end].as_ref().map_or(true, |b| score > b.2) {
-                    best[end] = Some((site, tally, score));
+                if roles & role == 0 {
+                    continue;
+                }
+                let amine = self.amine_favor.at(peptide, site, role);
+                if best[end].as_ref().is_none_or(|b| score > b.2 || (score == b.2 && amine && !b.3)) {
+                    best[end] = Some((site, tally, score, amine));
                 }
             }
         }
-        best.map(|b| b.map(|(site, tally, _)| (site, tally)))
+        best.map(|b| b.map(|(site, tally, _, _)| (site, tally)))
     }
 
     /// Best pair of link sites for a loop-link of an MS-cleavable linker on one
@@ -2138,11 +2355,14 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
         let sites = self.settings.link_site_roles(peptide);
         let arms = stubs.arms();
         let mut best: Option<(f64, usize, usize, Tally, u16)> = None;
+        // on equal scores, the pair of sites with more amine ends (`favor_lysine`)
+        let mut best_amines = 0u8;
         for (x, &(first, roles_first)) in sites.iter().enumerate() {
             for &(second, roles_second) in &sites[x + 1..] {
                 if !pairable(roles_first, roles_second) {
                     continue;
                 }
+                let amines = self.amine_favor.ends(peptide, first, roles_first, peptide, second, roles_second);
                 for (arm_first, arm_second) in stubs.arm_pairs() {
                     let (all, ring) = cleaved_loop_ions(
                         peptide,
@@ -2163,8 +2383,9 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                         continue;
                     }
                     let score = tally.score(self.scorer.score_type);
-                    if best.as_ref().is_none_or(|b| score > b.0) {
+                    if best.as_ref().is_none_or(|b| score > b.0 || (score == b.0 && amines > best_amines)) {
                         best = Some((score, first, second, tally, ring_matched));
+                        best_amines = amines;
                     }
                 }
             }
@@ -2200,21 +2421,13 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
         let Some(stubs) = cfg.stubs() else {
             return Vec::new();
         };
-        let Some(precursor) = query.precursors.first() else {
-            return Vec::new();
-        };
-        if db.peptides.is_empty() {
+        let hypotheses = self.precursor_charges(query);
+        if hypotheses.is_empty() || db.peptides.is_empty() {
             return Vec::new();
         }
         let min_peptide_mass = db.peptides[0].monoisotopic;
         let arms = stubs.arms();
         let linker = cfg.linker_mass();
-        let mz = precursor.mz - PROTON;
-
-        let charges: Vec<u8> = match precursor.charge {
-            Some(z) if !sc.override_precursor_charge => vec![z],
-            _ => (sc.min_precursor_charge..=sc.max_precursor_charge).collect(),
-        };
 
         let mut found: Vec<CrosslinkMatch> = Vec::new();
         let mut pairs_scored = 0u32;
@@ -2223,8 +2436,7 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
         // Homobifunctional: both ends are alike, so one entry per peptide suffices
         let ends = if cfg.is_heterobifunctional() { 2 } else { 1 };
 
-        for charge in charges {
-            let mass = mz * charge as f32;
+        for (precursor, mass, charge, iso_lo, iso_hi) in hypotheses {
             let max_fc = frag_charge_bound(sc.max_fragment_charge, charge);
             // Stub-peptide ions are charge-reduced precursors
             let peaks = neutral_candidates(query, charge.saturating_sub(1).max(1));
@@ -2237,7 +2449,7 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
             // each peptide pair once per precursor charge: the best-scoring way round
             let mut seen: HashMap<(u32, u32), usize> = HashMap::new();
             let mut loops_seen: HashSet<usize> = HashSet::new();
-            for iso in sc.min_isotope_err..=sc.max_isotope_err {
+            for iso in iso_lo..=iso_hi {
                 let m = mass - iso as f32 * NEUTRON;
                 // the calculated masses this precursor accepts
                 let (plo, phi) = sc.precursor_tol.bounds(m);
@@ -2276,6 +2488,7 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                             beta_site: second as u16,
                             intra_protein: true,
                             charge,
+                            precursor,
                             rt: query.scan_start_time,
                             expmass: mass,
                             calcmass: calc,
@@ -2413,6 +2626,7 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                             beta_site: s_b as u16,
                             intra_protein: pa.proteins.iter().any(|p| pb.proteins.contains(p)),
                             charge,
+                            precursor,
                             rt: query.scan_start_time,
                             expmass: mass,
                             calcmass: calc,
@@ -3226,6 +3440,160 @@ mod test {
             pair_set(&db, &hits[0]),
             vec![("GLEKVSTAAMQR".to_string(), 3), ("TDYHFPNEWKLIR".to_string(), 7)]
         );
+    }
+
+    #[test]
+    fn precursors_without_a_charge_try_their_mobility_charges() {
+        let db = database(distractors(20));
+        let sc = scorer(&db); // charges 2 to 4, isotope errors 0
+        let cfg = CrosslinkSettings::default();
+        let xl = CrosslinkScorer::new(&sc, &cfg);
+        // a Bruker precursor without a charge, whose mobility allows 3+ and 4+
+        let charge_less = Precursor { mz: 1000.0, allowed_charges: Some((1 << 3) | (1 << 4)), ..Default::default() };
+        let got: Vec<(u8, i8, i8)> = xl.precursor_hypotheses(&charge_less).iter().map(|&(_, z, lo, hi)| (z, lo, hi)).collect();
+        assert_eq!(got, vec![(3, 0, 0), (4, 0, 0)]);
+        // `instrument`: every charge
+        let off = CrosslinkSettings { precursors: PrecursorSource::Instrument, ..Default::default() };
+        let got: Vec<(u8, i8, i8)> = CrosslinkScorer::new(&sc, &off).precursor_hypotheses(&charge_less).iter().map(|&(_, z, lo, hi)| (z, lo, hi)).collect();
+        assert_eq!(got, vec![(2, 0, 0), (3, 0, 0), (4, 0, 0)]);
+        // a recorded charge and a monoisotopic m/z: as before
+        let mono = Precursor { mz: 1000.0, charge: Some(3), ..Default::default() };
+        assert_eq!(xl.precursor_hypotheses(&mono).iter().map(|&(_, z, lo, hi)| (z, lo, hi)).collect::<Vec<_>>(), vec![(3, 0, 0)]);
+        assert!(((xl.precursor_hypotheses(&mono)[0].0) - (1000.0 - PROTON) * 3.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn precursor_settings_are_checked() {
+        let parse = |json: &str| serde_json::from_str::<CrosslinkSettings>(json);
+        assert_eq!(CrosslinkSettings::default().precursors, PrecursorSource::Ms1, "the MS1 finder is on by default");
+        assert_eq!(parse("{}").unwrap().precursors, PrecursorSource::Ms1);
+        assert_eq!(parse(r#"{"precursors": "instrument"}"#).unwrap().precursors, PrecursorSource::Instrument);
+        assert!(parse(r#"{"precursors": "file", "precursor_lists": ["lists"]}"#).unwrap().validate().is_ok());
+        assert!(parse(r#"{"precursors": "file"}"#).unwrap().validate().unwrap_err().contains("precursor_lists"));
+        assert!(parse(r#"{"precursor_lists": ["lists"]}"#).unwrap().validate().is_err(), "lists without `file`");
+        assert!(parse(r#"{"precursors": "pparse"}"#).is_err());
+        for p in PrecursorSource::ALL {
+            assert_eq!(serde_json::to_value(p).unwrap(), serde_json::json!(p.key()));
+        }
+    }
+
+    #[test]
+    fn amine_favor_takes_the_nhs_ester_ends() {
+        let ksty = CrosslinkSettings { residues: "KSTY".into(), ..Default::default() };
+        let favor = AmineFavor::of(&ksty);
+        assert!(favor.any());
+        // a K, and the free protein N-terminus at residue 0 (an S here)
+        let nterm = peptide("SAKTR", "P", Position::Nterm);
+        assert!(favor.at(&nterm, 2, SITE1 | SITE2));
+        assert!(favor.at(&nterm, 0, SITE1 | SITE2));
+        assert!(!favor.at(&nterm, 3, SITE1 | SITE2));
+        // inside the protein, residue 0 is only an S; so it is without protein N-termini
+        let inner = peptide("SAKTR", "P", Position::Internal);
+        assert!(!favor.at(&inner, 0, SITE1 | SITE2));
+        let no_nterm = CrosslinkSettings { protein_nterm: false, ..ksty.clone() };
+        assert!(!AmineFavor::of(&no_nterm).at(&nterm, 0, SITE1 | SITE2));
+        assert_eq!(favor.ends(&nterm, 2, SITE1 | SITE2, &inner, 3, SITE1 | SITE2), 1);
+        assert_eq!(favor.ends(&nterm, 0, SITE1 | SITE2, &inner, 2, SITE1 | SITE2), 2);
+        // nothing to choose between (K only; EDC's amine end), or off
+        for cfg in [
+            CrosslinkSettings::default(),
+            CrosslinkSettings { reagent: Some(Reagent::Edc), ..Default::default() },
+            CrosslinkSettings { favor_lysine: false, ..ksty.clone() },
+        ] {
+            assert!(!AmineFavor::of(&cfg).any(), "{cfg:?}");
+        }
+        // SDA: the NHS ester end (site 1), not the carbene (site 2)
+        let sda = AmineFavor::of(&CrosslinkSettings { reagent: Some(Reagent::Sda), ..Default::default() });
+        assert!(sda.at(&inner, 2, SITE1) && !sda.at(&inner, 2, SITE2));
+        // a K that may take either end, linked to an L (carbene only), takes the NHS ester
+        let other = peptide("LAGR", "P2", Position::Internal);
+        assert_eq!(sda.ends(&inner, 2, SITE1 | SITE2, &other, 0, SITE2), 1);
+        assert_eq!(sda.ends(&inner, 3, SITE1 | SITE2, &other, 0, SITE2), 0);
+    }
+
+    /// `ions` without those that differ between `other` (value by value)
+    fn common_ions(ions: Vec<(Kind, f32)>, other: &[(Kind, f32)]) -> Vec<(Kind, f32)> {
+        ions.into_iter().filter(|x| other.contains(x)).collect()
+    }
+
+    #[test]
+    fn a_tie_between_link_sites_goes_to_the_lysine() {
+        // S3 and K4 side by side: only the ions between them tell them apart,
+        // and the spectrum has none of those
+        let a = peptide("GLESKVTAAMQR", "PROT_A", Position::Internal);
+        let b = peptide("TDYHFPNEWKLIR", "PROT_B", Position::Internal);
+        let mut targets = distractors(400);
+        targets.push(a.clone());
+        targets.push(b.clone());
+        let db = database(targets);
+        let sc = scorer(&db);
+        let kinds = [Kind::B, Kind::Y];
+        let at = |site: usize| chain_ions(&a, &db.modifications, &kinds, Link::Single { site, shift: b.monoisotopic + DSS });
+        let mut ions = common_ions(at(4), &at(3));
+        assert!(ions.len() < at(4).len());
+        ions.extend(chain_ions(&b, &db.modifications, &kinds, Link::Single { site: 9, shift: a.monoisotopic + DSS }));
+        let query = spectrum(a.monoisotopic + b.monoisotopic + DSS, 3, &ions);
+        let ksty = CrosslinkSettings { residues: "KSTY".into(), ..Default::default() };
+        let site_of_a = |cfg: &CrosslinkSettings| {
+            let hits = CrosslinkScorer::new(&sc, cfg).score(&query);
+            assert_eq!(hits.len(), 1, "{hits:?}");
+            let sites = pair_set(&db, &hits[0]);
+            assert!(sites.contains(&("TDYHFPNEWKLIR".to_string(), 9)), "{sites:?}");
+            (sites.iter().find(|(s, _)| s == "GLESKVTAAMQR").unwrap().1, hits[0].hyperscore)
+        };
+        let (with, score_with) = site_of_a(&ksty);
+        let (without, score_without) = site_of_a(&CrosslinkSettings { favor_lysine: false, ..ksty.clone() });
+        assert_eq!((with, without), (4, 3), "the K with favor_lysine, else the first of the tied sites");
+        assert_eq!(score_with, score_without, "only the tie changes");
+    }
+
+    #[test]
+    fn a_tie_between_loop_link_sites_goes_to_the_lysine() {
+        // K2 to K9 or to the S8 next to it, with no ion between S8 and K9
+        let a = peptide("AEKLMNPQSKVGR", "PROT_A", Position::Internal);
+        let mut targets = distractors(400);
+        targets.push(a.clone());
+        let db = database(targets);
+        let sc = scorer(&db);
+        let kinds = [Kind::B, Kind::Y];
+        let at = |second: usize| chain_ions(&a, &db.modifications, &kinds, Link::Loop { first: 2, second, shift: DSS });
+        let query = spectrum(a.monoisotopic + DSS, 3, &common_ions(at(9), &at(8)));
+        let ksty = CrosslinkSettings { residues: "KSTY".into(), ..Default::default() };
+        let sites = |cfg: &CrosslinkSettings| {
+            let hits = CrosslinkScorer::new(&sc, cfg).score(&query);
+            assert_eq!(hits.len(), 1, "{hits:?}");
+            assert_eq!(hits[0].kind, LinkKind::Loop);
+            (hits[0].alpha_site, hits[0].beta_site)
+        };
+        assert_eq!(sites(&ksty), (2, 9));
+        assert_eq!(sites(&CrosslinkSettings { favor_lysine: false, ..ksty.clone() }), (2, 8));
+    }
+
+    #[test]
+    fn a_tie_between_cleavable_link_sites_goes_to_the_lysine() {
+        let base: CrosslinkSettings = serde_json::from_str(r#"{"reagent": "dsso", "residues": "KSTY"}"#).unwrap();
+        let stubs = base.stubs().unwrap();
+        let a = peptide("GLESKVTAAMQR", "PROT_A", Position::Internal);
+        let b = peptide("TDYHFPNEWKLIR", "PROT_B", Position::Internal);
+        let mut targets = distractors(400);
+        targets.push(a.clone());
+        targets.push(b.clone());
+        let db = database(targets);
+        let sc = scorer(&db);
+        let mut ions = common_ions(stubbed_ions(&a, &db.modifications, 4, &stubs), &stubbed_ions(&a, &db.modifications, 3, &stubs));
+        ions.extend(stubbed_ions(&b, &db.modifications, 9, &stubs));
+        for p in [&a, &b] {
+            ions.push((Kind::B, p.monoisotopic + stubs.short));
+            ions.push((Kind::B, p.monoisotopic + stubs.long));
+        }
+        let query = spectrum(a.monoisotopic + b.monoisotopic + base.linker_mass(), 4, &ions);
+        let site_of_a = |cfg: &CrosslinkSettings| {
+            let hits = CrosslinkScorer::new(&sc, cfg).score(&query);
+            assert_eq!(hits.len(), 1, "{hits:?}");
+            pair_set(&db, &hits[0]).into_iter().find(|(s, _)| s == "GLESKVTAAMQR").unwrap().1
+        };
+        assert_eq!(site_of_a(&base), 4);
+        assert_eq!(site_of_a(&CrosslinkSettings { favor_lysine: false, ..base.clone() }), 3);
     }
 
     #[test]

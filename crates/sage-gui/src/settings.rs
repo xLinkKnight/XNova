@@ -6,6 +6,8 @@
 
 use serde_json::{json, Map, Value};
 
+pub use sage_core::crosslink::PrecursorSource;
+
 /// Residues Sage accepts in modification targets and enzyme rules
 pub const VALID_AA: &str = "ACDEFGHIKLMNPQRSTVWYUO";
 
@@ -515,6 +517,9 @@ pub struct Crosslink {
     pub two_sites: bool,
     pub site1: Site,
     pub site2: Site,
+    /// On equal scores, link the K (or protein N-terminus) rather than an S,
+    /// T or Y (Sage's `favor_lysine`)
+    pub favor_lysine: bool,
     pub allow_cterm_residue: bool,
     pub loop_links: bool,
     pub candidates: u32,
@@ -522,6 +527,10 @@ pub struct Crosslink {
     pub require_complete_doublets: bool,
     /// Learn each run's precursor mass error and keep matches within it
     pub precursor_window: bool,
+    /// The precursors each MS2 spectrum is searched at (Sage's `precursors`)
+    pub precursors: PrecursorSource,
+    /// `precursors` file: the lists' files or folders, one per line
+    pub precursor_lists: String,
     pub backend: Backend,
     pub chain_survivors: u32,
     /// Also run a linear peptide search (results.sage.tsv)
@@ -559,12 +568,15 @@ impl Default for Crosslink {
             site1,
             site2,
             protein_nterm: true,
+            favor_lysine: true,
             allow_cterm_residue: false,
             loop_links: true,
             candidates: 30,
             min_chain_peaks: 3,
             require_complete_doublets: false,
             precursor_window: true,
+            precursors: PrecursorSource::Ms1,
+            precursor_lists: String::new(),
             backend: Backend::Cpu,
             chain_survivors: 20000,
             linear_search: true,
@@ -586,6 +598,20 @@ impl Crosslink {
     /// Mass the linker adds to the peptide pair (Da)
     pub fn linker_mass(&self) -> f64 {
         self.reagent.mass().unwrap_or(self.custom_mass)
+    }
+
+    /// `precursor_lists`, one path per line, blank lines left out
+    pub fn precursor_list_paths(&self) -> Vec<String> {
+        self.precursor_lists.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
+    }
+
+    /// Can `favor_lysine` change anything: does an end of the linker react
+    /// with K and with S, T or Y? Sage's own rule, on these settings.
+    pub fn favor_lysine_applies(&self) -> bool {
+        let mut on = self.clone();
+        on.favor_lysine = true;
+        serde_json::from_value::<sage_core::crosslink::CrosslinkSettings>(on.to_json())
+            .is_ok_and(|x| sage_core::crosslink::AmineFavor::of(&x).any())
     }
 
     /// Does the linker leave different stubs on its two arms?
@@ -667,6 +693,10 @@ impl Crosslink {
             m.insert("residues".into(), json!(self.residues));
             m.insert("protein_nterm".into(), json!(self.protein_nterm));
         }
+        // only when off (on is Sage's default), so configs still run in an older sage.exe
+        if !self.favor_lysine {
+            m.insert("favor_lysine".into(), json!(false));
+        }
         m.insert("allow_cterm_residue".into(), json!(self.allow_cterm_residue));
         m.insert("loop_links".into(), json!(self.loop_links));
         m.insert("candidates".into(), json!(self.candidates));
@@ -676,6 +706,13 @@ impl Crosslink {
             json!(self.require_complete_doublets),
         );
         m.insert("precursor_window".into(), json!(self.precursor_window));
+        // only when not Sage's default (`ms1`)
+        if self.precursors != PrecursorSource::Ms1 {
+            m.insert("precursors".into(), json!(self.precursors.key()));
+        }
+        if self.precursors == PrecursorSource::File {
+            m.insert("precursor_lists".into(), json!(self.precursor_list_paths()));
+        }
         m.insert("backend".into(), json!(self.backend.key()));
         m.insert("chain_survivors".into(), json!(self.chain_survivors));
         // always written: Sage turns the linear search on when it is absent
@@ -746,6 +783,7 @@ impl Crosslink {
             c.site1 = s1;
             c.site2 = s2;
         }
+        c.favor_lysine = bool_or(v.get("favor_lysine"), c.favor_lysine);
         c.allow_cterm_residue = bool_or(v.get("allow_cterm_residue"), c.allow_cterm_residue);
         c.loop_links = bool_or(v.get("loop_links"), c.loop_links);
         c.candidates = u32_or(v.get("candidates"), c.candidates);
@@ -753,6 +791,14 @@ impl Crosslink {
         c.require_complete_doublets =
             bool_or(v.get("require_complete_doublets"), c.require_complete_doublets);
         c.precursor_window = bool_or(v.get("precursor_window"), c.precursor_window);
+        if let Some(p) = v.get("precursors").and_then(Value::as_str) {
+            if let Some(p) = PrecursorSource::ALL.iter().find(|x| x.key() == p) {
+                c.precursors = *p;
+            }
+        }
+        if let Some(lists) = v.get("precursor_lists").and_then(Value::as_array) {
+            c.precursor_lists = lists.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+        }
         if let Some(b) = v.get("backend").and_then(Value::as_str) {
             if let Some(b) = Backend::ALL.iter().find(|x| x.key() == b) {
                 c.backend = *b;
@@ -2184,6 +2230,23 @@ impl Settings {
             } else if xl.residues.is_empty() || !xl.residues.chars().all(|c| VALID_AA.contains(c)) {
                 errors.push(format!("Crosslink residues must be amino acids from {VALID_AA}."));
             }
+            match xl.precursors {
+                PrecursorSource::File => {
+                    let lists = xl.precursor_list_paths();
+                    if lists.is_empty() {
+                        errors.push(
+                            "Precursors from lists: add the lists, as files or folders (PepPre's \
+                             <run>.precursor.tsv, Bullseye's bullseye.pid.ms2)."
+                                .into(),
+                        );
+                    }
+                    for p in lists.iter().filter(|p| !std::path::Path::new(p.as_str()).exists()) {
+                        errors.push(format!("Precursor list not found: {p}"));
+                    }
+                }
+                // Bruker .d and MGF files keep the instrument's precursor (sage.exe's log says so)
+                PrecursorSource::Ms1 | PrecursorSource::Instrument => {}
+            }
             if xl.is_cleavable() {
                 let mut arms = vec![("", xl.stub_short, xl.stub_long, &xl.stub_alt)];
                 if xl.has_second_arm() {
@@ -2670,6 +2733,66 @@ P1	3	S	UNIMOD:21
             let core: sage_core::crosslink::CrosslinkSettings =
                 serde_json::from_value(s.to_json(&[])["crosslink"].clone()).unwrap();
             assert!(core.validate().is_ok(), "{reagent:?}");
+        }
+    }
+
+    #[test]
+    fn precursors_round_trip_and_lists_are_checked() {
+        let mut s = Settings::default();
+        s.crosslink.enabled = true;
+        // the MS1 finder: Sage's default, not written
+        assert_eq!(s.crosslink.precursors, PrecursorSource::Ms1);
+        assert!(s.to_json(&[])["crosslink"].get("precursors").is_none());
+        s.crosslink.precursors = PrecursorSource::Instrument;
+        let v = s.to_json(&[]);
+        assert_eq!(v["crosslink"]["precursors"], json!("instrument"));
+        assert!(v["crosslink"].get("precursor_lists").is_none());
+        assert_eq!(Settings::from_json(&v).unwrap().crosslink.precursors, PrecursorSource::Instrument);
+        // lists: one path per line, blank lines left out; each must exist
+        let dir = std::env::temp_dir().display().to_string();
+        s.crosslink.precursors = PrecursorSource::File;
+        s.crosslink.precursor_lists = format!("{dir}\n\n  C:/no/such/folder  \n");
+        let v = s.to_json(&[]);
+        assert_eq!(v["crosslink"]["precursor_lists"], json!([dir.clone(), "C:/no/such/folder"]));
+        let back = Settings::from_json(&v).unwrap();
+        assert_eq!(back.crosslink.precursors, PrecursorSource::File);
+        assert_eq!(back.crosslink.precursor_list_paths(), vec![dir, "C:/no/such/folder".to_string()]);
+        let core: sage_core::crosslink::CrosslinkSettings = serde_json::from_value(v["crosslink"].clone()).unwrap();
+        assert!(core.validate().is_ok());
+        let (errors, _) = s.check();
+        assert!(errors.iter().any(|e| e.contains("Precursor list not found: C:/no/such/folder")), "{errors:?}");
+        s.crosslink.precursor_lists.clear();
+        let (errors, _) = s.check();
+        assert!(errors.iter().any(|e| e.contains("add the lists")), "{errors:?}");
+    }
+
+    #[test]
+    fn favor_lysine_round_trips_and_applies_where_k_competes() {
+        let mut s = Settings::default();
+        s.crosslink.enabled = true;
+        s.crosslink.residues = "KSTY".into();
+        // on: Sage's default, not written
+        assert!(s.crosslink.favor_lysine);
+        assert!(s.to_json(&[])["crosslink"].get("favor_lysine").is_none());
+        assert!(s.crosslink.favor_lysine_applies());
+        s.crosslink.favor_lysine = false;
+        let v = s.to_json(&[]);
+        assert_eq!(v["crosslink"]["favor_lysine"], json!(false));
+        assert!(!Settings::from_json(&v).unwrap().crosslink.favor_lysine);
+        let core: sage_core::crosslink::CrosslinkSettings = serde_json::from_value(v["crosslink"].clone()).unwrap();
+        assert!(!core.favor_lysine);
+        // whether it can change anything doesn't depend on it being on
+        assert!(s.crosslink.favor_lysine_applies());
+        // K only and EDC have no K vs S/T/Y choice; SDA's NHS ester end has
+        s.crosslink.residues = "K".into();
+        assert!(!s.crosslink.favor_lysine_applies());
+        for (reagent, applies) in [(Reagent::Edc, false), (Reagent::Sda, true)] {
+            let mut x = Settings::default();
+            x.crosslink.enabled = true;
+            x.crosslink.reagent = reagent;
+            (x.crosslink.site1, x.crosslink.site2) = reagent.sites().unwrap();
+            x.crosslink.two_sites = true;
+            assert_eq!(x.crosslink.favor_lysine_applies(), applies, "{reagent:?}");
         }
     }
 

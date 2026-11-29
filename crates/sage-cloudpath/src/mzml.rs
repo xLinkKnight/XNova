@@ -381,9 +381,11 @@ impl MzMLReader {
                                 // use isolation window target for precursor m/z, e.g. to handle
                                 // DIA setups where the mzML conversion software doesn't write
                                 // a selection ion tag
+                                let target: f32 = extract_value!(ev);
                                 if precursor.mz == 0.0 {
-                                    precursor.mz = extract_value!(ev)
+                                    precursor.mz = target
                                 }
+                                precursor.isolation_target = Some(target).filter(|&mz| mz > 0.0);
                             }
                             ISO_WINDOW_LOWER => iso_window_lo = Some(extract_value!(ev)),
                             ISO_WINDOW_UPPER => iso_window_hi = Some(extract_value!(ev)),

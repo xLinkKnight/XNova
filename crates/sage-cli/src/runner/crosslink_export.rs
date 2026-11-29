@@ -749,6 +749,7 @@ pub(super) mod test {
             intra_protein: false,
             overlap: Default::default(),
             charge: 4,
+            precursor: 0,
             rt: 12.5,
             expmass: 2500.0,
             calcmass: 2500.001,

@@ -70,6 +70,9 @@ pub struct Runner {
     /// Crosslink searches with `skip_linear_spectra`: the spectra the linear
     /// search explained (file id -> spectrum ids), left out of the crosslink search
     linear_spectra: Option<crosslink_runner::Explained>,
+    /// Crosslink searches with `precursors` `file`: the precursors other
+    /// programs list for each MS2 scan, searched after the instrument's
+    precursor_lists: Option<sage_core::precursor_list::PrecursorLists>,
     /// The spectrum files' positions for the Annotator exports, read once
     annotator_files: std::sync::Mutex<HashMap<usize, Option<std::sync::Arc<annotator_export::SpectrumFile>>>>,
 }
@@ -78,6 +81,184 @@ pub struct Runner {
 struct RawSpectrumAccumulator {
     pub ms1: Vec<RawSpectrum>,
     pub msn: Vec<RawSpectrum>,
+}
+
+/// `precursors` `ms1`: each MS2 spectrum's precursors found in its MS1
+/// scans, after the instrument's: the MS1 scan its precursor names (else the
+/// last one before it in its file) merged with the next MS1 scan of its file.
+/// The spectra of the files in `skip` (Bruker `.d`) are left as they are.
+/// Returns (spectra given any, precursors added).
+fn add_ms1_precursors(
+    finder: &sage_core::precursor_finder::PrecursorFinder,
+    ms1: &[RawSpectrum],
+    msn: &mut [RawSpectrum],
+    skip: &HashSet<usize>,
+) -> (usize, usize) {
+    let by_id: HashMap<(usize, &str), usize> = ms1.iter().enumerate().map(|(i, s)| ((s.file_id, s.id.as_str()), i)).collect();
+    let mut by_time: HashMap<usize, Vec<(f32, usize)>> = HashMap::new();
+    for (i, s) in ms1.iter().enumerate() {
+        by_time.entry(s.file_id).or_default().push((s.scan_start_time, i));
+    }
+    for scans in by_time.values_mut() {
+        scans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    // the finder needs centroids in m/z order, as Thermo and mzML give them
+    let sorted: Vec<bool> = ms1.par_iter().map(|s| s.mz.windows(2).all(|w| w[0] <= w[1])).collect();
+    msn.par_iter_mut()
+        .filter(|s| s.ms_level == 2 && !skip.contains(&s.file_id))
+        .map(|s| {
+            let Some(precursor) = s.precursors.first() else {
+                return (0, 0);
+            };
+            let named = precursor.spectrum_ref.as_deref().and_then(|id| by_id.get(&(s.file_id, id))).copied();
+            let in_file = by_time.get(&s.file_id);
+            let k = in_file.map_or(0, |scans| scans.partition_point(|x| x.0 <= s.scan_start_time));
+            let before = || in_file.and_then(|scans| k.checked_sub(1).map(|k| scans[k].1));
+            let next = in_file.and_then(|scans| scans.get(k)).map(|x| x.1);
+            let scans: Vec<&RawSpectrum> = [named.or_else(before), next]
+                .into_iter()
+                .flatten()
+                .filter(|&i| sorted[i])
+                .map(|i| &ms1[i])
+                .collect();
+            if scans.is_empty() {
+                return (0, 0);
+            }
+            let added = finder.added(&scans, precursor);
+            let n = added.len();
+            s.precursors.extend(added);
+            ((n > 0) as usize, n)
+        })
+        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+}
+
+/// Bruker `.d` files (`files`, by file id): the charges of `charges` that the
+/// ion mobility of each precursor without a recorded charge allows, from its
+/// run's bands ([`sage_core::precursor_finder::MobilityBands`], fitted on the
+/// precursors with one), in `allowed_charges`. Returns (precursors without a
+/// charge, those given fewer charges).
+fn set_mobility_charges(msn: &mut [RawSpectrum], files: &HashSet<usize>, charges: (u8, u8)) -> (usize, usize) {
+    use sage_core::precursor_finder::MobilityBands;
+    let mut points: HashMap<usize, Vec<(f32, f32, u8)>> = HashMap::new();
+    for s in msn.iter().filter(|s| s.ms_level == 2 && files.contains(&s.file_id)) {
+        if let Some(p) = s.precursors.first() {
+            if let (Some(z), Some(im)) = (p.charge, p.inverse_ion_mobility) {
+                points.entry(s.file_id).or_default().push((p.mz, im, z));
+            }
+        }
+    }
+    let bands: HashMap<usize, MobilityBands> = points.into_iter().map(|(f, v)| (f, MobilityBands::fit(v))).collect();
+    let all = (charges.0..=charges.1).filter(|&z| z < 32).fold(0u32, |m, z| m | 1 << z);
+    let (mut without, mut fewer) = (0, 0);
+    for s in msn.iter_mut().filter(|s| s.ms_level == 2 && files.contains(&s.file_id)) {
+        let Some(bands) = bands.get(&s.file_id) else { continue };
+        let Some(p) = s.precursors.first_mut() else { continue };
+        let (None, Some(im)) = (p.charge, p.inverse_ion_mobility) else { continue };
+        without += 1;
+        let mask = bands.mask(p.mz, im, charges.0..=charges.1);
+        fewer += (mask != all) as usize;
+        p.allowed_charges = Some(mask);
+    }
+    (without, fewer)
+}
+
+/// Precursor lists in `dir` and its subfolders, `depth` levels down: `.tsv`,
+/// `.csv` and `.ms2` files, but not Bullseye's `*.no-pid.ms2` (the spectra it
+/// found no precursor for)
+fn find_precursor_lists(dir: &std::path::Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if depth > 0 {
+                find_precursor_lists(&path, depth - 1, out);
+            }
+            continue;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if [".tsv", ".csv", ".ms2"].iter().any(|x| name.ends_with(x)) && !name.ends_with(".no-pid.ms2") {
+            out.push(path);
+        }
+    }
+}
+
+/// `precursors` `file`: read the lists of `paths` (files, or folders whose
+/// lists are found with [`find_precursor_lists`]) and match each to its
+/// spectrum file of `files`. A file named in `paths` must be a list; files
+/// found in a folder that are not, or that match no spectrum file, are left
+/// out with a word in the log.
+fn read_precursor_lists(paths: &[String], files: &[Url]) -> anyhow::Result<sage_core::precursor_list::PrecursorLists> {
+    use sage_core::precursor_list::{file_of, parse, stem, PrecursorLists};
+    let names: Vec<String> = files
+        .iter()
+        .map(|url| sage_cloudpath::filename(url).unwrap_or_else(|| url.as_str()).to_string())
+        .collect();
+    let stems: Vec<String> = names.iter().map(|n| stem(n).to_string()).collect();
+    let mut lists: Vec<(std::path::PathBuf, bool)> = Vec::new();
+    for p in paths {
+        let path = std::path::PathBuf::from(p);
+        if path.is_dir() {
+            let mut found = Vec::new();
+            find_precursor_lists(&path, 3, &mut found);
+            if found.is_empty() {
+                anyhow::bail!("precursor lists: no .tsv, .csv or .ms2 file in {}", path.display());
+            }
+            found.sort();
+            lists.extend(found.into_iter().map(|f| (f, false)));
+        } else if path.is_file() {
+            lists.push((path, true));
+        } else {
+            anyhow::bail!("precursor lists: {} is neither a file nor a folder", path.display());
+        }
+    }
+    let mut out = PrecursorLists::default();
+    for (path, named_in_settings) in &lists {
+        let shown = path.display();
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading the precursor list {shown}"))?;
+        let (kind, listed) = match parse(&text) {
+            Ok(x) => x,
+            Err(e) if *named_in_settings => anyhow::bail!("precursor list {shown}: {e}"),
+            Err(e) => {
+                info!("- {shown}: not a precursor list ({e}), left out");
+                continue;
+            }
+        };
+        let names_files = listed.iter().any(|p| p.file.is_some());
+        let file = if names_files { None } else { file_of(path, &stems) };
+        if !names_files && file.is_none() {
+            log::warn!(
+                "precursor list {shown} left out: neither its name nor its folder's is that of a spectrum file \
+                 of this search (name it <spectrum file without extension>.<anything>, or put it in a folder \
+                 named so)"
+            );
+            continue;
+        }
+        let (kept, elsewhere) = out.add(listed, file, &stems);
+        info!(
+            "- precursor list {shown} ({}): {} precursors{}{}",
+            kind.name(),
+            crate::progress::thousands(kept),
+            file.map(|i| format!(" for {}", names[i])).unwrap_or_default(),
+            if elsewhere > 0 {
+                format!(", {} for files not in this search", crate::progress::thousands(elsewhere))
+            } else {
+                String::new()
+            }
+        );
+    }
+    if out.is_empty() {
+        anyhow::bail!("precursor lists: none of them gives a precursor for a spectrum file of this search");
+    }
+    let without: Vec<&str> = (0..names.len()).filter(|&i| !out.covers(i)).map(|i| names[i].as_str()).collect();
+    if !without.is_empty() {
+        log::warn!(
+            "precursor lists: none for {}; those are searched at the instrument's precursors only",
+            without.join(", ")
+        );
+    }
+    Ok(out)
 }
 
 impl RawSpectrumAccumulator {
@@ -173,6 +354,13 @@ impl Runner {
     pub fn new(parameters: Search, parallel: usize) -> anyhow::Result<Self> {
         let mut parameters = parameters.clone();
         let start = Instant::now();
+        // read first: a list that cannot be read stops the search before the FASTA is digested
+        let precursor_lists = match &parameters.crosslink {
+            Some(xl) if xl.precursors == sage_core::crosslink::PrecursorSource::File => {
+                Some(read_precursor_lists(&xl.precursor_lists, &parameters.mzml_paths)?)
+            }
+            _ => None,
+        };
         let fasta = read_protein_databases(&mut parameters.database)?;
         let fasta_name = std::path::Path::new(&parameters.database.fasta)
             .file_name()
@@ -217,6 +405,7 @@ impl Runner {
                         library: None,
                         linear_proteins: None,
                         linear_spectra: None,
+                        precursor_lists: None,
                         annotator_files: Default::default(),
                     };
                     let peptides = mini_runner.prefilter_peptides(parallel, fasta);
@@ -243,6 +432,7 @@ impl Runner {
             library: None,
             linear_proteins: None,
             linear_spectra: None,
+            precursor_lists,
             annotator_files: Default::default(),
         })
     }
@@ -635,8 +825,15 @@ impl Runner {
                 Some((s1, s2)) => format!("{} to {}", crate::summary::site_text(&s1), crate::summary::site_text(&s2)),
                 None => format!("{}{}", xl.residues, if xl.protein_nterm { " and protein N-termini" } else { "" }),
             };
+            // favor_lysine, said where an end chooses between K and S/T/Y
+            let on = sage_core::crosslink::CrosslinkSettings { favor_lysine: true, ..xl.clone() };
+            let ties = match (sage_core::crosslink::AmineFavor::of(&on).any(), xl.favor_lysine) {
+                (true, true) => "; K over S/T/Y on equal scores",
+                (true, false) => "; K not favoured on equal scores",
+                _ => "",
+            };
             info!(
-                "crosslinker: {} ({:.4} Da{}) on {}; loop-links {}; multivalent {}",
+                "crosslinker: {} ({:.4} Da{}) on {}; loop-links {}; multivalent {}{}",
                 name,
                 xl.linker_mass(),
                 if xl.is_cleavable() { ", MS-cleavable" } else { "" },
@@ -645,8 +842,18 @@ impl Runner {
                 match xl.multivalent {
                     Some(v) if v >= 2 => format!("up to {v} linkers"),
                     _ => "off".into(),
-                }
+                },
+                ties
             );
+            match xl.precursors {
+                sage_core::crosslink::PrecursorSource::Instrument => {}
+                sage_core::crosslink::PrecursorSource::Ms1 => {
+                    info!("precursors: the instrument's, and those XNova finds in the MS1 scans (Thermo .raw and mzML)")
+                }
+                sage_core::crosslink::PrecursorSource::File => {
+                    info!("precursors: the instrument's, and those listed in {}", xl.precursor_lists.join(", "))
+                }
+            }
             info!(
                 "plan: {}",
                 if xl.linear_first() {
@@ -741,8 +948,28 @@ impl Runner {
     }
 
     fn requires_ms1(&self) -> bool {
-        // SILAC ratios come from MS1 too
+        // SILAC ratios come from MS1 too. The precursor finder needs none read
+        // on purpose: Thermo .raw and mzML files bring their MS1 scans anyway,
+        // and it leaves Bruker .d files out.
         self.parameters.quant.lfq || self.database.silac.is_some()
+    }
+
+    /// Does the crosslink search correct the instrument's precursors
+    /// (`precursors` other than `instrument`)?
+    fn precursors_corrected(&self) -> bool {
+        self.parameters
+            .crosslink
+            .as_ref()
+            .is_some_and(|c| c.precursors != sage_core::crosslink::PrecursorSource::Instrument)
+    }
+
+    /// The crosslink search's `precursors` `ms1`
+    fn precursor_finder(&self) -> Option<sage_core::precursor_finder::PrecursorFinder> {
+        self.parameters
+            .crosslink
+            .as_ref()
+            .filter(|c| c.precursors == sage_core::crosslink::PrecursorSource::Ms1)
+            .map(|_| Default::default())
     }
 
     fn process_chunk(
@@ -865,6 +1092,75 @@ impl Runner {
             qc.collect(&spectra.ms1, &spectra.msn, self.parameters.diagnostic_ions.as_deref());
         }
 
+        // precursors found in the MS1 scans, before deisotoping merges their isotope peaks
+        let mut spectra = spectra;
+        if let Some(finder) = self.precursor_finder() {
+            let started = Instant::now();
+            // Bruker .d files keep the instrument's precursor: on Pol II DSSO
+            // timsTOF runs the finder (own ion, at its mobility) gave 13% more
+            // crosslink-spectrum matches at 1% FDR but 5% fewer unique
+            // crosslinks, for 45% more time and three times the memory
+            let bruker: HashSet<usize> = chunk
+                .iter()
+                .enumerate()
+                .filter(|(_, url)| FileFormat::from(url.as_ref()) == FileFormat::TDF)
+                .map(|(i, _)| chunk_idx * batch_size + i)
+                .collect();
+            // the files of this chunk the finder runs on: the line only for them
+            if bruker.len() < chunk.len() {
+                let (spectra_with, added) = add_ms1_precursors(&finder, &spectra.ms1, &mut spectra.msn, &bruker);
+                info!(
+                    "- precursors from MS1 scans: {} more for {} of {} MS2 spectra ({} ms)",
+                    crate::progress::thousands(added),
+                    crate::progress::thousands(spectra_with),
+                    crate::progress::thousands(
+                        spectra.msn.iter().filter(|s| s.ms_level == 2 && !bruker.contains(&s.file_id)).count()
+                    ),
+                    started.elapsed().as_millis()
+                );
+            }
+            if !bruker.is_empty() {
+                info!(
+                    "- precursors from MS1 scans: not for Bruker .d files ({} here), which keep the instrument's",
+                    bruker.len()
+                );
+            }
+        }
+        // Bruker .d files, precursors without a monoisotopic m/z or charge: the
+        // charges their ion mobility allows; not with `precursors` `instrument`
+        if self.precursors_corrected() {
+            let bruker: HashSet<usize> = chunk
+                .iter()
+                .enumerate()
+                .filter(|(_, url)| FileFormat::from(url.as_ref()) == FileFormat::TDF)
+                .map(|(i, _)| chunk_idx * batch_size + i)
+                .collect();
+            if !bruker.is_empty() {
+                let (without, fewer) = set_mobility_charges(&mut spectra.msn, &bruker, self.parameters.precursor_charge);
+                let ms2 = spectra.msn.iter().filter(|s| s.ms_level == 2 && bruker.contains(&s.file_id)).count();
+                if without > 0 {
+                    info!(
+                        "- precursors without a charge (Bruker .d): {} of {} MS2 spectra; {} of them searched at \
+                         fewer charges, from ion mobility",
+                        crate::progress::thousands(without),
+                        crate::progress::thousands(ms2),
+                        crate::progress::thousands(fewer)
+                    );
+                }
+            }
+        }
+        // precursors other programs list (`precursors` `file`)
+        if let Some(lists) = &self.precursor_lists {
+            let started = Instant::now();
+            let (spectra_with, added) = lists.extend(&mut spectra.msn);
+            info!(
+                "- precursors from the lists: {} more for {} of {} MS2 spectra ({} ms)",
+                crate::progress::thousands(added),
+                crate::progress::thousands(spectra_with),
+                crate::progress::thousands(spectra.msn.iter().filter(|s| s.ms_level == 2).count()),
+                started.elapsed().as_millis()
+            );
+        }
         let msn_spectra = spectra
             .msn
             .into_par_iter()
@@ -2387,5 +2683,73 @@ impl Runner {
         sage_cloudpath::write_bytes_sync(&path, bytes)?;
 
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod precursor_list_test {
+    use super::*;
+
+    #[test]
+    fn mobility_rules_out_charges_for_bruker_precursors_without_one() {
+        use sage_core::spectrum::Precursor;
+        let spectrum = |file_id: usize, mz: f32, im: f32, charge: Option<u8>| RawSpectrum {
+            ms_level: 2,
+            file_id,
+            precursors: vec![Precursor {
+                mz,
+                charge,
+                inverse_ion_mobility: Some(im),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // file 0: 2+ at 1/K0 1.00 and 3+ at 0.90 between m/z 700 and 750
+        let mut msn: Vec<RawSpectrum> = (0..30)
+            .flat_map(|i| {
+                let j = (i % 5) as f32 * 0.002 - 0.004;
+                [spectrum(0, 705.0 + i as f32, 1.00 + j, Some(2)), spectrum(0, 706.0 + i as f32, 0.90 + j, Some(3))]
+            })
+            .collect();
+        msn.push(spectrum(0, 720.0, 0.90, None)); // in the 3+ band: 2+ ruled out
+        msn.push(spectrum(0, 720.0, 1.00, None)); // in the 2+ band: 3+ ruled out
+        msn.push(spectrum(1, 720.0, 0.90, None)); // a file that is not Bruker's
+        let bruker: HashSet<usize> = [0].into();
+        assert_eq!(set_mobility_charges(&mut msn, &bruker, (2, 4)), (2, 2));
+        let n = msn.len();
+        assert_eq!(msn[n - 3].precursors[0].allowed_charges, Some((1 << 3) | (1 << 4)), "4+ has no band: kept");
+        assert_eq!(msn[n - 2].precursors[0].allowed_charges, Some((1 << 2) | (1 << 4)));
+        assert_eq!(msn[n - 1].precursors[0].allowed_charges, None);
+        assert_eq!(msn[0].precursors[0].allowed_charges, None, "a recorded charge is left as it is");
+    }
+
+    #[test]
+    fn precursor_lists_are_found_and_matched_to_their_files() {
+        let dir = std::env::temp_dir().join(format!("xnova_precursor_lists_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("E6_BS3_DDA")).unwrap();
+        // PepPre's list named after its run; Bullseye's in a folder named after its run
+        std::fs::write(dir.join("E5_BS3_DDA.precursor.tsv"), "scan\tmz\tz\n7\t500.1\t3\n8\t600.2\t4\n").unwrap();
+        let bullseye = dir.join("E6_BS3_DDA");
+        std::fs::write(bullseye.join("bullseye.pid.ms2"), "H\tFileGenerator\tBullseye\nS\t7\t7\t500\nZ\t2\t999.5\n").unwrap();
+        // left out: spectra Bullseye found nothing for, a table that is no list, a run not searched
+        std::fs::write(bullseye.join("bullseye.no-pid.ms2"), "S\t9\t9\t500\nZ\t2\t999.5\n").unwrap();
+        std::fs::write(dir.join("notes.tsv"), "a\tb\n1\t2\n").unwrap();
+        std::fs::write(dir.join("E9_BS3_DDA.precursor.tsv"), "scan\tmz\tz\n1\t400\t2\n").unwrap();
+        let files: Vec<Url> = ["file:///C:/data/E5_BS3_DDA.raw", "file:///C:/data/E6_BS3_DDA.raw", "file:///C:/data/E7.raw"]
+            .iter()
+            .map(|u| Url::parse(u).unwrap())
+            .collect();
+        let lists = read_precursor_lists(&[dir.display().to_string()], &files).unwrap();
+        assert_eq!(lists.len(), 3, "E5's two and E6's one");
+        assert!(lists.covers(0) && lists.covers(1) && !lists.covers(2));
+        // a file named in the settings must be a list; a path must exist
+        let err = read_precursor_lists(&[dir.join("notes.tsv").display().to_string()], &files).unwrap_err();
+        assert!(err.to_string().contains("no `scan`"), "{err}");
+        assert!(read_precursor_lists(&[dir.join("missing").display().to_string()], &files).is_err());
+        // lists for none of the files searched
+        let err = read_precursor_lists(&[dir.join("E9_BS3_DDA.precursor.tsv").display().to_string()], &files);
+        assert!(err.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

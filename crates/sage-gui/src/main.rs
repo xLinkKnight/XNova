@@ -19,7 +19,7 @@ mod xiview;
 
 use eframe::egui::{self, Color32, ComboBox, Response, RichText, TextEdit, Ui};
 use runner::{Job, Status, Step};
-use settings::{Backend, ModKind, Modification, Reagent, Settings, Silac, TolUnit, Tolerance, Tmt};
+use settings::{Backend, ModKind, Modification, PrecursorSource, Reagent, Settings, Silac, TolUnit, Tolerance, Tmt};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -1174,6 +1174,26 @@ impl SageGui {
 // Widgets
 
 /// One labelled row in a two-column grid; `tip` shows on hover over both
+/// The Crosslinking tab's names for the `precursors` choices
+fn precursors_label(p: PrecursorSource) -> &'static str {
+    match p {
+        PrecursorSource::Instrument => "the instrument's only",
+        PrecursorSource::Ms1 => "+ found in the MS1 scans (XNova, default)",
+        PrecursorSource::File => "+ listed by PepPre or Bullseye",
+    }
+}
+
+/// Add `path` as a line of `lines` (one path per line) unless it is one
+fn add_line(lines: &mut String, path: &str) {
+    if lines.lines().any(|l| l.trim() == path) {
+        return;
+    }
+    if !lines.is_empty() && !lines.ends_with('\n') {
+        lines.push('\n');
+    }
+    lines.push_str(path);
+}
+
 fn row(ui: &mut Ui, label: &str, tip: &str, add: impl FnOnce(&mut Ui) -> Response) {
     let muted = theme::muted(ui);
     ui.label(RichText::new(label).color(muted)).on_hover_text(tip);
@@ -3409,6 +3429,22 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
                 row(ui, "Protein N-terminus", "Allow links to the protein N-terminal amine (NHS esters react with it).",
                     |ui| ui.checkbox(&mut xl.protein_nterm, "link protein N-termini"));
             }
+            let applies = xl.favor_lysine_applies();
+            row(ui, "Favor K", "When a K (or the protein N-terminus) and an S, T or Y explain a spectrum equally \
+                well, put the link on the K. NHS esters react mostly with amines, and a spectrum without fragment \
+                ions between the two residues cannot tell them apart; off, the residue nearer the peptide's \
+                N-terminus is taken. Only ties change, never a score. On two HEK293T BS3 runs searched with KSTY, \
+                a fifth of the crosslinks had such a tie, and with this on 6 points more of pLink's (K-only) \
+                crosslinks were found at its sites.\n\
+                Applies to linker ends that react with K and S, T or Y (KSTY); not to K-only residues, EDC or \
+                DMTMM, nor to SDA's carbene end. Saved with each crosslinker. On by default.",
+                |ui| {
+                    let r = ui.add_enabled(applies, egui::Checkbox::new(&mut xl.favor_lysine, "on equal scores, link the K"));
+                    if !applies {
+                        ui.label(RichText::new("no K vs S/T/Y choice with these sites").weak());
+                    }
+                    r
+                });
             row(ui, "Peptide C-terminal residue", "Allow a link on a peptide's last residue when it is not the \
                 protein C-terminus. Normally off: a crosslinked lysine blocks trypsin cleavage.",
                 |ui| ui.checkbox(&mut xl.allow_cterm_residue, "allow"));
@@ -3436,6 +3472,77 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
                 whole precursor tolerance, true ones do not, and an uncalibrated run is centred off zero. Matches \
                 outside keep their row with q = 1; the log gives each run's window. On by default.",
                 |ui| ui.checkbox(&mut xl.precursor_window, "learn it per run"));
+            row(ui, "Precursors", "The precursors each MS2 spectrum is searched at. It keeps its best match, and the \
+                precursor column of crosslinks.sage.tsv says which one that explains (0 = the instrument's).\n\
+                • Found in the MS1 scans (the default): XNova also looks for isotope envelopes inside each \
+                isolation window (charges 2 to 8) and searches up to 3 more precursors, as pParse does for pLink. \
+                For heavy, highly charged crosslinks the instrument often takes another isotope peak or charge, or \
+                several ions are isolated together. On two HEK293T BS3 runs it found 25% more crosslinks at 1% FDR, \
+                and the crosslink search took 2.7 times as long. Thermo .raw and mzML files. Bruker .d files keep \
+                the instrument's precursor (on Pol II DSSO data the finder gave 13% more crosslink matches but 5% \
+                fewer unique crosslinks, for 45% more time and three times the memory); those Bruker gave no charge \
+                are searched at the charges their ion mobility allows.\n\
+                • The instrument's: the one it picked while acquiring. The fastest.\n\
+                • Listed by PepPre or Bullseye: the precursors another program found, run before XNova: PepPre \
+                (PepPreIsolated -f tsv, one <run>.precursor.tsv per file) or Crux Bullseye (bullseye.pid.ms2). \
+                Each list goes with the spectrum file its name starts with, or its folder is named after. On the \
+                same runs PepPre did a little better than XNova's own finder (0.8 points more of pLink's \
+                crosslinks at 1%) and searched twice as many precursors.\n\
+                Details: CROSSLINKING.md, Precursors.",
+                |ui| {
+                    ComboBox::from_id_salt("precursors")
+                        .width(300.0)
+                        .selected_text(precursors_label(xl.precursors))
+                        .show_ui(ui, |ui| {
+                            for p in PrecursorSource::ALL {
+                                ui.selectable_value(&mut xl.precursors, p, precursors_label(p));
+                            }
+                        })
+                        .response
+                });
+            if xl.precursors == PrecursorSource::File {
+                row(ui, "Precursor lists", "The lists, one file or folder per line. A folder brings every .tsv, .csv \
+                    and .ms2 file in it and its subfolders (not Bullseye's .no-pid.ms2). PepPre's tables (scan, mz, z), \
+                    Bullseye's MS2 files (S and Z lines), or a table with the columns file, scan, mz and charge are \
+                    read. A list without a file column belongs to the spectrum file its name starts with \
+                    (E5_BS3_DDA.precursor.tsv), or else to the one its folder is named after \
+                    (E5_BS3_DDA\\bullseye.pid.ms2).",
+                    |ui| {
+                        ui.vertical(|ui| {
+                            let mut r = ui.add(
+                                TextEdit::multiline(&mut xl.precursor_lists)
+                                    .desired_rows(2)
+                                    .desired_width(380.0)
+                                    .hint_text("folders or files, one per line"),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.button("Add folder…").clicked() {
+                                    if let Some(dir) =
+                                        rfd::FileDialog::new().set_title("Choose a folder of precursor lists").pick_folder()
+                                    {
+                                        add_line(&mut xl.precursor_lists, &dir.display().to_string());
+                                        r.mark_changed();
+                                    }
+                                }
+                                if ui.button("Add files…").clicked() {
+                                    if let Some(files) = rfd::FileDialog::new()
+                                        .set_title("Choose precursor lists")
+                                        .add_filter("Precursor lists (PepPre .tsv, Bullseye .ms2)", &["tsv", "csv", "ms2"])
+                                        .add_filter("All files", &["*"])
+                                        .pick_files()
+                                    {
+                                        for f in files {
+                                            add_line(&mut xl.precursor_lists, &f.display().to_string());
+                                        }
+                                        r.mark_changed();
+                                    }
+                                }
+                            });
+                            r
+                        })
+                        .inner
+                    });
+            }
             row(ui, "Min peaks per chain", "Each of the two peptides needs at least this many matched fragments. Default 3.",
                 |ui| num(ui, &mut xl.min_chain_peaks, 1..=20, 1.0));
             row(ui, "Min linked ions per chain", "Non-cleavable linkers: each peptide needs at least this many matched                 fragments that carry the linker (ions containing the link site; for loop-links, both sites). They are                 the direct evidence of the link: without them, a correct peptide carrying any modification of about                 the linker's mass, or a strong peptide paired with a barely matched partner, is reported as a                 crosslink. Default 2; 0 turns the check off. MS-cleavable linkers rely on their stub doublets instead.",

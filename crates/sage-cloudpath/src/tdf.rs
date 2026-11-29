@@ -273,12 +273,9 @@ impl TdfReader {
         let window = spectrum.isolation_window();
         let mz = f64::from(dda_precursor.mz());
         // timsrust 0.6 uses zero when MonoisotopicMz is NULL in the TDF.
-        // Such precursors still have a measured quadrupole isolation center.
-        let mz = if mz.is_finite() && mz > 0.0 {
-            mz
-        } else {
-            f64::from(window.center())
-        };
+        // Such precursors still have a measured quadrupole isolation center,
+        // which timsControl puts on their largest isotope peak.
+        let mz = if mz.is_finite() && mz > 0.0 { mz } else { f64::from(window.center()) };
 
         let precursor = Precursor {
             mz: mz as f32,
@@ -292,6 +289,8 @@ impl TdfReader {
                 (f64::from(window.lower()) - mz) as f32,
                 (f64::from(window.upper()) - mz) as f32,
             )),
+            isolation_target: Some(((f64::from(window.lower()) + f64::from(window.upper())) / 2.0) as f32),
+            allowed_charges: None,
         };
 
         Some(RawSpectrum {

@@ -29,6 +29,15 @@ pub struct Precursor {
     pub spectrum_ref: Option<String>,
     pub isolation_window: Option<Tolerance>,
     pub inverse_ion_mobility: Option<f32>,
+    /// The m/z the isolation window is centred on, when the file records it
+    /// apart from `mz` (Thermo's isolation target; mzML's isolation window
+    /// target m/z): the instrument isolates around its chosen peak, which
+    /// need not be the monoisotopic one in `mz`
+    pub isolation_target: Option<f32>,
+    /// Without a recorded charge: the charges its ion mobility allows, bit
+    /// `z` for charge `z` (see [`crate::precursor_finder::MobilityBands`]).
+    /// `None`: any charge
+    pub allowed_charges: Option<u32>,
 }
 
 #[derive(Clone, Default, Debug)]

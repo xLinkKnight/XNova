@@ -513,6 +513,9 @@ fn crosslinker(list: &mut List, mut xl: Map<String, Value>) {
     if let Some(v) = flag(&mut xl, "allow_cterm_residue") {
         list.item("peptide C-terminal links", v);
     }
+    if let Some(v) = flag(&mut xl, "favor_lysine") {
+        list.item("K over S/T/Y on equal scores", v);
+    }
     if let Some(v) = flag(&mut xl, "loop_links") {
         list.item("loop-links", v);
     }
@@ -527,6 +530,22 @@ fn crosslinker(list: &mut List, mut xl: Map<String, Value>) {
     }
     if let Some(v) = take(&mut xl, "min_linked_peaks") {
         list.item("linked ions per chain", format!("at least {} (non-cleavable)", num(&v)));
+    }
+    let lists = take(&mut xl, "precursor_lists");
+    if let Some(v) = take(&mut xl, "precursors") {
+        let listed = lists
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(text).collect::<Vec<_>>().join(", "))
+            .unwrap_or_default();
+        list.item(
+            "precursors",
+            match v.as_str() {
+                Some("ms1") => "the instrument's, and those found in the MS1 scans".into(),
+                Some("file") => format!("the instrument's, and those listed in {listed}"),
+                _ => "the instrument's".into(),
+            },
+        );
     }
     if let Some(v) = flag(&mut xl, "require_complete_doublets") {
         list.item("complete doublets", v);

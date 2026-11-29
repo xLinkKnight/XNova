@@ -22,6 +22,8 @@ pub mod modification;
 pub mod parallel;
 pub mod peptide;
 pub mod polymer;
+pub mod precursor_finder;
+pub mod precursor_list;
 pub mod protein_grouping;
 pub mod scoring;
 pub mod silac;

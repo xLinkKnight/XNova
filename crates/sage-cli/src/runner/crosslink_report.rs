@@ -1,20 +1,30 @@
-//! `crosslinks_CSMs.csv`: the accepted crosslink-spectrum matches as a table
-//! to read, in the manner of MS Annika's and xiSEARCH's CSM tables.
+//! The crosslink results as tables to read, in the manner of MS Annika's and
+//! xiSEARCH's CSM tables:
 //!
-//! One row per target CSM at 5% FDR or better, best first, with its
-//! confidence (High: q <= 1%, Medium: q <= 5%). Each peptide of a match has
-//! columns of its own: A and B for a pair, A for a loop-link, and A, B, C, ...
-//! for a multivalent species, as many as the largest species in the file
-//! needs. Each crosslink is also given in its proteins (`ONE_HUMAN:K12-
-//! TWO_HUMAN:K3`), from the protein sequences of the FASTA.
+//! - `crosslinks_CSMs.csv`: one row per accepted target crosslink-spectrum
+//!   match (CSM), best first;
+//! - `crosslinks_unique.csv`: one row per unique crosslink, with how many
+//!   CSMs it has and its best one.
+//!
+//! Both hold the target results accepted at 5% FDR or better, with their
+//! confidence: `High` at 1% (CSM and crosslink q-values both at most 1%, as
+//! `crosslinks_FDRfiltered.sage.tsv` and the counts in the log and sage-gui),
+//! `Medium` at 5%. Each peptide of a match has columns of its own: A and B for
+//! a pair, A for a loop-link, and A, B, C, ... for a multivalent species, as
+//! many as the largest species in the file needs. Each crosslink is also given
+//! in its proteins (`ONE_HUMAN:K12-TWO_HUMAN:K3`), from the protein sequences
+//! of the FASTA.
 
 use super::crosslink_export::{mz, ExportContext};
-use sage_core::crosslink::{rank_score, CrosslinkMatch, LinkKind, Overlap, PairClass};
+use sage_core::crosslink::{link_key, rank_score, CrosslinkMatch, LinkKind, Overlap};
 use sage_core::database::PeptideIx;
 
-/// The report's file name, in the results folder
+/// The CSM report's file name, in the results folder
 pub const FILE: &str = "crosslinks_CSMs.csv";
-/// CSM q-values of the confidence classes: High at or below 1%, Medium at or below 5%
+/// The unique-crosslink report's file name, in the results folder
+pub const UNIQUE_FILE: &str = "crosslinks_unique.csv";
+/// FDR levels of the confidence classes (CSM and crosslink q-values both at
+/// or below them): High 1%, Medium 5%
 pub const HIGH: f32 = 0.01;
 pub const MEDIUM: f32 = 0.05;
 
@@ -115,18 +125,105 @@ fn fixed(x: f64, digits: usize) -> String {
     }
 }
 
-/// The report, and how many CSMs it holds at each confidence: `(bytes, high, medium)`
-pub fn csm_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames: &[String]) -> anyhow::Result<(Vec<u8>, usize, usize)> {
-    let mut rows: Vec<&CrosslinkMatch> = matches.iter().filter(|m| m.class == PairClass::TT && m.spectrum_q <= MEDIUM).collect();
-    rows.sort_by(|a, b| {
-        a.spectrum_q
-            .total_cmp(&b.spectrum_q)
-            .then(rank_score(b).total_cmp(&rank_score(a)))
-            .then(b.hyperscore.total_cmp(&a.hyperscore))
-            .then(a.psm_id.cmp(&b.psm_id))
-    });
-    let blocks = rows.iter().map(|m| members(m).len()).max().unwrap_or(2).max(2);
+/// Report order: High before Medium, then by CSM q-value, score, hyperscore
+/// and id
+fn report_order(a: &CrosslinkMatch, b: &CrosslinkMatch) -> std::cmp::Ordering {
+    b.accepted(HIGH)
+        .cmp(&a.accepted(HIGH))
+        .then(a.spectrum_q.total_cmp(&b.spectrum_q))
+        .then(rank_score(b).total_cmp(&rank_score(a)))
+        .then(b.hyperscore.total_cmp(&a.hyperscore))
+        .then(a.psm_id.cmp(&b.psm_id))
+}
+
+/// The columns both reports give a match's crosslink: `Crosslink type`,
+/// `Topology`, `Peptides`, `Sequence` and `Crosslinks`
+fn crosslink_columns(ctx: &ExportContext, m: &CrosslinkMatch) -> Vec<String> {
     let db = ctx.db;
+    let peptides = members(m);
+    let starts: Vec<_> = peptides.iter().map(|(ix, _)| ctx.starts_of(*ix)).collect();
+    let residue = |p: usize, site: u16| db[peptides[p].0].sequence.get(site as usize).map_or('?', |&c| c as char);
+    // a link residue in the first protein of its peptide
+    let in_protein = |p: usize, site: u16| match starts[p].first() {
+        Some((name, Some(start))) => format!("{}:{}{}", short_name(name), residue(p, site), start + site as usize),
+        Some((name, None)) => format!("{}:{}?", short_name(name), residue(p, site)),
+        None => format!("?:{}?", residue(p, site)),
+    };
+    let crosslinks = links(m)
+        .iter()
+        .map(|&(a, sa, b, sb)| format!("{}-{}", in_protein(a, sa), in_protein(b, sb)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let sequence = peptides
+        .iter()
+        .map(|(ix, _)| String::from_utf8_lossy(&db[*ix].sequence).to_string())
+        .collect::<Vec<_>>()
+        .join("-");
+    vec![crosslink_type(m).to_string(), topology(m), peptides.len().to_string(), sequence, crosslinks]
+}
+
+/// The headers of [`peptide_columns`]
+fn peptide_headers(blocks: usize, scored: bool) -> Vec<String> {
+    let names: &[&str] = if scored {
+        &["Peptide", "Modified peptide", "Link sites", "Proteins", "Peptide start", "Protein link sites", "Score", "Matched ions"]
+    } else {
+        &["Peptide", "Modified peptide", "Link sites", "Proteins", "Peptide start", "Protein link sites"]
+    };
+    (0..blocks)
+        .flat_map(|i| {
+            let x = (b'A' + i as u8) as char;
+            names.iter().map(move |name| format!("{name} {x}"))
+        })
+        .collect()
+}
+
+/// Each peptide's columns, for `blocks` peptides (empty past the match's
+/// own): `Peptide`, `Modified peptide`, `Link sites`, `Proteins`, `Peptide
+/// start`, `Protein link sites`, and with `scored` its `Score` and `Matched
+/// ions`
+fn peptide_columns(ctx: &ExportContext, m: &CrosslinkMatch, blocks: usize, scored: bool) -> Vec<String> {
+    let db = ctx.db;
+    let peptides = members(m);
+    let scores = peptide_scores(m);
+    let width = if scored { 8 } else { 6 };
+    let mut out = Vec::with_capacity(blocks * width);
+    for i in 0..blocks {
+        let Some((ix, sites)) = peptides.get(i) else {
+            out.extend(std::iter::repeat_n(String::new(), width));
+            continue;
+        };
+        let p = &db[*ix];
+        let starts = ctx.starts_of(*ix);
+        let residue = |site: u16| p.sequence.get(site as usize).map_or('?', |&c| c as char);
+        let site_text = |offset: Option<usize>| {
+            sites
+                .iter()
+                .map(|&s| format!("{}{}", residue(s), offset.map_or("?".to_string(), |o| (o + s as usize).to_string())))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        out.push(String::from_utf8_lossy(&p.sequence).to_string());
+        out.push(p.display(&db.modifications).to_string());
+        out.push(site_text(Some(1)));
+        out.push(starts.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(";"));
+        out.push(starts.iter().map(|(_, s)| s.map_or("?".to_string(), |s| s.to_string())).collect::<Vec<_>>().join(";"));
+        out.push(starts.iter().map(|(_, s)| site_text(*s)).collect::<Vec<_>>().join(";"));
+        if scored {
+            let (score, matched) = scores.get(i).copied().unwrap_or((None, 0));
+            out.push(score.map(|s| fixed(s, 2)).unwrap_or_default());
+            out.push(matched.to_string());
+        }
+    }
+    out
+}
+
+/// The CSM report, and how many CSMs it holds at each confidence: `(bytes,
+/// high, medium)`. `high` is the CSM count of the log and sage-gui at 1% FDR,
+/// and the rows of `crosslinks_FDRfiltered.sage.tsv`.
+pub fn csm_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames: &[String]) -> anyhow::Result<(Vec<u8>, usize, usize)> {
+    let mut rows: Vec<&CrosslinkMatch> = matches.iter().filter(|m| m.accepted(MEDIUM)).collect();
+    rows.sort_by(|a, b| report_order(a, b));
+    let blocks = rows.iter().map(|m| members(m).len()).max().unwrap_or(2).max(2);
     let linker = crosslinker(ctx);
 
     let mut wtr = csv::WriterBuilder::new().from_writer(vec![]);
@@ -158,54 +255,27 @@ pub fn csm_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames: &[
     .iter()
     .map(|s| s.to_string())
     .collect();
-    for i in 0..blocks {
-        let x = (b'A' + i as u8) as char;
-        for name in ["Peptide", "Modified peptide", "Link sites", "Proteins", "Peptide start", "Protein link sites", "Score", "Matched ions"] {
-            header.push(format!("{name} {x}"));
-        }
-    }
+    header.extend(peptide_headers(blocks, true));
     wtr.write_record(&header)?;
 
     let (mut high, mut medium) = (0, 0);
     for m in rows {
         ctx.progress.add(1);
-        if m.spectrum_q <= HIGH {
+        let is_high = m.accepted(HIGH);
+        if is_high {
             high += 1;
         } else {
             medium += 1;
         }
-        let peptides = members(m);
-        let scores = peptide_scores(m);
-        // each peptide's proteins and 1-based start in each
-        let starts: Vec<_> = peptides.iter().map(|(ix, _)| ctx.starts_of(*ix)).collect();
-        let residue = |p: usize, site: u16| db[peptides[p].0].sequence.get(site as usize).map_or('?', |&c| c as char);
-        // a link residue in the first protein of its peptide
-        let in_protein = |p: usize, site: u16| match starts[p].first() {
-            Some((name, Some(start))) => format!("{}:{}{}", short_name(name), residue(p, site), start + site as usize),
-            Some((name, None)) => format!("{}:{}?", short_name(name), residue(p, site)),
-            None => format!("?:{}?", residue(p, site)),
-        };
-        let crosslinks = links(m)
-            .iter()
-            .map(|&(a, sa, b, sb)| format!("{}-{}", in_protein(a, sa), in_protein(b, sb)))
-            .collect::<Vec<_>>()
-            .join("; ");
-        let sequence = peptides
-            .iter()
-            .map(|(ix, _)| String::from_utf8_lossy(&db[*ix].sequence).to_string())
-            .collect::<Vec<_>>()
-            .join("-");
         let file = filenames.get(m.file_id).cloned().unwrap_or_else(|| m.file_id.to_string());
         let mut record = vec![
             m.psm_id.to_string(),
-            (if m.spectrum_q <= HIGH { "High" } else { "Medium" }).to_string(),
+            (if is_high { "High" } else { "Medium" }).to_string(),
             m.spectrum_q.to_string(),
             m.crosslink_q.to_string(),
-            crosslink_type(m).to_string(),
-            topology(m),
-            peptides.len().to_string(),
-            sequence,
-            crosslinks,
+        ];
+        record.extend(crosslink_columns(ctx, m));
+        record.extend([
             fixed(rank_score(m), 2),
             fixed(m.hyperscore, 2),
             if ctx.settings.is_cleavable() { m.stub_peaks.to_string() } else { String::new() },
@@ -220,30 +290,105 @@ pub fn csm_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames: &[
             fixed(m.expmass as f64, 4),
             fixed(m.calcmass as f64, 4),
             fixed(m.precursor_ppm as f64, 2),
-        ];
-        for i in 0..blocks {
-            let Some((ix, sites)) = peptides.get(i) else {
-                record.extend(std::iter::repeat_n(String::new(), 8));
-                continue;
-            };
-            let p = &db[*ix];
-            let site_text = |offset: Option<usize>| {
-                sites
-                    .iter()
-                    .map(|&s| format!("{}{}", residue(i, s), offset.map_or("?".to_string(), |o| (o + s as usize).to_string())))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            };
-            let (score, matched) = scores.get(i).copied().unwrap_or((None, 0));
-            record.push(String::from_utf8_lossy(&p.sequence).to_string());
-            record.push(p.display(&db.modifications).to_string());
-            record.push(site_text(Some(1)));
-            record.push(starts[i].iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(";"));
-            record.push(starts[i].iter().map(|(_, s)| s.map_or("?".to_string(), |s| s.to_string())).collect::<Vec<_>>().join(";"));
-            record.push(starts[i].iter().map(|(_, s)| site_text(*s)).collect::<Vec<_>>().join(";"));
-            record.push(score.map(|s| fixed(s, 2)).unwrap_or_default());
-            record.push(matched.to_string());
+        ]);
+        record.extend(peptide_columns(ctx, m, blocks, true));
+        wtr.write_record(&record)?;
+    }
+    wtr.flush()?;
+    Ok((wtr.into_inner()?, high, medium))
+}
+
+/// The unique crosslinks of the CSMs accepted at 5%: their best CSM first, by
+/// link (peptide pair, loop-link or multivalent species with its link sites,
+/// modified forms apart, as `crosslink_q` counts them)
+pub fn unique_crosslinks(matches: &[CrosslinkMatch]) -> Vec<Vec<&CrosslinkMatch>> {
+    let mut groups: std::collections::HashMap<(u32, u16, u32, u16, u64), Vec<&CrosslinkMatch>> = Default::default();
+    for m in matches.iter().filter(|m| m.accepted(MEDIUM)) {
+        groups.entry(link_key(m)).or_default().push(m);
+    }
+    let mut rows: Vec<Vec<&CrosslinkMatch>> = groups.into_values().collect();
+    for g in &mut rows {
+        g.sort_by(|a, b| report_order(a, b));
+    }
+    // High before Medium, then by the crosslink q-value and the best CSM
+    rows.sort_by(|a, b| {
+        b[0].accepted(HIGH)
+            .cmp(&a[0].accepted(HIGH))
+            .then(a[0].crosslink_q.total_cmp(&b[0].crosslink_q))
+            .then(report_order(a[0], b[0]))
+    });
+    rows
+}
+
+/// The unique-crosslink report: one row per crosslink of
+/// [`unique_crosslinks`], and how many it holds at each confidence: `(bytes,
+/// high, medium)`. `High`: one of its CSMs is accepted at 1% FDR, so `high` is
+/// the count of unique crosslinks in the log and sage-gui. The scores, the
+/// spectrum and the peptides' columns are those of its best CSM.
+pub fn unique_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames: &[String]) -> anyhow::Result<(Vec<u8>, usize, usize)> {
+    let rows = unique_crosslinks(matches);
+    let blocks = rows.iter().map(|g| members(g[0]).len()).max().unwrap_or(2).max(2);
+    let linker = crosslinker(ctx);
+
+    let mut wtr = csv::WriterBuilder::new().from_writer(vec![]);
+    let mut header: Vec<String> = [
+        "Confidence",
+        "Crosslink q-value",
+        "Best CSM q-value",
+        "CSMs at 1% FDR",
+        "CSMs at 5% FDR",
+        "Crosslink type",
+        "Topology",
+        "Peptides",
+        "Sequence",
+        "Crosslinks",
+        "Best score",
+        "Best hyperscore",
+        "Charges",
+        "Spectrum files",
+        "Crosslinker",
+        "Best CSM ID",
+        "Best CSM spectrum file",
+        "Best CSM scan",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    header.extend(peptide_headers(blocks, false));
+    wtr.write_record(&header)?;
+
+    let (mut high, mut medium) = (0, 0);
+    for g in rows {
+        ctx.progress.add(1);
+        let best = g[0];
+        let is_high = best.accepted(HIGH);
+        if is_high {
+            high += 1;
+        } else {
+            medium += 1;
         }
+        let charges: std::collections::BTreeSet<u8> = g.iter().map(|m| m.charge).collect();
+        let files: std::collections::BTreeSet<usize> = g.iter().map(|m| m.file_id).collect();
+        let file = filenames.get(best.file_id).cloned().unwrap_or_else(|| best.file_id.to_string());
+        let mut record = vec![
+            (if is_high { "High" } else { "Medium" }).to_string(),
+            best.crosslink_q.to_string(),
+            best.spectrum_q.to_string(),
+            g.iter().filter(|m| m.accepted(HIGH)).count().to_string(),
+            g.len().to_string(),
+        ];
+        record.extend(crosslink_columns(ctx, best));
+        record.extend([
+            fixed(rank_score(best), 2),
+            fixed(best.hyperscore, 2),
+            charges.iter().map(|z| z.to_string()).collect::<Vec<_>>().join(";"),
+            files.len().to_string(),
+            linker.clone(),
+            best.psm_id.to_string(),
+            file,
+            best.spec_id.clone(),
+        ]);
+        record.extend(peptide_columns(ctx, best, blocks, false));
         wtr.write_record(&record)?;
     }
     wtr.flush()?;
@@ -255,7 +400,7 @@ mod test {
     use super::super::crosslink_export::test::{csm, find, fixture};
     use super::super::crosslink_export::SpectrumFile;
     use super::*;
-    use sage_core::crosslink::{CrosslinkSettings, Reagent, Species};
+    use sage_core::crosslink::{CrosslinkSettings, PairClass, Reagent, Species};
     use sage_core::ion_series::Kind;
     use sage_core::mass::Tolerance;
 
@@ -367,5 +512,84 @@ mod test {
         assert!(text.contains("Matched ions B") && !text.contains("Peptide C"));
         assert_eq!(short_name("sp|P04050|RPB1_YEAST"), "RPB1_YEAST");
         assert_eq!(short_name("custom_protein"), "custom_protein");
+    }
+
+    /// The confidence needs both q-values, and the unique-crosslink report
+    /// has one row per crosslink, with the counts the log gives
+    #[test]
+    fn confidence_takes_both_q_values_and_unique_crosslinks_are_counted_once() {
+        let (db, statics, variables, proteins) = fixture();
+        let settings = CrosslinkSettings::default();
+        let files = vec![SpectrumFile::from_name("run01.raw"), SpectrumFile::from_name("run02.raw")];
+        let ctx = ExportContext {
+            db: &db,
+            settings: &settings,
+            files: &files,
+            proteins: &proteins,
+            fasta_name: "test.fasta",
+            fragment_tol: Tolerance::Ppm(-10.0, 10.0),
+            ion_kinds: &[Kind::B, Kind::Y],
+            static_mods: &statics,
+            variable_mods: &variables,
+            precursor_tol: Tolerance::Ppm(-10.0, 10.0),
+            version: "test",
+            progress: Default::default(),
+            starts: Default::default(),
+        };
+        let a = find(&db, "MAGLEKVSTAAM[+15.9949]QR", false);
+        let b = find(&db, "C[+57.021465]DKEFR", false);
+        let c = find(&db, "STKPLEK", false);
+        let names = ["run01.raw".to_string(), "run02.raw".to_string()];
+        // one pair seen three times: at 1%, at 5% only (CSM q 3%), and in the second file at 1%
+        let mut pair1 = csm(a, Some(b), (5, 2), PairClass::TT, 1, 0.002);
+        pair1.psm_id = 11;
+        pair1.hyperscore = 50.0;
+        let mut pair2 = pair1.clone();
+        pair2.psm_id = 12;
+        pair2.spectrum_q = 0.03;
+        pair2.charge = 3;
+        let mut pair3 = pair1.clone();
+        pair3.psm_id = 13;
+        pair3.file_id = 1;
+        pair3.spectrum_q = 0.004;
+        // a loop-link whose CSM is at 1% but whose crosslink is at 2%: Medium, not High
+        let mut looped = csm(c, None, (6, 2), PairClass::TT, 1, 0.02);
+        looped.psm_id = 21;
+        looped.spectrum_q = 0.004;
+        // a CSM at 2% whose crosslink is at 20%: in neither report
+        let mut weak = csm(c, None, (2, 6), PairClass::TT, 1, 0.2);
+        weak.psm_id = 31;
+        weak.spectrum_q = 0.02;
+        let matches = vec![weak, looped, pair2, pair1, pair3];
+
+        let (bytes, high, medium) = csm_report(&ctx, &matches, &names).unwrap();
+        let rows = read(bytes);
+        assert_eq!((rows.len(), high, medium), (4, 2, 2), "both q-values at 5%; High: both at 1%");
+        let confidence = |id: &str| rows.iter().find(|r| r["CSM ID"] == id).map(|r| r["Confidence"].clone());
+        assert_eq!(confidence("11").as_deref(), Some("High"));
+        assert_eq!(confidence("13").as_deref(), Some("High"));
+        assert_eq!(confidence("12").as_deref(), Some("Medium"), "the CSM's own q-value at 3%");
+        assert_eq!(confidence("21").as_deref(), Some("Medium"), "the crosslink's q-value at 2%");
+        assert_eq!(confidence("31"), None);
+        assert_eq!(rows.iter().take(2).map(|r| r["Confidence"].as_str()).collect::<Vec<_>>(), ["High", "High"]);
+
+        let (bytes, high, medium) = unique_report(&ctx, &matches, &names).unwrap();
+        let rows = read(bytes);
+        assert_eq!((rows.len(), high, medium), (2, 1, 1), "one row per crosslink");
+        let pair = &rows[0];
+        assert_eq!(pair["Confidence"], "High");
+        assert_eq!(pair["Crosslink type"], "Inter-protein");
+        assert_eq!((pair["CSMs at 1% FDR"].as_str(), pair["CSMs at 5% FDR"].as_str()), ("2", "3"));
+        assert_eq!(pair["Charges"], "3;4");
+        assert_eq!(pair["Spectrum files"], "2");
+        assert_eq!(pair["Best CSM ID"], "11", "the best: High, lowest CSM q-value");
+        assert_eq!(pair["Best CSM spectrum file"], "run01.raw");
+        assert_eq!(pair["Crosslinks"], "ONE_HUMAN:K6-TWO_HUMAN:K7");
+        assert_eq!(pair["Link sites B"], "K3");
+        assert!(!pair.contains_key("Score A"), "no per-peptide scores");
+        let looped = &rows[1];
+        assert_eq!((looped["Confidence"].as_str(), looped["Crosslink type"].as_str()), ("Medium", "Loop-link"));
+        assert_eq!((looped["CSMs at 1% FDR"].as_str(), looped["CSMs at 5% FDR"].as_str()), ("0", "1"));
+        assert_eq!(unique_crosslinks(&matches).len(), 2);
     }
 }

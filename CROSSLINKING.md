@@ -43,10 +43,13 @@ before. Two strategies are used, chosen by the reagent:
 | `linear_spectrum_fdr` | `0.01` | `skip_linear_spectra`: the PSM q-value at which a linear match explains its spectrum |
 | `require_complete_doublets` | `false` | cleavable only: require a doublet (two stub peaks) of *both* peptides. Default: a doublet of one peptide; the partner's mass follows from the precursor, and its stub peaks are counted in `stub_peaks` but not required (asymmetric linkers: one stub peak of the partner's own arm is) |
 | `precursor_window` | `true` | learn each run's precursor mass error from the confident matches of a first pass and accept only matches within the central 99% of it, see [FDR](#fdr-of-crosslink-searches). `false`: one pass, the whole precursor tolerance |
+| `precursors` | `"ms1"` | the precursors each MS2 spectrum is searched at, see [Precursors](#precursors): `ms1` the instrument's and those XNova finds in the MS1 scans; `instrument` the instrument's only; `file` the instrument's and those of `precursor_lists` |
+| `precursor_lists` | none | `precursors` `"file"`: another program's lists (PepPre, Crux Bullseye, or a table), as files or folders |
 | `residues` | `"K"` | residues the linker reacts with (e.g. `"KST"`) |
 | `protein_nterm` | `true` | allow linking the protein N-terminal amine |
 | `site1`, `site2` | none | heterobifunctional chemistry, set both: what each end reacts with, as residue letters plus `[` (protein N-terminus) and `]` (protein C-terminus). Replaces `residues` / `protein_nterm`; overrides a reagent's sites |
 | `allow_cterm_residue` | `false` | allow linking a peptide's C-terminal residue when it is not the protein C-terminus |
+| `favor_lysine` | `true` | when a K (or the free protein N-terminus) and an S, T or Y explain a spectrum equally well, link the K, see [Ties between link sites](#ties-between-link-sites). `false`: the residue nearer the peptide's N-terminus |
 | `loop_links` | `true` | also search loop-links (both ends of the linker on one peptide) |
 | `multivalent` | off | also search species held together by 2 up to this many linkers (`2`–`4`), see [Multivalent crosslinks](#multivalent-crosslinks). Non-cleavable and MS-cleavable linkers; the search space grows steeply, so use it with small protein sets |
 | `candidates` | `30` | linear "seed" peptides per spectrum used to find partners |
@@ -58,10 +61,14 @@ the FDR, and for viewers that filter themselves). `crosslinks_FDRfiltered.sage.t
 has the same columns but only the accepted results: target-target matches with
 both `spectrum_q` <= 0.01 and `crosslink_q` <= 0.01, so that the unique
 crosslinks counted from it are at 1% FDR too (see
-[FDR of crosslink searches](#fdr-of-crosslink-searches)); the log gives its
-CSMs and unique crosslinks. `crosslinks_CSMs.csv`
-is a report to read: the target matches at 5% FDR, each peptide in columns of its
-own (see [CSM report](#csm-report)). A linear peptide search of the same
+[FDR of crosslink searches](#fdr-of-crosslink-searches)); the log and sage-gui
+give its CSMs (its rows) and unique crosslinks, split into two-peptide
+crosslinks (of them inter-protein), loop-links and multivalent species.
+`crosslinks_CSMs.csv` is a report to read: the target matches accepted at 5%
+FDR, one row per CSM, each peptide in columns of its own (see
+[CSM report](#csm-report)); `crosslinks_unique.csv` has one row per unique
+crosslink (see [Unique-crosslink report](#unique-crosslink-report)). Their
+`High` rows are the matches and crosslinks the log counts at 1%. A linear peptide search of the same
 spectra also runs first (`"linear_search"`, on unless set to `false`) and writes the usual bottom-up
 results: `results.sage.tsv` (PSMs), `peptides.sage.tsv` (peptides at 1% FDR) and `proteins.sage.tsv`
 (their protein groups, each with its `protein_group_q`), plus the LFQ/TMT tables and HTML report when
@@ -139,7 +146,9 @@ used again in later searches.
   listed in a table and at the end of the **Reagent** menu, which shows the
   name while that crosslinker is set up.
   * **Use** sets it up for the search. The search settings (backend, peaks,
-    loop-links, ...) stay as they are.
+    loop-links, ...) stay as they are. **Favor K** (see
+    [Ties between link sites](#ties-between-link-sites)) is saved with each
+    crosslinker, so one chemistry can be kept both ways under two names.
   * **Edit** sets it up above, so you can change it with the usual controls
     and rename it. **Save changes** replaces the saved crosslinker; **Cancel**
     keeps it as it was and restores the reagent from before.
@@ -156,9 +165,126 @@ Both lists are kept on this computer in `%APPDATA%\sage-gui\library.json`,
 apart from the search settings. The file is written as soon as something is
 saved, edited or deleted, and can be copied to another computer. A saved
 crosslinker is written like the `crosslink` settings above (`mass`, `cleavable`,
-`residues` / `protein_nterm` or `site1` / `site2`), with a `name`. The name is
+`residues` / `protein_nterm` or `site1` / `site2`, and `favor_lysine` when it
+is off), with a `name`. The name is
 not part of the search settings: Sage runs a saved crosslinker as a custom
 reagent with its mass, stubs and sites, and the exports call it `custom`.
+
+## Ties between link sites
+
+A peptide with a K and an S, T or Y near it can often be linked at either: when
+the spectrum has no fragment ion between the two residues, both sites explain it
+exactly as well, with the same score. NHS esters (DSS, BS3, DSSO, DSBU, PhoX,
+...) react mostly with amines, the K's and the protein N-terminus, and only
+weakly with the hydroxyls of S, T and Y. So by default (`favor_lysine`, **Favor
+K** in sage-gui) such a tie goes to the K. Without it, the residue nearer the
+peptide's N-terminus is taken, often an S, T or Y before the K.
+
+- Only ties change. No score does, and a site whose ions explain the spectrum
+  better is kept, S, T and Y included. So every spectrum keeps its peptides,
+  score and spectrum q-value. The crosslink q-value can move a little: it is
+  counted per peptide pair and sites, and site variants of one pair now merge.
+- It applies to every search: two peptides, loop-links, MS-cleavable linkers and
+  multivalent species. It acts at linker ends that react with K and with S, T or
+  Y (`residues` `"KSTY"`, or a site like SDA's `KSTY[`), and nowhere else: K-only
+  residues have nothing to choose between, EDC's and DMTMM's amine end neither,
+  and SDA's carbene end, which takes any residue, has no preference.
+- On two HEK293T BS3 runs of Cao et al. 2026 (PXD071417) searched with `KSTY`
+  and `min_linked_peaks` 0, a fifth of the CSMs at 1% FDR had such a tie. With
+  the ties settled on the K, XNova placed 6 points more of pLink 3's CSMs
+  (pLink searched K only) at pLink's sites: 26.5% to 32.6% at 1%. The same
+  CSMs passed, and the share with an S, T or Y end fell from 29% to 11%. With
+  `min_linked_peaks` 2 a tenth of the CSMs had a tie.
+- Turn it off to see the sites exactly as the search order gives them, or for a
+  linker whose S, T or Y reactions should count as equal.
+
+## Precursors
+
+The instrument records one precursor per MS2 scan, picked while it acquires.
+For heavy, highly charged crosslinked peptides that pick is often off: the
+monoisotopic peak is small and it takes the second or third isotope peak, the
+charge is wrong, or another ion was isolated with the chosen one and is what
+fragmented. On two HEK293T BS3 runs, 30% of pLink 3's crosslink-spectrum matches
+used such a precursor, found by its pParse. So XNova searches more precursors
+per spectrum (`precursors`, **Precursors** on sage-gui's Crosslinking tab). Each
+spectrum keeps its best match, and the `precursor` column of
+`crosslinks.sage.tsv` says which precursor that explains (0 = the instrument's).
+
+- **`ms1`** (the default): XNova's own finder.
+  - For each MS2 scan it takes the MS1 peaks inside the isolation window, in
+    the MS1 scan the instrument names and the next one, and follows isotope
+    envelopes there at charges 2 to 8.
+  - It fits each envelope to the averagine pattern of its mass to place its
+    monoisotopic peak, and searches up to 3 of the strongest besides the
+    instrument's own.
+  - Thermo `.raw` and mzML files. Bruker `.d` files keep the instrument's
+    precursor (below), and MGF files, which have no MS1 scans, too.
+  - Bruker `.d` files: on the Pol II DSSO runs, the finder at each precursor's
+    ion mobility (MS1 peaks within 2.5% of its 1/K0, envelopes of its own ion
+    only) gave 1,367 crosslink-spectrum matches at 1% instead of 1,206 (no
+    entrapment twin among them), but 271 unique crosslinks instead of 285 (the
+    20 lost had crosslink q 1-2%). It took 45% more time and three times the
+    memory, to read the MS1 frames. Taking every envelope in the window
+    instead, 78% of them other ions, raised the FDR thresholds so far that the
+    crosslinks at 1% fell to 361. With PhoX, a non-cleavable crosslinker
+    (PXD018189: a five-protein mix and a HeLa lysate on a timsTOF Pro), every
+    envelope did not break the search, but the finder added no unique
+    crosslinks either: 13-20% more crosslink-spectrum matches at 1% at the same
+    false share, unique crosslinks within 3% of the instrument search's, for
+    1.7-2.8 times the time. So it is off for `.d` files.
+  - Bruker `.d` files, precursors without a monoisotopic m/z or charge (3-11%
+    in the Pol II runs): they are searched at the charges their ion mobility
+    allows. A charge is left out where the run's precursors of that charge form
+    a mobility band at that m/z (median and robust spread of 1/K0 per 50 Th)
+    and this one lies more than three spreads from it. The log counts them,
+    for example
+    `- precursors without a charge (Bruker .d): 5,264 of 155,268 MS2 spectra; ...`.
+    This also applies with `file`.
+  - The log counts them, for example
+    `- precursors from MS1 scans: 141,271 more for 76,227 of 113,956 MS2 spectra (194 ms)`.
+- **`instrument`**: the instrument's precursor only. The fastest.
+- **`file`**: the instrument's and those another program lists, in
+  `precursor_lists` (files, or folders: every `.tsv`, `.csv` and `.ms2` file in
+  them and their subfolders).
+  - PepPre: `PepPreIsolated -f tsv` writes one `<run>.precursor.tsv` per
+    spectrum file. Give `precursor_lists` its output folder.
+  - Crux Bullseye: `bullseye.pid.ms2` (its `.no-pid.ms2` is left out). Put each
+    in a folder named after its run (`E5_BS3_DDA\bullseye.pid.ms2`), or rename
+    it `E5_BS3_DDA.pid.ms2`.
+  - Any table with a header and the columns `file`, `scan`, `mz` and `charge`
+    (tab- or comma-separated), or `scan`, `mz` and `z` for one run, named
+    after it.
+  - A list without a `file` column belongs to the spectrum file its own name
+    starts with, or else to the one its folder is named after. Scans are
+    matched by scan number (Thermo `.raw` and mzML). Files in a folder that are
+    not lists, or match no spectrum file, are left out with a line in the log.
+
+On the two HEK293T BS3 runs of Cao et al. 2026 (PXD071417), with
+`min_linked_peaks` 0 and residues K, against pLink 3's crosslink-spectrum
+matches (CSMs) and an entrapment of shuffled twin proteins for the false share:
+
+| `precursors` | pLink's CSMs found at 1% FDR | true CSMs at 1% (false share) | crosslink search |
+|---|---|---|---|
+| `instrument` | 37.5% | 3,294 (0.24%) | 10 min |
+| `ms1` | 46.3% | 4,111 (0.34%) | 26 min |
+| `file`, PepPre's lists | 47.1% | 4,157 (0.29%) | 29 min, and PepPre's own 6 min per file |
+| `file`, Bullseye's lists | 41.0% | 3,635 (0.16%) | 14 min, and Bullseye's own |
+| pLink's own precursors, for reference | 48.6% | | |
+
+The MS-cleavable search (DSSO, DSBU, ...) searches the added precursors the
+same way. On the two synthetic DSSO libraries of the FDR tests (Beveridge et
+al. 2020, PXD014337; Matzinger et al. 2022, PXD029252), where every true
+crosslink is known, `ms1` against `instrument` at 1% (CSM and crosslink q):
+
+| library | CSMs | true FDR (strict / lenient) | unique links (false) |
+|---|---|---|---|
+| Cas9, `instrument` | 695 | 1.29% / 0.86% | 140 (6) |
+| Cas9, `ms1` | 1,455 | 0.89% / 0.62% | 163 (6) |
+| ribosome, `instrument` | 1,587 | 8.32% / 0.95% | 509 (44) |
+| ribosome, `ms1` | 3,141 | 7.90% / 0.76% | 538 (49) |
+
+(The ribosome library's strict count includes its one-residue-off peptides,
+the same with and without the finder.)
 
 ## Required database settings
 
@@ -664,14 +790,32 @@ After the crosslink search, sage.exe makes the crosslink results in numbered
 parts, each announced and then timed:
 
 ```
-crosslink results 3 of 10: crosslinks.sage.tsv and crosslinks_FDRfiltered.sage.tsv (110,854 matches)
+crosslink results 3 of 11: crosslinks.sage.tsv and crosslinks_FDRfiltered.sage.tsv (110,854 matches)
 wrote crosslinks_FDRfiltered.sage.tsv (2161 target crosslink-spectrum matches of 577 unique crosslinks, both at 1% FDR)
 - crosslinks.sage.tsv and crosslinks_FDRfiltered.sage.tsv: 488 ms, 226,919 matches/s
 ```
 
+The first part, the crosslink FDR, ends with the counts at 1% FDR that
+sage-gui shows, as the files hold them (CSM and crosslink q-values both at 1%):
+
+```
+discovered 2161 target crosslink-spectrum matches at 1% FDR
+discovered 577 unique target crosslinks at 1% FDR
+discovered 412 unique target two-peptide crosslinks at 1% FDR
+discovered 9 unique target inter-protein crosslinks at 1% FDR
+discovered 165 unique target loop-links at 1% FDR
+```
+
+The CSMs are the rows of `crosslinks_FDRfiltered.sage.tsv` (and the High rows
+of `crosslinks_CSMs.csv`), the unique crosslinks the High rows of
+`crosslinks_unique.csv`; the two-peptide crosslinks (inter-protein among them),
+loop-links and multivalent species (with `multivalent`) add up to them. Up to
+v1.9.12 the CSM count took the CSM q-value alone.
+
 The parts are the crosslink FDR, the crosslink spectral library, the spectrum
 positions the viewers need (MGF, mzML without scan numbers), the two TSV files,
-the crosslinked proteins' FASTA files, the CSM report, the xiVIEW, ProXL and
+the crosslinked proteins' FASTA files, the CSM report, the unique-crosslink
+report, the xiVIEW, ProXL and
 mzIdentML files, the Annotator file, LFQ, SILAC, and the quality control with
 results.json, as the search has them. A part that runs longer than 15 s writes
 `progress:` lines with the matches done, the rate and the time left. sage-gui's
@@ -690,11 +834,12 @@ true ones gather on fewer crosslinks with many CSMs, so the unique crosslinks
 of the CSMs at 1% hold several times more than 1% false ones (on two synthetic
 DSSO libraries, 12.3% and 5.3% true FDR, against 4.1% and 2.1% with
 `crosslink_q` <= 0.01 as well, as measured by the maintainer of Sage Plus).
-`crosslinks_FDRfiltered.sage.tsv`, the crosslinked-protein FASTA files, the
-crosslink plot and the spectral library require both q-values within the
-level; the log's count of unique crosslinks and xiVIEW (the matches of the
-crosslinks at the level) go by `crosslink_q`. The CSM report
-(`crosslinks_CSMs.csv`) is per CSM, with both q-values in its columns.
+`crosslinks_FDRfiltered.sage.tsv`, the counts in the log and sage-gui, the
+confidence of the CSM and unique-crosslink reports, the crosslinked-protein
+FASTA files, the crosslink plot and the spectral library require both q-values
+within the level; xiVIEW (the matches of the crosslinks at the level) goes by
+`crosslink_q`. The CSM report (`crosslinks_CSMs.csv`) is per CSM, with both
+q-values in its columns.
 
 * **Pairs are ranked by their weaker peptide:** the smaller of `score_a` and
   `score_b`, then the joint `hyperscore`. A pair is only as good as its weaker
@@ -762,12 +907,16 @@ crosslinks at the level) go by `crosslink_q`. The CSM report
 
 `crosslinks_CSMs.csv` lists the accepted crosslink-spectrum matches as a table
 to read, in the manner of MS Annika's and xiSEARCH's CSM tables (it opens in
-Excel). Every target CSM at 5% FDR or better is a row, best first: pairs,
+Excel). Every target CSM accepted at 5% FDR or better (its CSM and crosslink
+q-values both at most 5%) is a row, High first, then best first: pairs,
 loop-links and multivalent species alike. Decoys are left out; they and every
 other candidate stay in `crosslinks.sage.tsv`.
 
 * **The match:** `CSM ID` (`psm_id` of `crosslinks.sage.tsv`), `Confidence`
-  (`High`: CSM q-value at most 1%, `Medium`: at most 5%), `CSM q-value`,
+  (`High`: CSM and crosslink q-values both at most 1%, the rows of
+  `crosslinks_FDRfiltered.sage.tsv` and the CSMs the log and sage-gui count at
+  1% FDR; `Medium`: both at most 5%; up to v1.9.12 the CSM q-value alone
+  decided), `CSM q-value`,
   `Crosslink q-value`, `Crosslink type` (`Inter-protein`, `Intra-protein`,
   `Homomeric` for two copies of one peptide sequence, modified alike or not,
   as `overlap` `identical` in `crosslinks.sage.tsv`, `Loop-link`, `Multivalent`),
@@ -792,6 +941,37 @@ other candidate stay in `crosslinks.sage.tsv`.
   (in each protein, `;` between proteins), `Score` (the peptide's own) and
   `Matched ions`.
 
+## Unique-crosslink report
+
+`crosslinks_unique.csv` has one row per unique crosslink: a peptide pair, a
+loop-link or a multivalent species, with its link sites (modified forms of a
+peptide apart, as the crosslink q-value counts them), for every crosslink with
+a target CSM accepted at 5% FDR. Its `High` rows (a CSM accepted at 1%) are
+the unique crosslinks the log and sage-gui count at 1% FDR, so the figure on
+the screen is a number of rows of this file. High rows come first, then by the
+crosslink q-value and the best CSM.
+
+* `Confidence`, `Crosslink q-value`, `Best CSM q-value`, `CSMs at 1% FDR` and
+  `CSMs at 5% FDR` (how many spectra show it), then `Crosslink type`,
+  `Topology`, `Peptides`, `Sequence` and `Crosslinks` as in the CSM report.
+* `Best score` and `Best hyperscore`, `Charges` (of its CSMs, `;` between
+  them), `Spectrum files` (how many have a CSM of it), `Crosslinker`, and its
+  best CSM: `Best CSM ID` (`psm_id`, also the `CSM ID` of the CSM report),
+  `Best CSM spectrum file` and `Best CSM scan`.
+* Each peptide's columns as in the CSM report, without its score: `Peptide`,
+  `Modified peptide`, `Link sites`, `Proteins`, `Peptide start` and `Protein
+  link sites`.
+
+**Why the files hold more rows than the crosslinks counted.** One crosslink is
+usually seen in several spectra (charge states, repeated MS2 scans, several
+runs), and each spectrum is a row of `crosslinks_CSMs.csv` and
+`crosslinks_FDRfiltered.sage.tsv`; on two HEK293T BS3 runs there were about
+three CSMs per crosslink. `crosslinks_CSMs.csv` also holds the Medium (5%)
+rows, and `crosslinks.sage.tsv` every candidate match, decoys and matches far
+above 1% included. And the unique crosslinks count loop-links too, which in
+lysates can be most of them: the log and sage-gui give them apart (two-peptide
+crosslinks, of them inter-protein, loop-links, multivalent species).
+
 ## Output columns
 
 `link_a` / `link_b` are 1-based residue positions *within* `peptide_a` /
@@ -801,6 +981,10 @@ target-target, -1 otherwise; `class` is `TT`/`TD`/`DD` (loop-links: `TT`/`DD`).
 `linked_a` / `linked_b` count those that carry the linker (non-cleavable linkers
 only, see `min_linked_peaks`). With two crosslink databases, `database_a` /
 `database_b` say which one each peptide is from (`1`, `2` or `1+2`).
+`precursor` says which of its spectrum's precursors the match explains: 0 the
+instrument's, 1 and up those found in its MS1 scans or listed for it (see
+[Precursors](#precursors)); `expmass`, `charge` and `precursor_ppm` are that
+precursor's.
 
 `overlap` compares a pair's two sequences, with I and L alike and modifications
 set aside: `identical` for one sequence twice (such pairs have an FDR group of

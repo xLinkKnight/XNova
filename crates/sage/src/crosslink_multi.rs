@@ -189,6 +189,12 @@ fn choose(
     }
 }
 
+/// Amine ends among `chosen`, the residues of `ends` (`(key, required role)`)
+/// on `peptide`: what breaks a tie of scores (`favor_lysine`)
+fn amine_ends(favor: AmineFavor, peptide: &Peptide, ends: &[(usize, u8)], chosen: &[usize]) -> u8 {
+    ends.iter().zip(chosen).filter(|&(&(_, role), &site)| favor.at(peptide, site, role)).count() as u8
+}
+
 /// Masses of one stub on each of `arms` (any of an arm's short, long and alt
 /// stubs), summed; distinct sums only
 fn stub_sums(arms: &[&ArmStubs]) -> Vec<f32> {
@@ -254,11 +260,13 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
         if sites.len() < ends.len() {
             return None;
         }
-        let mut best: Option<(f64, ChainFit)> = None;
+        // best score, then (on equal scores) most amine ends (`favor_lysine`)
+        let mut best: Option<(f64, u8, ChainFit)> = None;
         let mut chosen: Vec<usize> = Vec::with_capacity(ends.len());
         let mut used = vec![false; sites.len()];
         let min_peaks = self.settings.min_chain_peaks;
         let min_linked = self.settings.min_linked_peaks;
+        let favor = self.amine_favor;
         let mut visit = |chosen: &[usize]| {
             let mut all: Vec<(Kind, f32)> = Vec::new();
             let mut shifted: Vec<(Kind, f32)> = Vec::new();
@@ -294,12 +302,13 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                 return;
             }
             let score = tally.score(self.scorer.score_type);
-            if best.as_ref().is_none_or(|b| score > b.0) {
-                best = Some((score, ChainFit { tally, linked, sites: chosen.to_vec() }));
+            let amines = amine_ends(favor, peptide, ends, chosen);
+            if best.as_ref().is_none_or(|b| score > b.0 || (score == b.0 && amines > b.1)) {
+                best = Some((score, amines, ChainFit { tally, linked, sites: chosen.to_vec() }));
             }
         };
         choose(0, ends, &sites, &mut used, &mut chosen, &mut visit);
-        best.map(|(_, fit)| fit)
+        best.map(|(_, _, fit)| fit)
     }
 
     /// MS-cleavable linkers: one peptide of a species whose linkers all broke.
@@ -331,7 +340,9 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
             return None;
         }
         let min_peaks = self.settings.min_chain_peaks;
-        let mut best: Option<(f64, CleavedFit)> = None;
+        // best score, then (on equal scores) most amine ends (`favor_lysine`)
+        let mut best: Option<(f64, u8, CleavedFit)> = None;
+        let favor = self.amine_favor;
         let mut visit = |chosen: &[usize]| {
             let mut all: Vec<(Kind, f32)> = Vec::new();
             let mut stubbed: Vec<(Kind, f32)> = Vec::new();
@@ -360,14 +371,15 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                 return;
             }
             let score = tally.score(self.scorer.score_type);
-            if best.as_ref().is_none_or(|b| score > b.0) {
+            let amines = amine_ends(favor, peptide, ends, chosen);
+            if best.as_ref().is_none_or(|b| score > b.0 || (score == b.0 && amines > b.1)) {
                 let linked = match_ions(query, &stubbed, max_fragment_charge, tol).matched();
-                best = Some((score, CleavedFit { tally, linked, sites: chosen.to_vec(), doublet }));
+                best = Some((score, amines, CleavedFit { tally, linked, sites: chosen.to_vec(), doublet }));
             }
         };
         let (mut chosen, mut used) = (Vec::with_capacity(ends.len()), vec![false; sites.len()]);
         choose(0, ends, &sites, &mut used, &mut chosen, &mut visit);
-        best.map(|(_, fit)| fit)
+        best.map(|(_, _, fit)| fit)
     }
 
     /// MS-cleavable linkers: score one arrangement of `peptides`. Every peptide
@@ -517,18 +529,11 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
         // MS-cleavable linkers: scored as broken, with their stubs
         let stubs = cfg.stubs();
         let asymmetric = stubs.as_ref().is_some_and(|s| s.other.is_some());
-        let mz = precursor.mz - PROTON;
-        let charges: Vec<u8> = match precursor.charge {
-            Some(z) if !sc.override_precursor_charge => vec![z],
-            _ => (sc.min_precursor_charge..=sc.max_precursor_charge).collect(),
-        };
-
         let mut found: Vec<CrosslinkMatch> = Vec::new();
         let mut scored = 0u32;
-        for charge in charges {
-            let mass = mz * charge as f32;
+        for (mass, charge, iso_lo, iso_hi) in self.precursor_hypotheses(precursor) {
             let max_fc = frag_charge_bound(sc.max_fragment_charge, charge);
-            let largest = sc.precursor_tol.bounds(mass - sc.min_isotope_err as f32 * NEUTRON).1;
+            let largest = sc.precursor_tol.bounds(mass - iso_lo as f32 * NEUTRON).1;
             // a seed is at most the precursor less two linkers and one more peptide
             let seed_limit = largest - 2.0 * linker - min_peptide_mass;
             if seed_limit < min_peptide_mass {
@@ -555,7 +560,7 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
             // each species (peptides as a sorted list, its links) once per charge
             let mut seen: HashSet<(Vec<u32>, Vec<(u8, u8)>)> = HashSet::new();
 
-            for iso in sc.min_isotope_err..=sc.max_isotope_err {
+            for iso in iso_lo..=iso_hi {
                 let m = mass - iso as f32 * NEUTRON;
                 let (lo, hi) = sc.precursor_tol.bounds(m);
                 for k in 2..=valency as usize {

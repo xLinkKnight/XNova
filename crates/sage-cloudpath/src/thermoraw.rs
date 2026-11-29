@@ -159,6 +159,7 @@ fn convert(record: SpectrumRecord, file_id: usize) -> RawSpectrum {
                 let half = width as f32 / 2.0;
                 Tolerance::Da(-half, half)
             }),
+            isolation_target: value.target_mz.filter(|&mz| plausible_precursor_mz(mz)).map(|mz| mz as f32),
             ..Default::default()
         })
     });

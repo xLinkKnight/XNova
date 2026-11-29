@@ -37,6 +37,8 @@ pub struct SavedLinker {
     pub protein_nterm: bool,
     pub site1: Site,
     pub site2: Site,
+    /// On equal scores, link the K rather than an S, T or Y (`favor_lysine`)
+    pub favor_lysine: bool,
 }
 
 impl SavedLinker {
@@ -59,6 +61,7 @@ impl SavedLinker {
             protein_nterm: xl.protein_nterm,
             site1: xl.site1.clone(),
             site2: xl.site2.clone(),
+            favor_lysine: xl.favor_lysine,
         }
     }
 
@@ -80,6 +83,7 @@ impl SavedLinker {
         xl.protein_nterm = self.protein_nterm;
         xl.site1 = self.site1.clone();
         xl.site2 = self.site2.clone();
+        xl.favor_lysine = self.favor_lysine;
     }
 
     /// Is `xl` set up with this crosslinker?
@@ -106,6 +110,7 @@ impl SavedLinker {
             && self.cleavable == o.cleavable
             && self.asymmetric == o.asymmetric
             && self.two_sites == o.two_sites
+            && self.favor_lysine == o.favor_lysine
             && stubs
             && sites
     }
@@ -137,10 +142,11 @@ impl SavedLinker {
         }
     }
 
-    /// Mass, stubs and sites in one line
+    /// Mass, stubs and sites in one line (and `favor_lysine` when off)
     pub fn summary(&self) -> String {
         let flat = |t: String| t.replace('\n', "; ");
-        format!("{} Da, {}; reacts with {}", number(self.mass), flat(self.stubs_text()), flat(self.sites_text()))
+        let ties = if self.favor_lysine { "" } else { "; K not favoured on equal scores" };
+        format!("{} Da, {}; reacts with {}{ties}", number(self.mass), flat(self.stubs_text()), flat(self.sites_text()))
     }
 
     /// In the form of Sage's `crosslink` settings, with a name
@@ -164,6 +170,10 @@ impl SavedLinker {
         } else {
             m.insert("residues".into(), json!(self.residues));
             m.insert("protein_nterm".into(), json!(self.protein_nterm));
+        }
+        // only when off, as in Sage's settings (on by default)
+        if !self.favor_lysine {
+            m.insert("favor_lysine".into(), json!(false));
         }
         Value::Object(m)
     }
@@ -209,6 +219,8 @@ impl SavedLinker {
             l.residues = v.get("residues").and_then(Value::as_str).unwrap_or("K").trim().to_string();
             l.protein_nterm = v.get("protein_nterm").and_then(Value::as_bool).unwrap_or(true);
         }
+        // saved before the setting existed: on, Sage's default
+        l.favor_lysine = v.get("favor_lysine").and_then(Value::as_bool).unwrap_or(true);
         Some(l)
     }
 }
@@ -1171,6 +1183,32 @@ mod test {
     }
 
     use crate::settings::Settings;
+
+    #[test]
+    fn a_saved_linker_keeps_its_k_preference() {
+        let path = temp_file("favor_lysine");
+        let mut lib = Library::load_from(&path);
+        let mut bs3 = with(Reagent::Bs3);
+        bs3.residues = "KSTY".into();
+        bs3.favor_lysine = false;
+        lib.put_linker(SavedLinker::from_crosslink("BS3, first site", &bs3), None).unwrap();
+        let back = Library::load_from(&path);
+        let saved = &back.crosslinkers[0];
+        assert!(!saved.favor_lysine);
+        assert!(saved.summary().ends_with("; K not favoured on equal scores"), "{}", saved.summary());
+        // applied, it sets the search; favouring K, the same chemistry is another crosslinker
+        let mut xl = with(Reagent::Dss);
+        saved.apply(&mut xl);
+        assert!(!xl.favor_lysine && saved.matches(&xl));
+        xl.favor_lysine = true;
+        assert!(!saved.matches(&xl));
+        // saved before the setting existed: on
+        let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        file["crosslinkers"][0].as_object_mut().unwrap().remove("favor_lysine");
+        std::fs::write(&path, file.to_string()).unwrap();
+        assert!(Library::load_from(&path).crosslinkers[0].favor_lysine);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 
     #[test]
     fn library_round_trips_through_its_file() {

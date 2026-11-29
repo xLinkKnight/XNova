@@ -204,6 +204,10 @@ fn result_label(what: &str) -> String {
         "target MS1 peaks" => "Quantified precursors (LFQ)",
         "target crosslink-spectrum matches" => "Crosslink-spectrum matches (CSMs)",
         "unique target crosslinks" => "Unique crosslinks",
+        "unique target two-peptide crosslinks" => "- two-peptide crosslinks",
+        "unique target inter-protein crosslinks" => "- of them inter-protein",
+        "unique target loop-links" => "- loop-links",
+        "unique target multivalent species" => "- multivalent species",
         "target crosslink MS1 peaks" => "Quantified crosslinks (LFQ)",
         other => other,
     };
@@ -1142,9 +1146,22 @@ mod test {
             "=== crosslink results ===",
             "crosslink results 1 of 8: crosslink FDR (1,000 matches)",
             "precursor mass window of a.d: -3.0 to +4.0 ppm (5 matches outside, left out)",
-            "discovered 300 target crosslink-spectrum matches at 1% FDR"]);
+            "discovered 300 target crosslink-spectrum matches at 1% FDR",
+            "discovered 120 unique target crosslinks at 1% FDR",
+            "discovered 70 unique target two-peptide crosslinks at 1% FDR",
+            "discovered 4 unique target inter-protein crosslinks at 1% FDR",
+            "discovered 50 unique target loop-links at 1% FDR"]);
         assert_eq!(t.stage(), Stage::Results);
         assert_eq!(t.activity(), "Results, part 1 of 8: crosslink FDR");
+        {
+            // the unique crosslinks split by kind, in the log's order, below their total
+            let labels: Vec<&str> = t.metrics.iter().map(|(l, _)| l.as_str()).collect();
+            let at = |k: &str| labels.iter().position(|l| *l == k);
+            let (total, pairs) = (at("Unique crosslinks at 1% FDR"), at("- two-peptide crosslinks at 1% FDR"));
+            assert!(matches!((total, pairs), (Some(x), Some(y)) if x < y), "{labels:?}");
+            assert!(at("- of them inter-protein at 1% FDR").is_some() && at("- loop-links at 1% FDR").is_some(), "{labels:?}");
+            assert_eq!(t.identifications(), Some(300));
+        }
         let at_part_one = t.fraction();
         step(&mut t, &["- crosslink FDR: 118 ms, 8,474 matches/s",
             "crosslink results 7 of 8: crosslinks.mzid for xiVIEW and PRIDE (1,000 matches)",

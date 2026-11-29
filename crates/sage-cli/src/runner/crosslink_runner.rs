@@ -10,8 +10,8 @@ use crate::telemetry;
 use log::info;
 use rayon::prelude::*;
 use sage_core::crosslink::{
-    assign_q_values, assign_q_values_in_window, CrosslinkMatch, CrosslinkScorer, CrosslinkSettings, LinkKind,
-    Overlap, PairClass,
+    assign_q_values, assign_q_values_in_window, link_key, CrosslinkMatch, CrosslinkScorer, CrosslinkSettings,
+    LinkKind, Overlap, PairClass,
 };
 use sage_core::crosslink_quant::{quantify_lfq, CrosslinkLfq};
 use sage_core::mass::Tolerance;
@@ -32,6 +32,46 @@ const FDR_FILTERED: &str = "crosslinks_FDRfiltered.sage.tsv";
 pub const LINEAR_PROTEINS: &str = "LinearProteins.fasta";
 
 type Reporters = HashMap<(usize, String), (f32, Vec<f32>)>;
+
+/// The accepted results at an FDR level, counted as the files hold them:
+/// target-target CSMs with both q-values within it (the rows of
+/// `crosslinks_FDRfiltered.sage.tsv` at 1%, the `High` rows of
+/// `crosslinks_CSMs.csv`), and their unique crosslinks (the `High` rows of
+/// `crosslinks_unique.csv`), by kind
+#[derive(Debug, Default, PartialEq)]
+struct Accepted {
+    csms: usize,
+    unique: usize,
+    /// two-peptide crosslinks, pairs of one peptide twice included
+    pairs: usize,
+    /// of the pairs: two peptides of different proteins
+    inter: usize,
+    loops: usize,
+    multivalent: usize,
+}
+
+impl Accepted {
+    fn of(matches: &[CrosslinkMatch], level: f32) -> Self {
+        let mut first: HashMap<(u32, u16, u32, u16, u64), &CrosslinkMatch> = HashMap::new();
+        let mut csms = 0;
+        for m in matches.iter().filter(|m| m.accepted(level)) {
+            csms += 1;
+            first.entry(link_key(m)).or_insert(m);
+        }
+        let mut out = Accepted { csms, unique: first.len(), ..Default::default() };
+        for m in first.values() {
+            match m.kind {
+                LinkKind::Inter => {
+                    out.pairs += 1;
+                    out.inter += usize::from(!m.intra_protein && m.overlap != Overlap::Identical);
+                }
+                LinkKind::Loop => out.loops += 1,
+                LinkKind::Multi => out.multivalent += 1,
+            }
+        }
+        out
+    }
+}
 
 /// The matches at 1% FDR in each FDR group (see `sage_core::crosslink`'s
 /// `fdr_group`): targets, target-decoy and decoy-decoy matches, as the FDR
@@ -594,7 +634,9 @@ impl Runner {
         found: CrosslinkChunks,
     ) -> anyhow::Result<telemetry::Telemetry> {
         use super::crosslink_export::{proxl_xml, xiview_csv, ExportContext, SpectrumFile};
-        use super::crosslink_report::{csm_report, members, FILE as REPORT, MEDIUM};
+        use super::crosslink_report::{
+            csm_report, members, unique_report, FILE as REPORT, MEDIUM, UNIQUE_FILE as UNIQUE,
+        };
         info!("=== crosslink results ===");
         let CrosslinkChunks { mut matches, ms1_spectra, reporters, searched } = found;
         // telemetry counts the spectra searched for crosslinks
@@ -629,7 +671,7 @@ impl Runner {
             .collect();
 
         let mut parts = Parts {
-            n: 8 + library.is_some() as usize
+            n: 9 + library.is_some() as usize
                 + !reread.is_empty() as usize
                 + annotator as usize
                 + lfq as usize
@@ -638,9 +680,9 @@ impl Runner {
         };
 
         let part = parts.start("crosslink FDR", matches.len(), "matches", false);
-        let (csms, links) = if settings.precursor_window {
+        if settings.precursor_window {
             // each run's precursor mass error, learned from a first pass
-            let (counts, windows) = assign_q_values_in_window(&mut matches);
+            let (_, windows) = assign_q_values_in_window(&mut matches);
             if windows.is_empty() {
                 info!("precursor mass window: too few confident matches to learn it from; none applied");
             }
@@ -651,14 +693,25 @@ impl Runner {
                 let name = filenames.get(file).map(String::as_str).unwrap_or_default();
                 info!("precursor mass window of {name}: {lo:+.1} to {hi:+.1} ppm ({outside} matches outside, left out)");
             }
-            counts
         } else {
-            assign_q_values(&mut matches)
-        };
+            assign_q_values(&mut matches);
+        }
         matches.sort_by(|a, b| b.hyperscore.total_cmp(&a.hyperscore));
         log_fdr_groups(&matches);
-        info!("discovered {} target crosslink-spectrum matches at 1% FDR", csms);
-        info!("discovered {} unique target crosslinks at 1% FDR", links);
+        // counted as the result files hold them (both q-values at 1%), so the
+        // figures sage-gui shows are the rows of crosslinks_FDRfiltered.sage.tsv
+        // and the High rows of crosslinks_unique.csv
+        let found = Accepted::of(&matches, FDR_CUTOFF);
+        info!("discovered {} target crosslink-spectrum matches at 1% FDR", found.csms);
+        info!("discovered {} unique target crosslinks at 1% FDR", found.unique);
+        info!("discovered {} unique target two-peptide crosslinks at 1% FDR", found.pairs);
+        info!("discovered {} unique target inter-protein crosslinks at 1% FDR", found.inter);
+        if settings.loop_links {
+            info!("discovered {} unique target loop-links at 1% FDR", found.loops);
+        }
+        if settings.multivalent.is_some() {
+            info!("discovered {} unique target multivalent species at 1% FDR", found.multivalent);
+        }
         part.done();
 
         if let Some(library) = &library {
@@ -767,13 +820,29 @@ impl Runner {
             part.done();
 
             // the CSM report: every kind of match, multivalent species too
-            let rows = matches.iter().filter(|m| m.class == PairClass::TT && m.spectrum_q <= MEDIUM).count();
+            let rows = matches.iter().filter(|m| m.accepted(MEDIUM)).count();
             let part = parts.start(REPORT, rows, "matches", true);
             ctx.progress = part.counter();
             let (report, high, medium) = csm_report(&ctx, &matches, &filenames)?;
             let path = self.make_path(REPORT);
             sage_cloudpath::write_bytes_sync(&path, report)?;
             info!("wrote {REPORT}: {high} target crosslink-spectrum matches at 1% FDR (High), {medium} more at 5% (Medium)");
+            written.push(path);
+            part.done();
+
+            // the unique-crosslink report: one row per crosslink, as the log and sage-gui count them
+            let crosslinks = matches
+                .iter()
+                .filter(|m| m.accepted(MEDIUM))
+                .map(link_key)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            let part = parts.start(UNIQUE, crosslinks, "crosslinks", true);
+            ctx.progress = part.counter();
+            let (report, high, medium) = unique_report(&ctx, &matches, &filenames)?;
+            let path = self.make_path(UNIQUE);
+            sage_cloudpath::write_bytes_sync(&path, report)?;
+            info!("wrote {UNIQUE}: {high} unique target crosslinks at 1% FDR (High), {medium} more at 5% (Medium)");
             written.push(path);
             part.done();
 
@@ -957,6 +1026,7 @@ impl Runner {
             "species",
             "topology_peaks",
             "overlap",
+            "precursor",
         ]
         .into_iter()
         .map(String::from)
@@ -1039,6 +1109,7 @@ impl Runner {
                 m.species.as_deref().map(|s| species_text(db, s)).unwrap_or_default(),
                 m.species.as_deref().map(|s| s.topology_peaks.to_string()).unwrap_or_default(),
                 overlap(m).to_string(),
+                m.precursor.to_string(),
             ];
             record.extend(absolute_positions(ctx, m, letters.len()));
             if silac {
