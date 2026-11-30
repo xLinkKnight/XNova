@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v2.1.5] - 2026-11-30
 
 ### Added
 - **Diagnostic ions of each crosslinker** (`crosslink.diagnostic_ions`, the "Diagnostic ions" table of sage-gui's Crosslinking tab; GitHub issue #3). Peaks a linked lysine leaves besides the backbone ions (Steigenberger et al., Int J Mass Spectrom 2019): for DSS/BS3, DSG/BS2G and PhoX, M1 to M3 at fixed m/z and three ions of the pair (the lysine immonium of one peptide still linked to the whole other one, its NH3 loss, and the other peptide with the whole linker); for DSSO, DSBU, DSAU, DSPU and cliXlink, the lysine immonium with each stub and its NH3 loss.
@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - K+thiol-NH3 of DSSO and cliXlink (3): on seven ribosome-library searches, 3,940 -> 3,985 unique residue pairs at 1% (2.23% -> 2.16% true FDR), most of it at proteome scale.
   - With `"diagnostic_scoring": false` the results are v2.1.0's, row for row (checked on eight searches).
 - **TG2 (transglutaminase 2)** preset (`"reagent": "tg2"`): the enzyme's ε-(γ-glutamyl)lysine isopeptide bond, a lysine (`site1`) to a glutamine (`site2`), with NH3 released (-17.026549 Da; ProForma `Formula:H-3N-1`). Its diagnostic ions: the K-Q isopeptide immonium ion at m/z 212.1394 (C10H18N3O2+) and its NH3 loss at 195.1128, and the two peptides the isopeptide bond releases when it breaks (the lysine peptide whole, the glutamine peptide less NH3). The lysine immonium - NH3 (84.0808) and protonated pipecolic acid (130.0863) are not among them: they come from any lysine (130.0863 was in 51-77% of all MS2 spectra of two crosslinked lysates).
+
+### Changed
+- **README benchmark** redone with XNova 2.1.5 (the same 17 searches): 679 unique crosslinks at each tool's 1% FDR, 2.2% truly false, as low as MaxLynx (2.1.0: 681 at 2.3%); 645 after a score cutoff to a true 1% (649); with all 20,334 human proteins 316 and 577 (310 and 565), 1.3% and 2.3% false.
 
 ## [v2.1.0] - 2026-11-30
 
