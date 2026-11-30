@@ -4,7 +4,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v2.1.0] - 2026-11-30
+
+### Added
+- **README: a benchmark against six crosslink search engines** on the synthetic ribosome library of Matzinger et al. 2022, where every true crosslink is known: XNova next to MeroX, MS Annika, XlinkX, pLink 2, MaxLynx and xiSEARCH, with the true FDR, in three figures (light and dark).
 
 ### Changed
 - **Crosslink FDR: a crosslink's CSMs count, and pairs of one peptide twice can pass.** Measured on two data sets:
