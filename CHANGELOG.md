@@ -4,6 +4,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Crosslink FDR: a crosslink's CSMs count, and pairs of one peptide twice can pass.** Measured on two data sets:
+  - the synthetic ribosome library of Matzinger et al. 2022 (PXD029252), whose true FDR is known, as 11 runs: three replicates, and the library mixed 1:5 with HEK peptides, directly and after SEC, with 171 to 20,334 proteins;
+  - the HEK293T BS3 entrapment of Cao et al. 2026 (a shuffled twin of every protein).
+
+  The changes:
+  - **A crosslink's CSMs count:** at the crosslink level, two different peptides rank by their best CSM's score plus 6 ln(CSMs). False crosslinks usually rest on one CSM, true ones on several.
+  - **Pairs of one peptide twice** keep their own FDR group, with two changes:
+    - the pairs' estimate `max(TD, DD) / TT` instead of `(decoys + 1) / targets`;
+    - their crosslinks need two or more CSMs (`crosslink_q` 1 otherwise).
+
+    With the `+ 1`, none passed at 1% in the library, where 100 such crosslinks can form and are true. Now 41-70 per run do, 3 of 618 false. In the BS3 entrapment, 13-26 per run pass at 1%, none false.
+
+  Together, the unique residue pairs at 1%:
+  - the 11 library runs: 5,298 -> 6,478 (+22%), at 2.10% true FDR against 2.00%;
+  - the three DSSO replicates: 600 -> 681 on average (2.2% -> 2.3% false); after a score cutoff to a true 1%, 571 -> 649;
+  - with all 20,334 human proteins: 209 -> 310 (the 1:5 mix) and 340 -> 565 (its SEC fractions);
+  - the BS3 entrapment runs: 10-24 more each, at the same or a lower false share.
+- **Only each spectrum's best match takes part in the crosslink FDR.** With `report_psms` above 1, the other matches get `spectrum_q` and `crosslink_q` of 1. Before, they counted as targets and decoys: on the ribosome library, 10 matches per spectrum took the unique crosslinks at 1% from 651 to 445.
+
+### Fixed
+- **`delta_next` of crosslink matches** is now the lead over the next candidate that is another crosslink, from all of a spectrum's candidates. It was taken after the cut to `report_psms`, so with the default of one match per spectrum it was the hyperscore itself.
+
 ## [v2.0.0] - 2026-11-29
 
 ### Added

@@ -2123,12 +2123,14 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
             m.charge_guessed = guessed;
         }
         found.sort_by(|a, b| b.hyperscore.total_cmp(&a.hyperscore));
-        found.truncate(self.scorer.report_psms.max(1));
+        let keep = self.scorer.report_psms.max(1);
+        // from every candidate, before the cut to `report_psms`
+        let leads = leads_over_next(&found, keep);
+        found.truncate(keep);
         let db = self.scorer.db;
         for idx in 0..found.len() {
-            let next = found.get(idx + 1).map(|m| m.hyperscore).unwrap_or_default();
             found[idx].rank = idx as u32 + 1;
-            found[idx].delta_next = found[idx].hyperscore - next;
+            found[idx].delta_next = leads[idx];
             found[idx].pairs_scored = pairs_scored;
             if let (LinkKind::Inter, Some(beta)) = (found[idx].kind, found[idx].beta) {
                 found[idx].overlap = Overlap::of(&db[found[idx].alpha].sequence, &db[beta].sequence);
@@ -2656,6 +2658,27 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
     }
 }
 
+/// `delta_next` of the first `keep` of a spectrum's candidates, `sorted` best
+/// first by hyperscore: each one's lead over the next candidate that is
+/// another crosslink (other peptides or link sites, [`link_key`]). The same
+/// crosslink at another precursor or charge is no alternative to it. With
+/// none, the lead is the hyperscore itself. Taken from every candidate, so
+/// that it means the same whatever `report_psms` keeps (up to v2.0.0 it was
+/// taken after the cut, and with one match per spectrum, the default, it was
+/// the hyperscore).
+fn leads_over_next(sorted: &[CrosslinkMatch], keep: usize) -> Vec<f64> {
+    sorted
+        .iter()
+        .take(keep)
+        .enumerate()
+        .map(|(i, m)| {
+            let key = link_key(m);
+            let next = sorted[i + 1..].iter().find(|o| link_key(o) != key).map_or(0.0, |o| o.hyperscore);
+            m.hyperscore - next
+        })
+        .collect()
+}
+
 /// Candidate *neutral* masses for every peak, sorted ascending.
 ///
 /// Deisotoped peaks with an assigned charge already hold a neutral mass. Peaks
@@ -2813,16 +2836,12 @@ pub fn rank_score(m: &CrosslinkMatch) -> f64 {
 /// groups are large, the estimate held there, and a `+ 1` cost one library a
 /// sixth of its unique crosslinks for three fewer false ones.
 ///
-/// Pairs of one peptide twice ([`Overlap::Identical`]) are single peptides
-/// too. A chance match of one is a single wrong peptide, so it is both
-/// targets or both decoys, and its weaker chain is as good as its stronger:
-/// such pairs outrank chance pairs of two peptides. Among the intra-protein
-/// pairs, their decoy-decoy pairs set the threshold for all while their
-/// targets passed on the strength of the others. On two HEK293T BS3 runs
-/// searched with a shuffled twin of every protein (entrapment), 25-35% of
-/// them at 5% FDR were false, against at most 0.2% of the other
-/// intra-protein pairs; in a group of their own with this estimate, 2.4%,
-/// and with `decoys / targets` 11-15%: the group is small.
+/// Pairs of one peptide twice ([`Overlap::Identical`]) have a group of their
+/// own (see [`fdr_group`]) and the pairs' estimate. A chance match of one is a
+/// single wrong peptide, both targets or both decoys, so `max(TD, DD)` is its
+/// decoy-decoy count. Their own `+ 1` (v1.9.12 to v2.0.0) held every one of
+/// them back in a library where they are true; what keeps the false ones out
+/// is that their crosslinks need two CSMs (see [`assign_q_values`]).
 fn q_from_sorted(classes: &[PairClass], single: bool) -> Vec<f32> {
     let (mut tt, mut td, mut dd) = (0f64, 0f64, 0f64);
     let mut q = Vec::with_capacity(classes.len());
@@ -2875,9 +2894,9 @@ fn q_multivalent(species: &[(bool, u8)]) -> Vec<f32> {
 /// multivalent species and pairs of one peptide twice. Intra-protein links
 /// are far more likely to be true than inter-protein links, so pooling them
 /// would hide inter-protein false positives (Fischer & Rappsilber, Anal.
-/// Chem. 2017). Pairs of one peptide twice are single peptides to the FDR,
-/// and far more often false than the other intra-protein pairs (see
-/// [`q_from_sorted`]).
+/// Chem. 2017). Pairs of one peptide twice are far more often false than the
+/// other intra-protein pairs in a lysate, and among them their decoy-decoy
+/// pairs set the threshold for all (see [`assign_q_values`]).
 ///
 /// Matches of precursors without a recorded charge form the same five groups
 /// of their own. Each such spectrum is searched at every charge of
@@ -2937,16 +2956,50 @@ pub fn link_key(m: &CrosslinkMatch) -> (u32, u16, u32, u16, u64) {
 }
 
 /// Assign `spectrum_q` (per CSM) and `crosslink_q` (per unique peptide pair +
-/// sites, scored by its best CSM), separately within each FDR group, ranked
-/// by [`rank_score`].
+/// sites), separately within each FDR group. CSMs are ranked by
+/// [`rank_score`], crosslinks by their best CSM's and the CSMs they have:
 ///
-/// Returns `(target CSMs, unique target crosslinks)` at 1% FDR. A crosslink
-/// with matches in two groups (a recorded and a guessed charge) counts once,
-/// as in `crosslinks_FDRfiltered.sage.tsv`.
+/// * **Rank 1 only.** Only each spectrum's best match takes part; the others
+///   (`report_psms` above 1) get q-values of 1. Up to v2.0.0 a spectrum's
+///   lower-ranked candidates, mostly chance matches, counted as targets and
+///   decoys: on a synthetic DSSO library, keeping 10 per spectrum took the
+///   unique crosslinks at 1% from 651 to 445.
+/// * **A crosslink's CSMs count.** Two different peptides rank by their best
+///   CSM's [`rank_score`] plus [`CSM_SUPPORT`] x ln(their CSMs in the group).
+///   A false crosslink usually rests on one CSM, a true one on several, and a
+///   decoy crosslink seldom has two. On the ribosome library of Matzinger et
+///   al. 2022 (PXD029252), searched as 11 runs with the answer known (three
+///   replicates, the library mixed 1:5 with HEK peptides directly and after
+///   SEC, 171 to 20,334 proteins), the accepted single-CSM crosslinks were
+///   4-30% false and the others 0-1.4%. With the rule below, the unique
+///   residue pairs at 1% went from 5,913 to 6,478 (true FDR 1.84% to 2.10%),
+///   and with all 20,334 proteins from 250 to 310 (the 1:5 mix) and from 408
+///   to 565 (its SEC fractions). On HEK293T BS3 runs searched with a shuffled
+///   twin of every protein (entrapment), they stayed within 4 crosslinks of
+///   what they were, at the same false share.
+/// * **Pairs of one peptide twice need [`MIN_IDENTICAL_CSMS`] CSMs** for their
+///   crosslink to pass; with fewer, its `crosslink_q` is 1. With the `+ 1` of
+///   their group (v1.9.12 to v2.0.0) none passed in that library, where 100
+///   such links can form and are true; this way 41-70 per run did, 3 of 618
+///   false. In the BS3 entrapment, 13-26 per run pass at 1%, none false: the
+///   false ones there had a single CSM.
+///
+/// Returns `(target CSMs, unique target crosslinks)` at 1% FDR, by `spectrum_q`
+/// and `crosslink_q` apart. A crosslink with matches in two groups (a recorded
+/// and a guessed charge) counts once, as in `crosslinks_FDRfiltered.sage.tsv`.
 pub fn assign_q_values(matches: &mut [CrosslinkMatch]) -> (usize, usize) {
     let all = vec![true; matches.len()];
     assign_q(matches, &all)
 }
+
+/// Weight of a crosslink's CSMs in its rank: two different peptides rank by
+/// their best CSM's [`rank_score`] + `CSM_SUPPORT` x ln(their CSMs). Of 3 and
+/// 6 on the ribosome library (see [`assign_q_values`]), 6 gave as many
+/// crosslinks at a lower true FDR (6,478 at 2.10% against 6,487 at 2.22%).
+pub const CSM_SUPPORT: f64 = 6.0;
+
+/// CSMs a crosslink of one peptide twice needs to pass (see [`assign_q_values`])
+pub const MIN_IDENTICAL_CSMS: usize = 2;
 
 /// Fewest confident matches of a run (or of all runs) to learn its precursor
 /// mass error from
@@ -3008,13 +3061,15 @@ pub fn assign_q_values_in_window(matches: &mut [CrosslinkMatch]) -> ((usize, usi
     (assign_q(matches, &inside), windows)
 }
 
-/// The q-values of the matches marked in `include`; the others get 1
+/// The q-values of the rank-1 matches marked in `include`; the others get 1
 fn assign_q(matches: &mut [CrosslinkMatch], include: &[bool]) -> (usize, usize) {
     let mut csm_count = 0;
     // passing crosslinks of every group, each once
     let mut passing = HashSet::new();
-    for (m, &inside) in matches.iter_mut().zip(include) {
-        if !inside {
+    // each spectrum's best match (rank 0: not ranked by a search, as in tests)
+    let counted: Vec<bool> = matches.iter().zip(include).map(|(m, &inside)| inside && m.rank <= 1).collect();
+    for (m, &counts) in matches.iter_mut().zip(&counted) {
+        if !counts {
             m.spectrum_q = 1.0;
             m.crosslink_q = 1.0;
         }
@@ -3025,11 +3080,12 @@ fn assign_q(matches: &mut [CrosslinkMatch], include: &[bool]) -> (usize, usize) 
     };
 
     for group in 0..2 * FDR_KINDS {
-        // single peptides: loop-links and pairs of one peptide twice
-        let single = matches!(group % FDR_KINDS, LOOP_LINKS | IDENTICAL_PAIRS);
+        let kind = group % FDR_KINDS;
+        // single peptides: loop-links
+        let single = kind == LOOP_LINKS;
         // q-values of matches sorted best first, by the group's estimate
         let q_of = |sorted: &[usize], matches: &[CrosslinkMatch]| {
-            if group % FDR_KINDS == MULTIVALENT {
+            if kind == MULTIVALENT {
                 let species: Vec<(bool, u8)> = sorted
                     .iter()
                     .map(|&i| match &matches[i].species {
@@ -3051,7 +3107,7 @@ fn assign_q(matches: &mut [CrosslinkMatch], include: &[bool]) -> (usize, usize) 
 
         // CSM level
         let mut idx = (0..matches.len())
-            .filter(|&i| include[i] && fdr_group(&matches[i]) == group)
+            .filter(|&i| counted[i] && fdr_group(&matches[i]) == group)
             .collect::<Vec<_>>();
         idx.sort_by(|&a, &b| better(&matches[a], &matches[b]));
         for (&i, q) in idx.iter().zip(q_of(&idx, matches)) {
@@ -3061,10 +3117,13 @@ fn assign_q(matches: &mut [CrosslinkMatch], include: &[bool]) -> (usize, usize) 
             }
         }
 
-        // Unique-crosslink level: best CSM per link
+        // Unique-crosslink level: best CSM per link, and its CSMs
         let mut best: HashMap<(u32, u16, u32, u16, u64), usize> = HashMap::new();
+        let mut csms: HashMap<(u32, u16, u32, u16, u64), usize> = HashMap::new();
         for &i in &idx {
-            best.entry(link_key(&matches[i]))
+            let key = link_key(&matches[i]);
+            *csms.entry(key).or_default() += 1;
+            best.entry(key)
                 .and_modify(|j| {
                     if better(&matches[i], &matches[*j]).is_lt() {
                         *j = i
@@ -3072,9 +3131,26 @@ fn assign_q(matches: &mut [CrosslinkMatch], include: &[bool]) -> (usize, usize) 
                 })
                 .or_insert(i);
         }
-        let mut reps = best.values().copied().collect::<Vec<_>>();
-        reps.sort_by(|&a, &b| better(&matches[a], &matches[b]).then(link_key(&matches[a]).cmp(&link_key(&matches[b]))));
         let mut link_q = HashMap::new();
+        // two different peptides: the best CSM's rank score + CSM_SUPPORT x ln(CSMs)
+        let support = matches!(kind, INTRA_PROTEIN | INTER_PROTEIN);
+        let mut reps: Vec<(f64, usize)> = Vec::with_capacity(best.len());
+        for (key, &i) in &best {
+            let n = csms[key];
+            if kind == IDENTICAL_PAIRS && n < MIN_IDENTICAL_CSMS {
+                // one peptide twice, too few CSMs: cannot pass
+                link_q.insert(*key, 1.0f32);
+                continue;
+            }
+            let bonus = if support { CSM_SUPPORT * (n as f64).ln() } else { 0.0 };
+            reps.push((rank_score(&matches[i]) + bonus, i));
+        }
+        reps.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then(matches[b.1].hyperscore.total_cmp(&matches[a.1].hyperscore))
+                .then_with(|| link_key(&matches[a.1]).cmp(&link_key(&matches[b.1])))
+        });
+        let reps: Vec<usize> = reps.into_iter().map(|(_, i)| i).collect();
         for (&i, q) in reps.iter().zip(q_of(&reps, matches)) {
             link_q.insert(link_key(&matches[i]), q);
             if q <= 0.01 && matches[i].class == PairClass::TT {
@@ -5708,9 +5784,9 @@ mod test {
         assert_eq!(Overlap::of(b"PEPTIDEK", b"PEPTIDER"), Distinct);
     }
 
-    /// Pairs of one peptide twice get their FDR among themselves, as single
-    /// peptides: their decoys no longer hold back the other intra-protein
-    /// pairs, and their own targets need many more targets than decoys
+    /// Pairs of one peptide twice get their FDR among themselves: their
+    /// decoys no longer hold back the other intra-protein pairs, and their
+    /// crosslinks need two CSMs
     #[test]
     fn identical_pairs_have_their_own_fdr() {
         use PairClass::*;
@@ -5724,17 +5800,101 @@ mod test {
             m.push(CrosslinkMatch { overlap: Overlap::Identical, ..pair(75.0 - i as f64, class, 500 + i, 500 + i) });
         }
         let (csms, links) = assign_q_values(&mut m);
-        assert_eq!((csms, links), (200, 200), "the pairs of two peptides only");
+        assert_eq!((csms, links), (203, 200), "three matches of one peptide twice, none of their crosslinks");
         assert!(m[..200].iter().all(|x| x.spectrum_q == 0.0), "untouched by the identical pairs' decoys");
-        // (decoys + 1) / targets: 7 / 20 after all of them
+        // the pairs' estimate, max(TD, DD) / TT: 6 / 20 after all of them
         let identical = &m[201..];
-        assert!(identical.iter().all(|x| x.spectrum_q > 0.01));
-        assert!((identical[25].spectrum_q - 7.0 / 20.0).abs() < 1e-6, "{}", identical[25].spectrum_q);
+        assert!(identical[..3].iter().all(|x| x.spectrum_q == 0.0));
+        assert!((identical[25].spectrum_q - 6.0 / 20.0).abs() < 1e-6, "{}", identical[25].spectrum_q);
+        // one CSM each: none of their crosslinks passes, at any level
+        assert!(identical.iter().all(|x| x.crosslink_q == 1.0 && !x.accepted(0.5)));
+
+        // a second CSM of each: the crosslinks above every decoy pass
+        let mut two = m.clone();
+        for i in 0..26 {
+            let mut again = two[201 + i].clone();
+            again.alpha_score -= 0.5;
+            again.beta_score -= 0.5;
+            again.hyperscore -= 1.0;
+            two.push(again);
+        }
+        assign_q_values(&mut two);
+        let passed: Vec<u32> = two.iter().filter(|x| x.overlap == Overlap::Identical && x.accepted(0.01)).map(|x| x.alpha.0).collect();
+        assert_eq!(passed.len(), 6, "both CSMs of the three crosslinks above every decoy: {passed:?}");
+        assert!(passed.iter().all(|&a| a < 503));
+
         // pooled with the other intra-protein pairs, their decoys held all those back
         for x in &mut m {
             x.overlap = Overlap::Distinct;
         }
         assert_eq!(assign_q_values(&mut m).0, 3, "only the identical targets above every decoy");
+    }
+
+    /// A crosslink's CSMs count in its rank: below two decoys by its best CSM,
+    /// a target crosslink with three CSMs passes, one with a single CSM does
+    /// not. The CSM level is unchanged.
+    #[test]
+    fn crosslinks_with_more_csms_rank_higher() {
+        use PairClass::*;
+        let pair = |score: f64, class, alpha| CrosslinkMatch { alpha_score: score, beta_score: score, ..csm(2.0 * score, class, LinkKind::Inter, alpha, Some(alpha + 1000)) };
+        let mut base: Vec<CrosslinkMatch> = (0..50).map(|i| pair(60.0 + i as f64 * 0.1, TT, i)).collect();
+        base.push(pair(56.0, TD, 200));
+        base.push(pair(55.0, TD, 201));
+        // one CSM: below both decoys, 2 / 51
+        let mut one = base.clone();
+        one.push(pair(54.0, TT, 300));
+        assign_q_values(&mut one);
+        assert!((one[52].crosslink_q - 2.0 / 51.0).abs() < 1e-6, "{}", one[52].crosslink_q);
+        // three CSMs: 54 + 6 ln 3 = 60.6, above both decoys
+        let mut three = base.clone();
+        for k in 0..3 {
+            three.push(pair(54.0 - k as f64 * 0.1, TT, 300));
+        }
+        let (_, links) = assign_q_values(&mut three);
+        assert_eq!(links, 51);
+        assert!(three[52..].iter().all(|x| x.crosslink_q == 0.0));
+        assert!(three[52..].iter().all(|x| x.spectrum_q > 0.01), "each CSM still below both decoys");
+        // decoys gain as targets do: 58 + 6 ln 3 = 64.6, among the targets
+        let mut decoy = base.clone();
+        for k in 0..3 {
+            decoy.push(pair(58.0 - k as f64 * 0.1, TD, 400));
+        }
+        assign_q_values(&mut decoy);
+        assert_eq!(decoy[..50].iter().filter(|x| x.crosslink_q > 0.0).count(), 46, "the targets below 64.6");
+    }
+
+    /// Only each spectrum's best match takes part in the FDR: the others
+    /// (`report_psms` above 1) get q-values of 1 and change nothing else
+    #[test]
+    fn only_rank_one_matches_take_part_in_the_fdr() {
+        use PairClass::*;
+        let pair = |score: f64, class, alpha, rank| CrosslinkMatch { alpha_score: score, beta_score: score, rank, ..csm(2.0 * score, class, LinkKind::Inter, alpha, Some(alpha + 1000)) };
+        let mut m: Vec<CrosslinkMatch> = (0..50).map(|i| pair(50.0 + i as f64, TT, i, 1)).collect();
+        assert_eq!(assign_q_values(&mut m), (50, 50));
+        // each spectrum's second match, as strong as the best: decoys and targets
+        for i in 0..50 {
+            m.push(pair(60.0 + i as f64, if i % 2 == 0 { TD } else { TT }, 100 + i, 2));
+        }
+        assert_eq!(assign_q_values(&mut m), (50, 50), "the second matches change nothing");
+        assert!(m[..50].iter().all(|x| x.spectrum_q == 0.0 && x.crosslink_q == 0.0));
+        assert!(m[50..].iter().all(|x| x.spectrum_q == 1.0 && x.crosslink_q == 1.0 && !x.accepted(0.5)));
+    }
+
+    /// `delta_next` is the lead over the next other crosslink among all of a
+    /// spectrum's candidates, whatever `report_psms` keeps
+    #[test]
+    fn delta_next_is_the_lead_over_the_next_other_crosslink() {
+        use PairClass::*;
+        // best first: one crosslink at two precursors, then two others
+        let sorted = vec![
+            csm(50.0, TT, LinkKind::Inter, 1, Some(2)),
+            csm(48.0, TT, LinkKind::Inter, 2, Some(1)),
+            csm(45.0, TT, LinkKind::Inter, 3, Some(4)),
+            csm(40.0, TT, LinkKind::Loop, 5, None),
+        ];
+        assert_eq!(leads_over_next(&sorted, 1), vec![5.0], "the same crosslink again is no alternative");
+        assert_eq!(leads_over_next(&sorted, 3), vec![5.0, 3.0, 5.0]);
+        assert_eq!(leads_over_next(&sorted[3..], 1), vec![40.0], "nothing else: the hyperscore");
     }
 
     #[test]

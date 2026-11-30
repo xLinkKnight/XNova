@@ -3093,7 +3093,8 @@ fn scoring_tab(ui: &mut Ui, s: &mut Settings) {
             r | ui.radio_value(&mut s.openms_score, true, "OpenMS hyperscore")
         });
         row(ui, "PSMs per spectrum", "Number of peptide matches reported per spectrum. Default 1; use \
-            e.g. 5 when rescoring with Percolator or mokapot.", |ui| num(ui, &mut s.report_psms, 1..=100, 1.0));
+            e.g. 5 when rescoring with Percolator or mokapot. In crosslink searches only each spectrum's best \
+            match takes part in the FDR; the others get q-values of 1.", |ui| num(ui, &mut s.report_psms, 1..=100, 1.0));
         row(ui, "Predict retention time", "Fit a retention time model and use the RT error as a feature for \
             rescoring (recommended). Required for LFQ.", |ui| ui.checkbox(&mut s.predict_rt, "predict RT"));
         row(ui, "Protein grouping", "Group proteins that share the same peptide evidence (parsimony).",

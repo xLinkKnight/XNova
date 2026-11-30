@@ -824,9 +824,13 @@ Progress tab shows the part under way and moves its bar with them.
 ## FDR of crosslink searches
 
 `spectrum_q` is per CSM; `crosslink_q` is per unique crosslink (peptide pair +
-sites), from its best CSM. Both are computed separately for loop-links,
-intra-protein links, inter-protein links, pairs of one peptide twice and
-multivalent species.
+sites), from its best CSM and, for two different peptides, how many CSMs it
+has. Both are computed separately for loop-links, intra-protein links,
+inter-protein links, pairs of one peptide twice and multivalent species, from
+the best match of each spectrum. With `report_psms` above 1 the other matches
+get q-values of 1. Up to v2.0.0 they counted as targets and decoys too: on a
+synthetic DSSO library, 10 matches per spectrum took the unique crosslinks at
+1% from 651 to 445.
 
 **Count crosslinks with `crosslink_q`.** A CSM q-value controls CSMs, not
 crosslinks: false matches spread over many crosslinks of one CSM each, while
@@ -847,6 +851,18 @@ q-values in its columns.
   partner matched by chance past true pairs. (MS Annika, pLink and Kojak rank
   the same way.) Loop-links and multivalent species are ranked by their
   hyperscore. The rows of `crosslinks.sage.tsv` stay sorted by hyperscore.
+* **A crosslink's CSMs count.** At the crosslink level, two different peptides
+  rank by their best CSM's score plus 6 ln(n), `n` being the crosslink's CSMs
+  in its group: a crosslink in 2 spectra gains 4.2, in 10 spectra 13.8.
+  - **Why:** a false crosslink usually rests on one CSM, a true one on several, and decoy crosslinks seldom have two.
+  - **Data:** the ribosome library of Matzinger 2022 (PXD029252), searched as 11 runs with the answer known: three replicates, and the library mixed 1:5 with HEK peptides, directly and after SEC, with 171 to 20,334 proteins.
+  - **Before:** of the crosslinks accepted at 1%, those with a single CSM were 4-30% false, the others 0-1.4%.
+  - **With the CSMs counted:**
+    - the unique residue pairs at 1% went from 5,913 to 6,478, at 2.10% true FDR against 1.84%;
+    - with all 20,334 proteins, from 250 to 310 (the 1:5 mix) and from 408 to 565 (its SEC fractions);
+    - on the HEK293T BS3 entrapment (below), they stayed within 4 crosslinks of what they were, at the same false share.
+
+  The CSM level is unchanged.
 * **Each target-decoy pair counts as one false target pair:** `TD / TT`, and
   never fewer than the decoy-decoy pairs. The classic `(TD - DD) / TT`
   (Walzthoeni 2012) assumes the two peptides of a false pair are wrong
@@ -868,8 +884,8 @@ q-values in its columns.
   of them through at 1%, all with q 0, which made up half and a seventh of the
   false matches there. Pairs keep `TD / TT`: their groups are large and that
   estimate held on both libraries.
-* **Pairs of one peptide twice: a group of their own, `(decoys + 1) /
-  targets`.** Two copies of one sequence (`overlap` `identical`: I = L,
+* **Pairs of one peptide twice: a group of their own, and two CSMs per
+  crosslink.** Two copies of one sequence (`overlap` `identical`: I = L,
   modified alike or not, such as `IMKAQALR` with `IM[UNIMOD:35]KAQALR`) are one
   peptide to the FDR. A chance match of one is a single wrong peptide, so the
   pair is two targets or two decoys, and its weaker chain is as good as its
@@ -880,14 +896,17 @@ q-values in its columns.
   2026 (PXD071417), searched against the human proteome and a shuffled twin of
   every protein (an entrapment: a match to a twin is false), 25-35% of these
   pairs at 5% FDR were false in four settings, against at most 0.2% of the
-  other intra-protein links. In their own group, with `min_linked_peaks` 0 and
-  `residues` `K`: 82 at 5%, 2.4% false; none at 1% (where 100 had passed, 10%
-  false), which as for loop-links takes 100 of them above the first decoy; and
-  the matches at 1% went from 2,897 (0.41% false) to 3,302 (0.24%). With KSTY
-  and `min_linked_peaks` 2, from 858 to 1,362 matches at 1%, and no pair of one
-  peptide twice passed at 5% either. Without the `+ 1` (`decoys / targets`),
-  59-70 of them passed at 1% with K only, but about 3% of those were false,
-  and 11-15% at 5%: the group is too small for its decoys alone.
+  other intra-protein links.
+  - **v1.9.12 to v2.0.0:** their own group, with `(decoys + 1) / targets`.
+    - With `min_linked_peaks` 0 and `residues` `K`: 82 at 5%, 2.4% false. None at 1% (where 100 had passed, 10% false): as for loop-links, that takes 100 of them above the first decoy.
+    - The matches at 1% went from 2,897 (0.41% false) to 3,302 (0.24%).
+    - With KSTY and `min_linked_peaks` 2: from 858 to 1,362 matches at 1%, and no pair of one peptide twice passed at 5% either.
+    - Without the `+ 1` (`decoys / targets`), 59-70 of them passed at 1% with K only, about 3% of them false, and 11-15% at 5%: the group is too small for its decoys alone.
+  - **The `+ 1` was too strict for libraries:** in the ribosome library above, where 100 such crosslinks can form and are true, none passed either.
+  - **Now:** the pairs' estimate (`max(TD, DD) / TT`), and a crosslink of one peptide twice passes only with two or more CSMs (otherwise its `crosslink_q` is 1).
+    - Ribosome library: 41-70 pass per run, 3 of 618 false.
+    - BS3 runs: 13-26 per run at 1%, none false. The false ones there had a single CSM.
+    - At 5% a few false ones get through: in one setting 26 at about 15% false (4 crosslinks), against 32 at 6% before.
 * **Guessed charges apart.** A precursor without a recorded charge is searched
   at every charge of `precursor_charge` and keeps its best match. Higher charges
   mean larger masses, longer peptides and higher scores by chance, so these
@@ -985,6 +1004,15 @@ only, see `min_linked_peaks`). With two crosslink databases, `database_a` /
 instrument's, 1 and up those found in its MS1 scans or listed for it (see
 [Precursors](#precursors)); `expmass`, `charge` and `precursor_ppm` are that
 precursor's.
+
+`rank` orders a spectrum's matches by hyperscore (`report_psms` of them are
+written). Only rank 1 takes part in the FDR.
+
+`delta_next` is the match's lead in hyperscore over the next candidate of its
+spectrum that is another crosslink (other peptides or link sites). It counts
+every candidate the search scored, whatever `report_psms` keeps; with none, it
+is the hyperscore. Up to v2.0.0 it was the lead over the next reported match,
+so with one match per spectrum it was the hyperscore itself.
 
 `overlap` compares a pair's two sequences, with I and L alike and modifications
 set aside: `identical` for one sequence twice (such pairs have an FDR group of
