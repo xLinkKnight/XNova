@@ -328,6 +328,7 @@ mod test {
             max_intensity: 10.0,
             link: None,
             stub_ions: Vec::new(),
+            diagnostic_ions: Vec::new(),
         };
         let ions = ions(&a);
         let h = Highlight::of(&ions, Focus::Peak(0));

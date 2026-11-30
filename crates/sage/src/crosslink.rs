@@ -198,6 +198,11 @@ pub enum Reagent {
     /// end, a diazirine on the other that UV light turns into a carbene,
     /// which reacts with any residue (XLMOD:02134)
     Sda,
+    /// Transglutaminase 2 (tissue transglutaminase): the enzyme joins a
+    /// lysine's side-chain amine to a glutamine's side-chain amide, an
+    /// ε-(γ-glutamyl)lysine isopeptide bond, and releases NH3: no linker atoms,
+    /// -17.0265 Da, always lysine to glutamine
+    Tg2,
 }
 
 /// Zero-length amide bond formation releases one water
@@ -322,6 +327,8 @@ impl Reagent {
             Reagent::Phox | Reagent::Tbdspp => 209.97181,
             // C5H6O: the carbene keeps the hydrogen of the bond it inserts into
             Reagent::Sda => 82.04186,
+            // isopeptide bond: NH3 released
+            Reagent::Tg2 => -AMMONIA,
         }
     }
 
@@ -342,6 +349,7 @@ impl Reagent {
             Reagent::Phox => "PhoX",
             Reagent::Tbdspp => "TBDSPP",
             Reagent::Sda => "SDA",
+            Reagent::Tg2 => "TG2",
         }
     }
 
@@ -353,6 +361,8 @@ impl Reagent {
             // NHS ester (amines and the weaker S, T, Y) to the diazirine's
             // carbene, which takes any residue
             Reagent::Sda => Some(("KSTY[", SDA_CARBENE)),
+            // a lysine's amine to a glutamine's amide
+            Reagent::Tg2 => Some(("K", "Q")),
             _ => None,
         }
     }
@@ -403,6 +413,171 @@ impl Reagent {
             _ => None,
         }
     }
+
+    /// The diagnostic ions a lysine linked by this reagent leaves in HCD spectra
+    /// (Steigenberger et al., Int J Mass Spectrom 2019, doi:10.1016/j.ijms.2019.116184).
+    /// Two carry a bonus, where it was measured to help: IM-NH3 of DSS, BS3,
+    /// DSG and BS2G, and K+thiol-NH3 of DSSO and cliXlink; the others are
+    /// shown only. EDC, DMTMM and SDA have none.
+    pub fn linker_ions(self) -> Vec<LinkerIon> {
+        let mut ions = match self {
+            Reagent::Dss | Reagent::Bs3 | Reagent::Dsg | Reagent::Bs2g | Reagent::Phox | Reagent::Tbdspp => {
+                amide_linker_ions(self.mass())
+            }
+            Reagent::Dsso => stub_linker_ions(&[(54.01056, "alkene"), (85.98264, "thiol"), (103.99320, "sulfenic acid")]),
+            Reagent::Dsbu => stub_linker_ions(&[(85.05276, "Bu"), (111.03203, "BuUr")]),
+            Reagent::Dsau => stub_linker_ions(&[(57.02146, "amine"), (83.00073, "isocyanate")]),
+            Reagent::Dspu => stub_linker_ions(&[(71.03711, "amine"), (97.01638, "isocyanate")]),
+            Reagent::Clixlink => stub_linker_ions(&[
+                (54.01056, "alkene"),
+                (85.98264, "thiol"),
+                (103.99320, "sulfenic acid"),
+                (163.06333, "tagged alkene"),
+                (195.03540, "tagged thiol"),
+                (213.04596, "tagged sulfenic acid"),
+            ]),
+            Reagent::Tg2 => isopeptide_ions(),
+            Reagent::Edc | Reagent::Dmtmm | Reagent::Sda => Vec::new(),
+        };
+        // A bonus only where it was measured to help (CROSSLINKING.md,
+        // "Diagnostic ions"): IM-NH3 of the aliphatic NHS esters (on HEK293T
+        // BS3 entrapment searches, 1% more CSMs at the same false share; M1-M3
+        // raised it) and DSSO's K+thiol-NH3 (on the ribosome library and its
+        // HEK mixes, 1% more unique crosslinks at a lower true FDR), with
+        // cliXlink's DSSO-like arm. Every other ion is shown only.
+        let bonus = match self {
+            Reagent::Dss | Reagent::Bs3 | Reagent::Dsg | Reagent::Bs2g => Some(("IM-NH3", 4.0)),
+            Reagent::Dsso | Reagent::Clixlink => Some(("K+thiol-NH3", 3.0)),
+            _ => None,
+        };
+        if let Some((name, bonus)) = bonus {
+            ions.iter_mut().filter(|i| i.name == name).for_each(|i| i.bonus = bonus);
+        }
+        ions
+    }
+}
+
+/// TG2's K-Q isopeptide: the immonium ion of the linked residue pair (the
+/// lysine immonium carrying the glutamine residue, or the glutamine
+/// immonium carrying the lysine residue: the same C10H18N3O2+) and its NH3
+/// loss, and the two peptides the isopeptide bond releases when it breaks in
+/// the collision cell, as Schopfer, Onder & Lockridge saw (PLoS ONE 2021,
+/// doi:10.1371/journal.pone.0254450): the lysine peptide whole, the glutamine
+/// peptide less NH3
+fn isopeptide_ions() -> Vec<LinkerIon> {
+    let ion = |name: &str, mass: f32, kind: LinkerIonKind, description: &str| LinkerIon {
+        name: name.into(),
+        mass,
+        kind,
+        bonus: 0.0,
+        description: description.into(),
+    };
+    // lysine immonium + glutamine residue (C5H8N2O2) - NH3
+    let kq = LYSINE_IMMONIUM + 128.05858 - AMMONIA;
+    vec![
+        ion("KQ", kq, LinkerIonKind::Ion, "K-Q isopeptide immonium ion, C10H18N3O2+"),
+        ion("KQ-NH3", kq - AMMONIA, LinkerIonKind::Ion, "KQ - NH3, C10H15N2O2+"),
+        ion("P", 0.0, LinkerIonKind::Partner, "a peptide released whole by the isopeptide bond breaking (the lysine peptide)"),
+        ion("P-NH3", -AMMONIA, LinkerIonKind::Partner, "a peptide released by the isopeptide bond breaking, less NH3 (the glutamine peptide)"),
+    ]
+}
+
+/// Lysine immonium ion, C5H13N2+ (m/z)
+pub const LYSINE_IMMONIUM: f32 = 101.10732;
+/// The lysine immonium ion's neutral mass, C5H12N2
+const LYSINE_IMMONIUM_NEUTRAL: f32 = 100.10005;
+const AMMONIA: f32 = 17.02655;
+/// Tetrahydropyridine, C5H9N: the lysine side chain closed into a ring
+const TETRAHYDROPYRIDINE: f32 = 83.07350;
+
+/// The ions of a lysine linked by a non-cleavable NHS ester with bridge mass
+/// `x` (Steigenberger 2019, Fig. 4): M1 to M3 at fixed m/z, and three ions of
+/// the pair, which carry the whole other peptide
+fn amide_linker_ions(x: f32) -> Vec<LinkerIon> {
+    let ion = |name: &str, mass: f32, kind: LinkerIonKind, description: &str| LinkerIon {
+        name: name.into(),
+        mass,
+        kind,
+        bonus: 0.0,
+        description: description.into(),
+    };
+    vec![
+        ion("M1", LYSINE_IMMONIUM + x - AMMONIA, LinkerIonKind::Ion, "lysine immonium + linker - NH3"),
+        ion("M2", LYSINE_IMMONIUM + x, LinkerIonKind::Ion, "lysine immonium + linker"),
+        ion("M3", LYSINE_IMMONIUM + x - AMMONIA + TETRAHYDROPYRIDINE, LinkerIonKind::Ion, "M1 + tetrahydropyridine (C5H9N)"),
+        ion(
+            "IM",
+            x + LYSINE_IMMONIUM_NEUTRAL,
+            LinkerIonKind::Partner,
+            "the lysine immonium of one peptide, still linked to the whole other peptide",
+        ),
+        ion("IM-NH3", x + LYSINE_IMMONIUM_NEUTRAL - AMMONIA, LinkerIonKind::Partner, "IM - NH3"),
+        ion("LC", x, LinkerIonKind::Partner, "the other peptide with the whole linker, cleaved off the lysine"),
+    ]
+}
+
+/// The ions of a lysine carrying a stub of an MS-cleavable linker: the
+/// lysine immonium + stub, and its NH3 loss
+fn stub_linker_ions(stubs: &[(f32, &str)]) -> Vec<LinkerIon> {
+    stubs
+        .iter()
+        .flat_map(|&(stub, name)| {
+            [
+                LinkerIon {
+                    name: format!("K+{name}"),
+                    mass: LYSINE_IMMONIUM + stub,
+                    kind: LinkerIonKind::Ion,
+                    bonus: 0.0,
+                    description: format!("lysine immonium + {name} stub ({stub})"),
+                },
+                LinkerIon {
+                    name: format!("K+{name}-NH3"),
+                    mass: LYSINE_IMMONIUM + stub - AMMONIA,
+                    kind: LinkerIonKind::Ion,
+                    bonus: 0.0,
+                    description: format!("lysine immonium + {name} stub - NH3"),
+                },
+            ]
+        })
+        .collect()
+}
+
+/// What kind of peak a crosslinker's diagnostic ion is
+#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkerIonKind {
+    /// A singly charged ion at a fixed m/z (`mass`), whatever the peptides
+    #[default]
+    Ion,
+    /// The other peptide of a pair plus `mass` (neutral), at charges 1 to
+    /// the precursor's minus one: a peak that tests the masses of the two
+    /// peptides
+    Partner,
+}
+
+/// A peak a crosslinker leaves in fragment spectra besides the peptides'
+/// backbone ions: a diagnostic ion. It is looked for in every reported match
+/// (column `diagnostic_ions`, and the annotated spectra) and never needed:
+/// a spectrum without it keeps its match. With `diagnostic_scoring` on, its
+/// `bonus` is added to the score its match is ranked by for the FDR
+/// ([`rank_score`]), alike for targets and decoys.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LinkerIon {
+    /// Short name for the outputs and the annotated spectra (`M3`, `IM-NH3`)
+    pub name: String,
+    /// `ion`: the singly charged m/z; `partner`: the neutral mass added to
+    /// the other peptide
+    pub mass: f32,
+    #[serde(default)]
+    pub kind: LinkerIonKind,
+    /// Added to the match's FDR score when the ion is found (with
+    /// `diagnostic_scoring`); 0: shown only
+    #[serde(default)]
+    pub bonus: f32,
+    /// What the mass is
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
 }
 
 /// Which search algorithm / hardware to use for non-cleavable reagents.
@@ -589,6 +764,15 @@ pub struct CrosslinkSettings {
     /// strong peptide with a barely matched partner, passes as a crosslink.
     #[serde(default = "default_linked_peaks")]
     pub min_linked_peaks: u16,
+    /// The crosslinker's diagnostic ions (see [`LinkerIon`]), at most 32;
+    /// absent: the reagent's ([`Reagent::linker_ions`]; none for a custom
+    /// `mass`), `[]`: none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_ions: Option<Vec<LinkerIon>>,
+    /// Add the `bonus` of each diagnostic ion found to its match's FDR score.
+    /// On unless set to `false`.
+    #[serde(default = "default_true")]
+    pub diagnostic_scoring: bool,
     /// The precursors each MS2 spectrum is searched at, see
     /// [`PrecursorSource`]: `ms1` (the default: the instrument's, and the
     /// isotope envelopes XNova finds inside the isolation window of its MS1
@@ -643,6 +827,8 @@ impl Default for CrosslinkSettings {
             skip_linear_spectra: false,
             linear_spectrum_fdr: default_linear_protein_fdr(),
             min_linked_peaks: default_linked_peaks(),
+            diagnostic_ions: None,
+            diagnostic_scoring: true,
             precursors: PrecursorSource::Ms1,
             precursor_lists: Vec::new(),
             labels: Vec::new(),
@@ -670,7 +856,43 @@ impl CrosslinkSettings {
         self.stubs().is_some()
     }
 
+    /// The diagnostic ions: `diagnostic_ions`, or else the reagent's (DSS/BS3
+    /// when nothing is set, none for a custom `mass`)
+    pub fn linker_ions(&self) -> Vec<LinkerIon> {
+        match (&self.diagnostic_ions, self.reagent, self.mass) {
+            (Some(list), ..) => list.clone(),
+            (None, Some(reagent), _) => reagent.linker_ions(),
+            (None, None, None) => Reagent::Dss.linker_ions(),
+            (None, None, Some(_)) => Vec::new(),
+        }
+    }
+
+    /// The m/z of the diagnostic ions at a fixed m/z, in their order: the
+    /// spectrum processor's markers ([`crate::spectrum::SpectrumProcessor::with_markers`])
+    pub fn marker_mz(&self) -> Vec<f32> {
+        self.linker_ions().iter().filter(|i| i.kind == LinkerIonKind::Ion).map(|i| i.mass).take(32).collect()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        let ions = self.linker_ions();
+        if ions.len() > 32 {
+            return Err(format!("crosslink.diagnostic_ions: at most 32 ions, got {}", ions.len()));
+        }
+        for ion in &ions {
+            if ion.name.trim().is_empty() {
+                return Err("crosslink.diagnostic_ions: every ion needs a name".into());
+            }
+            let ok = match ion.kind {
+                LinkerIonKind::Ion => ion.mass > 0.0,
+                LinkerIonKind::Partner => ion.mass > -50.0,
+            };
+            if !ion.mass.is_finite() || !ok {
+                return Err(format!("crosslink.diagnostic_ions: `{}` has no usable mass ({})", ion.name, ion.mass));
+            }
+            if !ion.bonus.is_finite() {
+                return Err(format!("crosslink.diagnostic_ions: `{}` has no usable bonus", ion.name));
+            }
+        }
         match (self.precursors, self.precursor_lists.is_empty()) {
             (PrecursorSource::File, true) => {
                 return Err("crosslink.precursors `file` needs `precursor_lists`: the lists' files or folders".into())
@@ -803,6 +1025,7 @@ impl CrosslinkSettings {
             Reagent::Clixlink => (12, 1),            // C12H13NO4S
             Reagent::Phox | Reagent::Tbdspp => (8, 0), // C8H3O5P
             Reagent::Sda => (5, 0),                  // C5H6O
+            Reagent::Tg2 => (0, 0),                  // -NH3
         }
     }
 
@@ -829,6 +1052,8 @@ impl CrosslinkSettings {
             (Some(Reagent::Dsau), _) => "Formula:C5H4N2O3".into(),
             (Some(Reagent::Dspu), _) => "Formula:C7H8N2O3".into(),
             (Some(Reagent::Sda), _) => "Formula:C5H6O".into(),
+            // isopeptide bond: one NH3 lost
+            (Some(Reagent::Tg2), _) => "Formula:H-3N-1".into(),
             (None, Some(mass)) => format!("{mass:+}"),
         }
     }
@@ -1123,6 +1348,13 @@ pub struct CrosslinkMatch {
     /// the pair: 2 of the peptide the doublet was found for, and up to 3 of
     /// its partner (short, long and alternative stub)
     pub stub_peaks: u8,
+    /// The crosslinker's diagnostic ions found in the spectrum: bit `i` for
+    /// the `i`-th of [`CrosslinkSettings::linker_ions`]. Set for the matches
+    /// a spectrum keeps.
+    pub diagnostic: u32,
+    /// Added to [`rank_score`] for them (`diagnostic_scoring`): the sum of
+    /// the found ions' `bonus`
+    pub diagnostic_bonus: f32,
     /// The precursor's charge was not recorded: this is the best of the
     /// charges tried (`precursor_charge`). Such matches get their FDR among
     /// themselves
@@ -1417,6 +1649,8 @@ pub struct CrosslinkScorer<'a, 'db> {
     pub kernel: Option<&'a dyn ChainKernel>,
     /// The linker ends where an amine wins a tie of scores (`favor_lysine`)
     pub(crate) amine_favor: AmineFavor,
+    /// The crosslinker's diagnostic ions ([`CrosslinkSettings::linker_ions`])
+    linker_ions: Vec<LinkerIon>,
 }
 
 impl<'a, 'db> CrosslinkScorer<'a, 'db> {
@@ -1426,7 +1660,45 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
             settings,
             kernel: None,
             amine_favor: AmineFavor::of(settings),
+            linker_ions: settings.linker_ions().into_iter().take(32).collect(),
         }
+    }
+
+    /// The diagnostic ions of match `m` in `query`: bit `i` for the `i`-th of
+    /// [`CrosslinkSettings::linker_ions`]. Ions at a fixed m/z come from the
+    /// raw peaks ([`ProcessedSpectrum::markers`], looked up before the
+    /// top-N cut); the peaks of the pair (the other peptide plus a mass, for
+    /// each of the two peptides) from the processed ones, at charges 1 to the
+    /// precursor's minus one. Loop-links and multivalent species: the fixed
+    /// ions only.
+    pub fn diagnostic_ions(&self, query: &ProcessedSpectrum, m: &CrosslinkMatch) -> u32 {
+        let db = self.scorer.db;
+        let max_fc = frag_charge_bound(self.scorer.max_fragment_charge, m.charge);
+        let others: Vec<f32> = match (m.kind, m.beta) {
+            (LinkKind::Inter, Some(beta)) => vec![db[beta].monoisotopic, db[m.alpha].monoisotopic],
+            _ => Vec::new(),
+        };
+        let mut bits = 0u32;
+        let mut marker = 0;
+        for (i, ion) in self.linker_ions.iter().enumerate() {
+            let found = match ion.kind {
+                LinkerIonKind::Ion => {
+                    marker += 1;
+                    query.markers & (1 << (marker - 1)) != 0
+                }
+                LinkerIonKind::Partner => others.iter().any(|&other| {
+                    (1..max_fc).any(|z| {
+                        let mz = (other + ion.mass) / z as f32;
+                        select_most_intense_peak(&query.masses, &query.intensities, mz, self.scorer.fragment_tol, None)
+                            .is_some()
+                    })
+                }),
+            };
+            if found {
+                bits |= 1 << i;
+            }
+        }
+        bits
     }
 
     /// Use the data-parallel reflection algorithm with this chain kernel
@@ -2135,6 +2407,19 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
             if let (LinkKind::Inter, Some(beta)) = (found[idx].kind, found[idx].beta) {
                 found[idx].overlap = Overlap::of(&db[found[idx].alpha].sequence, &db[beta].sequence);
             }
+            if !self.linker_ions.is_empty() {
+                let bits = self.diagnostic_ions(query, &found[idx]);
+                found[idx].diagnostic = bits;
+                if self.settings.diagnostic_scoring {
+                    found[idx].diagnostic_bonus = self
+                        .linker_ions
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| bits & (1 << i) != 0)
+                        .map(|(_, ion)| ion.bonus)
+                        .sum();
+                }
+            }
         }
         if self.scorer.annotate_matches {
             for m in found.iter_mut().filter(|m| m.kind != LinkKind::Multi) {
@@ -2805,12 +3090,15 @@ fn ppm_delta(observed: f32, isotope_error: i8, calculated: f32) -> f32 {
 /// own scores. The joint hyperscore lets one long, well-matched peptide carry
 /// a partner matched by chance, and such pairs then outrank true ones (as do
 /// MS Annika, pLink and Kojak, which all rank by the weaker peptide).
-/// Loop-links and multivalent species keep their hyperscore.
+/// Loop-links and multivalent species keep their hyperscore. With
+/// `diagnostic_scoring`, the bonus of the crosslinker's diagnostic ions found
+/// in the spectrum is added (`diagnostic_bonus`).
 pub fn rank_score(m: &CrosslinkMatch) -> f64 {
-    match (m.kind, m.beta) {
+    let score = match (m.kind, m.beta) {
         (LinkKind::Inter, Some(_)) => m.alpha_score.min(m.beta_score),
         _ => m.hyperscore,
-    }
+    };
+    score + m.diagnostic_bonus as f64
 }
 
 /// q-values for items sorted by score (best first).
@@ -3407,6 +3695,149 @@ mod test {
         let mut ions = chain_ions(a, &db.modifications, &kinds, Link::Single { site: sa, shift: b.monoisotopic + linker });
         ions.extend(chain_ions(b, &db.modifications, &kinds, Link::Single { site: sb, shift: a.monoisotopic + linker }));
         spectrum(a.monoisotopic + b.monoisotopic + linker, 3, &ions)
+    }
+
+    /// Each reagent's diagnostic ions (Steigenberger 2019), and where the
+    /// settings take them from
+    #[test]
+    fn reagents_bring_their_diagnostic_ions() {
+        let ions = |cfg: &CrosslinkSettings| cfg.linker_ions().iter().map(|i| (i.name.clone(), i.mass)).collect::<Vec<_>>();
+        let near = |list: &[(String, f32)], name: &str, mass: f32| {
+            list.iter().any(|(n, m)| n == name && (m - mass).abs() < 2e-4)
+        };
+        // DSS/BS3 when nothing is set: M1-M3 at fixed m/z, and the pair's three
+        let dss = ions(&CrosslinkSettings::default());
+        for (name, mass) in [("M1", 222.1489), ("M2", 239.1754), ("M3", 305.2224), ("IM", 238.1681), ("IM-NH3", 221.1416), ("LC", 138.0681)] {
+            assert!(near(&dss, name, mass), "{name} {mass}: {dss:?}");
+        }
+        let kinds: Vec<LinkerIonKind> = CrosslinkSettings::default().linker_ions().iter().map(|i| i.kind).collect();
+        assert_eq!(kinds[..3], [LinkerIonKind::Ion; 3]);
+        assert_eq!(kinds[3..], [LinkerIonKind::Partner; 3]);
+        assert_eq!(CrosslinkSettings::default().marker_mz().len(), 3);
+        // DSSO: the lysine immonium with each stub, and its NH3 loss
+        let dsso_ions = ions(&dsso());
+        for (name, mass) in [("K+alkene", 155.1179), ("K+alkene-NH3", 138.0913), ("K+thiol", 187.0900), ("K+thiol-NH3", 170.0634)] {
+            assert!(near(&dsso_ions, name, mass), "{name} {mass}: {dsso_ions:?}");
+        }
+        // DSBU: as cations (the electron's mass taken off: 169.1335, not 169.1341)
+        let dsbu = CrosslinkSettings { reagent: Some(Reagent::Dsbu), ..Default::default() };
+        assert!(near(&ions(&dsbu), "K+Bu-NH3", 169.1335) && near(&ions(&dsbu), "K+BuUr-NH3", 195.1128));
+        // none for zero-length reagents and a custom mass; `[]` turns them off
+        assert!(ions(&edc()).is_empty());
+        assert!(ions(&CrosslinkSettings { mass: Some(150.0), ..Default::default() }).is_empty());
+        let off: CrosslinkSettings = serde_json::from_value(serde_json::json!({"diagnostic_ions": []})).unwrap();
+        assert!(off.linker_ions().is_empty());
+        // a list of one's own, with a description; scoring off unless asked
+        let own: CrosslinkSettings = serde_json::from_value(serde_json::json!({
+            "reagent": "bs3",
+            "diagnostic_ions": [{"name": "X", "mass": 305.2224, "bonus": 2, "description": "M3"},
+                                {"name": "P", "mass": 238.1681, "kind": "partner"}],
+        }))
+        .unwrap();
+        assert!(own.validate().is_ok());
+        assert!(own.diagnostic_scoring, "on unless set to false");
+        // the measured bonuses: IM-NH3 of DSS/BS3, K+thiol-NH3 of DSSO; the rest shown only
+        let bonus = |cfg: &CrosslinkSettings| {
+            cfg.linker_ions().iter().filter(|i| i.bonus != 0.0).map(|i| (i.name.clone(), i.bonus)).collect::<Vec<_>>()
+        };
+        assert_eq!(bonus(&CrosslinkSettings::default()), [("IM-NH3".to_string(), 4.0)]);
+        assert_eq!(bonus(&dsso()), [("K+thiol-NH3".to_string(), 3.0)]);
+        assert!(bonus(&CrosslinkSettings { reagent: Some(Reagent::Phox), ..Default::default() }).is_empty());
+        let list = own.linker_ions();
+        assert_eq!((list[0].kind, list[0].bonus, list[0].description.as_str()), (LinkerIonKind::Ion, 2.0, "M3"));
+        assert_eq!(list[1].kind, LinkerIonKind::Partner);
+        assert_eq!(own.marker_mz(), vec![305.2224]);
+        // the reagent's own list is not written back into the settings
+        assert!(serde_json::to_value(CrosslinkSettings::default()).unwrap().get("diagnostic_ions").is_none());
+        // unusable ions stop the search
+        for bad in [
+            serde_json::json!([{"name": "", "mass": 100.0}]),
+            serde_json::json!([{"name": "A", "mass": 0.0}]),
+            serde_json::json!((0..33).map(|i| serde_json::json!({"name": format!("D{i}"), "mass": 100.0 + i as f32})).collect::<Vec<_>>()),
+        ] {
+            let cfg: CrosslinkSettings = serde_json::from_value(serde_json::json!({"diagnostic_ions": bad})).unwrap();
+            assert!(cfg.validate().is_err(), "{bad}");
+        }
+    }
+
+    /// A match's diagnostic ions: those at a fixed m/z from the raw peaks
+    /// (the spectrum's markers), the pair's from its processed peaks. Their
+    /// bonus counts in the FDR score only with `diagnostic_scoring`.
+    #[test]
+    fn finds_diagnostic_ions_and_scores_them_when_asked() {
+        let a = peptide("GLEKVSTAAMQR", "PROT_A", Position::Internal);
+        let b = peptide("TDYHFPNEWKLIR", "PROT_B", Position::Internal);
+        let mut targets = distractors(400);
+        targets.push(a.clone());
+        targets.push(b.clone());
+        let db = database(targets);
+        let sc = scorer(&db);
+        let cfg = CrosslinkSettings { diagnostic_scoring: false, ..Default::default() };
+        let mut query = linked_spectrum(&db, &a, &b, 3, 9, DSS);
+        let plain = CrosslinkScorer::new(&sc, &cfg).score(&query);
+        assert_eq!((plain[0].diagnostic, plain[0].diagnostic_bonus), (0, 0.0));
+        let base = rank_score(&plain[0]);
+
+        // M3 among the raw peaks (the third fixed ion), and IM-NH3 of b's
+        // lysine: a whole, + linker + C5H12N2 - NH3, singly charged
+        query.markers = 1 << 2;
+        let im = a.monoisotopic + DSS + LYSINE_IMMONIUM_NEUTRAL - AMMONIA;
+        let at = query.masses.partition_point(|&m| m < im);
+        query.masses.insert(at, im);
+        query.intensities.insert(at, 50.0);
+        query.charges.insert(at, 1);
+        let hits = CrosslinkScorer::new(&sc, &cfg).score(&query);
+        let names: Vec<String> = cfg
+            .linker_ions()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| hits[0].diagnostic & (1 << i) != 0)
+            .map(|(_, ion)| ion.name.clone())
+            .collect();
+        assert_eq!(names, ["M3", "IM-NH3"]);
+        assert_eq!(hits[0].diagnostic_bonus, 0.0, "shown, not scored");
+        assert_eq!(rank_score(&hits[0]), base);
+
+        // with scoring: their bonuses add to the FDR score; a loop-link or a
+        // spectrum without them is not changed
+        let mut ions = cfg.linker_ions();
+        ions[2].bonus = 2.0;
+        ions[4].bonus = 3.0;
+        ions[5].bonus = 7.0; // LC: not found
+        let scored = CrosslinkSettings { diagnostic_ions: Some(ions), diagnostic_scoring: true, ..Default::default() };
+        let hits = CrosslinkScorer::new(&sc, &scored).score(&query);
+        assert_eq!(hits[0].diagnostic_bonus, 5.0);
+        assert!((rank_score(&hits[0]) - (base + 5.0)).abs() < 1e-9);
+        let mut without = linked_spectrum(&db, &a, &b, 3, 9, DSS);
+        without.markers = 0;
+        assert_eq!(CrosslinkScorer::new(&sc, &scored).score(&without)[0].diagnostic_bonus, 0.0);
+        let looped = CrosslinkMatch { kind: LinkKind::Loop, hyperscore: 30.0, diagnostic_bonus: 2.0, ..Default::default() };
+        assert_eq!(rank_score(&looped), 32.0);
+        // the defaults: scoring on, and of these two ions only IM-NH3 has a bonus (4)
+        let hits = CrosslinkScorer::new(&sc, &CrosslinkSettings::default()).score(&query);
+        assert_eq!(hits[0].diagnostic_bonus, 4.0);
+    }
+
+    /// TG2: an isopeptide bond from a lysine to a glutamine, with NH3
+    /// released; its diagnostic ions are the K-Q immonium ion, its NH3 loss,
+    /// and the two peptides the bond releases when it breaks
+    #[test]
+    fn transglutaminase_links_lysine_to_glutamine() {
+        let cfg = CrosslinkSettings { reagent: Some(Reagent::Tg2), ..Default::default() };
+        assert!(cfg.validate().is_ok());
+        assert!((cfg.linker_mass() + 17.026549).abs() < 1e-4);
+        assert_eq!(cfg.hetero_sites(), Some(("K".to_string(), "Q".to_string())));
+        // an internal peptide: its K is site 1, its Qs site 2
+        let p = peptide("AQKLQEGR", "P", Position::Internal);
+        assert_eq!(cfg.link_site_roles(&p), vec![(1, SITE2), (2, SITE1), (4, SITE2)]);
+        assert!(!AmineFavor::of(&cfg).any(), "no S, T or Y for the K to win against");
+        assert_eq!(cfg.proforma_linker(), "Formula:H-3N-1");
+        let ions = cfg.linker_ions();
+        let mass = |name: &str| ions.iter().find(|i| i.name == name).map(|i| (i.mass, i.kind)).unwrap();
+        assert!((mass("KQ").0 - 212.13935).abs() < 2e-4 && mass("KQ").1 == LinkerIonKind::Ion);
+        assert!((mass("KQ-NH3").0 - 195.11280).abs() < 2e-4);
+        assert_eq!(mass("P"), (0.0, LinkerIonKind::Partner));
+        assert!((mass("P-NH3").0 + 17.026549).abs() < 1e-4);
     }
 
     #[test]

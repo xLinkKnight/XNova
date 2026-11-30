@@ -3377,6 +3377,8 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
                 removes them and leaves PhoX's 209.97181 Da\n\
                 • SDA / sulfo-SDA: 82.04186 Da, non-cleavable; the NHS ester takes K, S, T, Y and protein N-termini \
                 (Site 1), the diazirine, once UV light makes it a carbene, any residue (Site 2)\n\
+                • TG2 (transglutaminase 2): enzymatic, -17.02655 Da (the NH3 released when the isopeptide bond \
+                forms); links a lysine (Site 1) to a glutamine (Site 2)\n\
                 MS-cleavable reagents use a fast doublet search that scales to whole proteomes.",
                 |ui| {
                     let before = xl.reagent;
@@ -3401,6 +3403,10 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
                             xl.two_sites = false;
                         }
                         xl.reset_stubs();
+                        // a preset brings its diagnostic ions; a saved crosslinker (custom) its own
+                        if xl.reagent != Reagent::Custom {
+                            xl.reset_diagnostic();
+                        }
                     }
                     r
                 });
@@ -3609,6 +3615,7 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
         if xl.is_cleavable() {
             stub_masses(ui, xl);
         }
+        linker_diagnostic_ions(ui, xl);
         library::linker_panel(ui, xl, lib, ed);
 
         heading(ui, "Non-cleavable search engine");
@@ -3731,6 +3738,157 @@ fn stub_masses(ui: &mut Ui, xl: &mut settings::Crosslink) {
                 }
                 r
             });
+        }
+    });
+}
+
+/// The crosslinker's diagnostic ions: peaks it leaves besides the peptides'
+/// backbone ions, looked for in the spectrum of every reported match (never
+/// required), with an optional bonus to the match's FDR score
+fn linker_diagnostic_ions(ui: &mut Ui, xl: &mut settings::Crosslink) {
+    use sage_core::crosslink::{LinkerIon, LinkerIonKind};
+    heading(ui, "Diagnostic ions");
+    note(ui, "Peaks the crosslinker leaves besides the peptides' backbone ions, such as the lysine immonium ion \
+        carrying the linker (Steigenberger et al. 2019). XNova looks for them in the spectrum of every match it \
+        reports: the diagnostic_ions column, and violet peaks in the annotated spectra. A spectrum without them \
+        keeps its match. Preset values are filled in; add the masses you know for your reagent.");
+    grid(ui, "xl_diagnostic_options", |ui| {
+        row(ui, "Use in scoring", "On: when a diagnostic ion is found in a match's spectrum, its bonus is added to that \
+            match's FDR score (the weaker peptide's score). Targets and decoys get it alike, so the FDR stays valid, \
+            and a match whose spectrum lacks the ions keeps its score.\n\
+            Off: the ions are still found, written to the diagnostic_ions column and drawn in the annotated spectra, \
+            and no score changes.\n\
+            The presets give a bonus only where it was measured to help (about 1% more crosslinks at the same false \
+            share): IM-NH3 of DSS, BS3, DSG and BS2G, and K+thiol-NH3 of DSSO and cliXlink.",
+            |ui| ui.checkbox(&mut xl.diagnostic_scoring, "add the bonus of the ions found to the FDR score"));
+    });
+    const NAME_TIP: &str = "Name of the ion. When XNova finds the ion in a match's spectrum, it writes this name to \
+        the diagnostic_ions column of crosslinks.sage.tsv (and the Diagnostic ions column of crosslinks_CSMs.csv), and \
+        labels the peak with it, in violet, in the annotated spectra. Keep it short and unique, e.g. M3 or IM-NH3.";
+    const MASS_TIP: &str = "The mass XNova looks for, read according to Kind:\n\
+        • ion (m/z): the m/z of the singly charged ion, the sum of its atoms' masses minus one electron (0.000549 Da). \
+        It is looked up in each spectrum's raw peaks, before deisotoping and the cut to the most intense peaks, \
+        within the fragment tolerance.\n\
+        • partner + mass: a neutral mass added to the other peptide of the pair. For each of the two peptides, XNova \
+        looks for the other peptide + this mass at charges 1 to the precursor's charge minus 1, among the peaks the \
+        scoring keeps. It may be negative (-17.0265 for a loss of NH3).";
+    const KIND_TIP: &str = "What kind of peak the ion is:\n\
+        • ion (m/z): a peak at a fixed m/z, whatever the peptides, such as the lysine immonium ion carrying the \
+        linker (M1 to M3). It says that a linked lysine is in the spectrum, not which pair; in a crosslinked lysate \
+        such peaks are in most spectra.\n\
+        • partner + mass: a peak that carries a whole peptide of the pair, such as the lysine immonium of one peptide \
+        still linked to the other (IM). It is found only when the match has the right peptide masses, so it \
+        supports that match over others of other masses.";
+    const BONUS_TIP: &str = "Added to the match's FDR score (its weaker peptide's score) when this ion is found in \
+        its spectrum and Use in scoring is on, for targets and decoys alike, so the FDR stays valid. A spectrum \
+        without the ion keeps its match and its score.\n\
+        0: the ion is found and shown only.\n\
+        The presets give a bonus only where it was measured to help: 4 for IM-NH3 (DSS, BS3, DSG, BS2G) and 3 for \
+        K+thiol-NH3 (DSSO, cliXlink). A bonus for a peak that is common in every spectrum (M1, M2) only lets more \
+        false matches through.";
+    const DESCRIPTION_TIP: &str = "What the mass is (its structure, formula or source), for you and whoever reads the \
+        settings. It is saved with the crosslinker and shown when you hover over the ion in the legend of the \
+        annotated spectra. It does not change the search.";
+    // a field with its whole text under the explanation, as long text may not fit
+    let with_text = |tip: &str, text: &str| if text.trim().is_empty() { tip.to_string() } else { format!("{tip}\n\nNow: {text}") };
+    let kinds = [
+        (LinkerIonKind::Ion, "ion (m/z)", "A peak at this m/z, whatever the peptides (e.g. M3 at 305.2224)."),
+        (
+            LinkerIonKind::Partner,
+            "partner + mass",
+            "A peak of the other peptide plus this neutral mass, at charges 1 to the precursor's - 1 (e.g. the \
+             lysine immonium still linked to the whole other peptide). It tests the masses of the two peptides.",
+        ),
+    ];
+    let mut remove = None;
+    if !xl.diagnostic_ions.is_empty() {
+        let height = ui.spacing().interact_size.y;
+        egui::Grid::new("xl_diagnostic_ions").num_columns(6).spacing([10.0, 4.0]).striped(true).show(ui, |ui| {
+            ui.label(theme::bold("Name")).on_hover_text(NAME_TIP);
+            ui.label(theme::bold("Mass")).on_hover_text(MASS_TIP);
+            ui.label(theme::bold("Kind")).on_hover_text(KIND_TIP);
+            ui.label(theme::bold("Bonus")).on_hover_text(BONUS_TIP);
+            ui.label(theme::bold("Description")).on_hover_text(DESCRIPTION_TIP);
+            ui.label("");
+            ui.end_row();
+            for (i, ion) in xl.diagnostic_ions.iter_mut().enumerate() {
+                // fixed sizes: in a grid a text field only gets its column's
+                // width of the frame before, which would never grow
+                let field = ui.add_sized([170.0, height], TextEdit::singleline(&mut ion.name));
+                field.on_hover_text(with_text(NAME_TIP, &ion.name));
+                theme::number(ui, &mut ion.mass, -50.0..=5000.0, 1.0, |d| d.min_decimals(4).max_decimals(5))
+                    .on_hover_text(MASS_TIP);
+                egui::ComboBox::from_id_salt(("xl_diagnostic_kind", i))
+                    .selected_text(kinds.iter().find(|k| k.0 == ion.kind).map_or("ion (m/z)", |k| k.1))
+                    .show_ui(ui, |ui| {
+                        for (kind, label, tip) in kinds {
+                            ui.selectable_value(&mut ion.kind, kind, label).on_hover_text(tip);
+                        }
+                    })
+                    .response
+                    .on_hover_text(KIND_TIP);
+                theme::number(ui, &mut ion.bonus, -20.0..=20.0, 1.0, |d| d.max_decimals(2)).on_hover_text(BONUS_TIP);
+                let field = ui.add_sized(
+                    [500.0, height],
+                    TextEdit::singleline(&mut ion.description).hint_text("what the mass is"),
+                );
+                field.on_hover_text(with_text(DESCRIPTION_TIP, &ion.description));
+                if ui
+                    .small_button("✖")
+                    .on_hover_text("Remove this ion from the crosslinker's list (Reset brings a preset's ions back).")
+                    .clicked()
+                {
+                    remove = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+    } else {
+        ui.label(RichText::new("No diagnostic ions.").weak());
+    }
+    if let Some(i) = remove {
+        xl.diagnostic_ions.remove(i);
+    }
+    let unusable: Vec<String> = xl
+        .diagnostic_ions
+        .iter()
+        .filter(|i| i.name.trim().is_empty() || !(i.mass > 0.0 || (i.kind == LinkerIonKind::Partner && i.mass > -50.0)))
+        .map(|i| if i.name.trim().is_empty() { "an ion without a name".to_string() } else { i.name.clone() })
+        .collect();
+    if !unusable.is_empty() {
+        let bad = theme::status_of(ui).bad;
+        ui.label(RichText::new(format!("✖ Give each ion a name and an m/z above 0: {}", unusable.join(", "))).color(bad));
+    }
+    ui.horizontal(|ui| {
+        let full = xl.diagnostic_ions.len() >= 32;
+        if ui
+            .add_enabled(!full, egui::Button::new("Add an ion"))
+            .on_hover_text("Add a row for another mass (at most 32). Give it a name, a mass and its kind; with a bonus \
+                of 0 it is found and shown without changing any score.")
+            .clicked()
+        {
+            xl.diagnostic_ions.push(LinkerIon {
+                name: format!("D{}", xl.diagnostic_ions.len() + 1),
+                mass: 0.0,
+                kind: LinkerIonKind::Ion,
+                bonus: 0.0,
+                description: String::new(),
+            });
+        }
+        if xl.reagent != Reagent::Custom {
+            let name = match xl.reagent {
+                Reagent::Clixlink => "cliXlink".to_string(),
+                Reagent::Phox => "PhoX".to_string(),
+                r => r.key().to_ascii_uppercase(),
+            };
+            if ui
+                .add_enabled(xl.diagnostic_edited(), egui::Button::new(format!("Reset to {name} values")))
+                .on_hover_text("Put back the preset's diagnostic ions (names, masses, kinds, bonuses and descriptions), \
+                    dropping your changes to them.")
+                .clicked()
+            {
+                xl.reset_diagnostic();
+            }
         }
     });
 }
@@ -4526,6 +4684,62 @@ mod screenshots {
         let path = out.join("gpu_menu.png");
         harness.render().expect("render").save(&path).unwrap();
         println!("{}", path.display());
+    }
+
+    /// The crosslinker's diagnostic ions: a preset brings its own (DSS: six,
+    /// IM-NH3 with a bonus), Add an ion and Reset change them, the scoring
+    /// box switches the bonus off, and TG2 brings its K-Q ions and two ends.
+    /// With `SAGE_GUI_FIGURES` set, the tab is saved as a picture
+    /// (`diagnostic_ions.png`)
+    #[test]
+    fn diagnostic_ions_section() {
+        use egui_kittest::kittest::Queryable;
+        let state: std::rc::Rc<std::cell::RefCell<(Settings, library::Library, library::Editor)>> = Default::default();
+        state.borrow_mut().0.crosslink.enabled = true;
+        let mut harness = library_harness(state.clone(), true);
+        harness.run();
+        {
+            let xl = &state.borrow().0.crosslink;
+            assert_eq!(xl.diagnostic_ions.len(), 6);
+            assert!(xl.diagnostic_scoring);
+            assert!(xl.diagnostic_ions.iter().any(|i| i.name == "IM-NH3" && i.bonus == 4.0));
+        }
+        if let Some(dir) = std::env::var_os("SAGE_GUI_FIGURES").map(std::path::PathBuf::from) {
+            // let the grid settle on its column widths
+            harness.run_steps(30);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("diagnostic_ions.png");
+            harness.render().expect("render").save(&path).unwrap();
+            println!("{}", path.display());
+            // and a field's explanation, shown on hover
+            harness.get_by_label("Bonus").hover();
+            harness.run_steps(60);
+            let path = dir.join("diagnostic_ions_tooltip.png");
+            harness.render().expect("render").save(&path).unwrap();
+            println!("{}", path.display());
+        }
+        harness.get_by_label("Add an ion").click();
+        harness.run();
+        assert_eq!(state.borrow().0.crosslink.diagnostic_ions.len(), 7);
+        harness.get_by_label("Reset to DSS values").click();
+        harness.run();
+        assert_eq!(state.borrow().0.crosslink.diagnostic_ions, Reagent::Dss.linker_ions());
+        harness.get_by_label("add the bonus of the ions found to the FDR score").click();
+        harness.run();
+        assert!(!state.borrow().0.crosslink.diagnostic_scoring);
+
+        // TG2 from the Reagent menu (the tab's first): a lysine to a glutamine, and its ions
+        harness.get_all_by_role(egui::accesskit::Role::ComboBox).next().expect("the Reagent menu").click();
+        harness.run();
+        harness.get_by_label(Reagent::Tg2.label()).click();
+        harness.run();
+        let xl = &state.borrow().0.crosslink;
+        assert_eq!(xl.reagent, Reagent::Tg2);
+        assert!(xl.two_sites);
+        assert_eq!((xl.site1.to_spec(), xl.site2.to_spec()), ("K".to_string(), "Q".to_string()));
+        let names: Vec<&str> = xl.diagnostic_ions.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["KQ", "KQ-NH3", "P", "P-NH3"]);
+        assert!((xl.linker_mass() + 17.026549).abs() < 1e-6);
     }
 
     /// The crosslinker menus: SDA brings its two ends, and a monolink is added

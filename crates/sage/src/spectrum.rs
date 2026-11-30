@@ -18,6 +18,12 @@ pub struct SpectrumProcessor {
     pub take_top_n: usize,
     pub min_deisotope_mz: f32,
     pub deisotope: bool,
+    /// Singly charged m/z looked up in every MS2 spectrum's raw peaks, before
+    /// deisotoping and the top-N cut (a crosslinker's fixed diagnostic ions,
+    /// often weaker than the peaks the scoring keeps); at most 32. The result
+    /// is [`ProcessedSpectrum::markers`].
+    pub markers: Vec<f32>,
+    pub marker_tolerance: Tolerance,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -64,6 +70,9 @@ pub struct ProcessedSpectrum {
     pub mobilities: Vec<f32>,
     /// Total ion current
     pub total_ion_current: f32,
+    /// Which of the processor's [`SpectrumProcessor::markers`] the raw MS2
+    /// peaks hold: bit `j` for the `j`-th
+    pub markers: u32,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -357,7 +366,39 @@ impl SpectrumProcessor {
             take_top_n,
             min_deisotope_mz,
             deisotope,
+            markers: Vec::new(),
+            marker_tolerance: Tolerance::Ppm(-20.0, 20.0),
         }
+    }
+
+    /// Also look up these singly charged m/z in each MS2 spectrum's raw peaks
+    /// (at most 32; see [`SpectrumProcessor::markers`])
+    pub fn with_markers(mut self, markers: Vec<f32>, tolerance: Tolerance) -> Self {
+        self.markers = markers.into_iter().take(32).collect();
+        self.marker_tolerance = tolerance;
+        self
+    }
+
+    /// The markers among `mz`: bit `j` for the `j`-th of [`SpectrumProcessor::markers`]
+    fn find_markers(&self, mz: &[f32]) -> u32 {
+        let mut bits = 0u32;
+        if self.markers.is_empty() {
+            return bits;
+        }
+        let sorted = mz.windows(2).all(|w| w[0] <= w[1]);
+        for (j, &marker) in self.markers.iter().enumerate() {
+            let (lo, hi) = self.marker_tolerance.bounds(marker);
+            let hit = if sorted {
+                let start = mz.partition_point(|&x| x < lo);
+                mz.get(start).is_some_and(|&x| x <= hi)
+            } else {
+                mz.iter().any(|&x| x >= lo && x <= hi)
+            };
+            if hit {
+                bits |= 1 << j;
+            }
+        }
+        bits
     }
 
     fn process_ms2(
@@ -463,6 +504,7 @@ impl SpectrumProcessor {
             };
 
         let total_ion_current = intensities.iter().sum::<f32>();
+        let markers = if spectrum.ms_level >= 2 { self.find_markers(&spectrum.mz) } else { 0 };
 
         ProcessedSpectrum {
             level: spectrum.ms_level,
@@ -476,6 +518,7 @@ impl SpectrumProcessor {
             charges,
             mobilities,
             total_ion_current,
+            markers,
         }
     }
 }
@@ -670,6 +713,31 @@ mod test {
         .expect("offset peak in tolerance");
 
         assert_eq!(idx, 1);
+    }
+
+    /// A crosslinker's fixed diagnostic ions are looked up in the raw peaks:
+    /// a weak one is found though the top-N cut drops it, and MS1 spectra
+    /// are not looked at
+    #[test]
+    fn markers_are_found_in_the_raw_peaks() {
+        let processor = SpectrumProcessor::new(2, false, 0.0)
+            .with_markers(vec![305.2224, 222.1489, 600.0], Tolerance::Ppm(-10.0, 10.0));
+        let raw = |level: u8, mz: Vec<f32>| RawSpectrum {
+            ms_level: level,
+            intensity: vec![1.0, 2.0, 100.0, 90.0][..mz.len()].to_vec(),
+            mz,
+            representation: Representation::Centroid,
+            ..RawSpectrum::default_with_file_id(0)
+        };
+        let s = processor.process(raw(2, vec![150.0, 305.2234, 500.0, 600.003]));
+        assert_eq!(s.masses.len(), 2, "the two most intense peaks are kept");
+        // M3 (3 ppm off) and 600 (5 ppm), not 222
+        assert_eq!(s.markers, 0b101);
+        // unsorted peaks too
+        let s = processor.process(raw(2, vec![600.003, 150.0, 222.1489, 500.0]));
+        assert_eq!(s.markers, 0b110);
+        assert_eq!(processor.process(raw(1, vec![150.0, 305.2224])).markers, 0);
+        assert_eq!(SpectrumProcessor::new(2, false, 0.0).process(raw(2, vec![305.2224])).markers, 0);
     }
 
     #[test]

@@ -152,8 +152,13 @@ fn series_color(series: Series) -> Color32 {
         Series::Internal => Color32::from_rgb(227, 119, 194),
         Series::Other => Color32::from_rgb(188, 189, 34),
         Series::Stub(j) => stub_color(j as usize),
+        Series::Diagnostic => DIAGNOSTIC,
     }
 }
+
+/// The crosslinker's diagnostic ions: a saturated violet no ion series or
+/// stub uses (a's purple is greyer), readable on light and dark backgrounds
+const DIAGNOSTIC: Color32 = Color32::from_rgb(124, 58, 237);
 
 /// Colours of linker stubs (DSSO: A teal, T amber, S magenta), apart from the
 /// ion series colours
@@ -1942,7 +1947,7 @@ fn legend(ui: &mut Ui, a: &Annotation) {
         .peaks
         .iter()
         .flat_map(|p| p.labels.iter().map(|l| l.series))
-        .filter(|s| !matches!(s, Series::Stub(_)))
+        .filter(|s| !matches!(s, Series::Stub(_) | Series::Diagnostic))
         .collect();
     present.sort_by_key(|s| s.name());
     present.dedup();
@@ -1965,6 +1970,28 @@ fn legend(ui: &mut Ui, a: &Annotation) {
                         RichText::new(text).color(stub_color(j).gamma_multiply(0.35))
                     };
                     ui.label(label).on_hover_text(format!("{found} ions with this stub"));
+                }
+            }
+            // the crosslinker's diagnostic ions, dimmed when not found
+            if !link.linker_ions.is_empty() {
+                ui.separator();
+                ui.label("diagnostic:");
+                for (i, ion) in link.linker_ions.iter().enumerate() {
+                    let hits: Vec<String> = a
+                        .diagnostic_ions
+                        .iter()
+                        .filter(|h| h.ion == i)
+                        .map(|h| format!("{} at m/z {:.4} (intensity {:.3e})", h.text, h.theoretical_mz, a.peaks[h.peak].intensity))
+                        .collect();
+                    let color = if hits.is_empty() { DIAGNOSTIC.gamma_multiply(0.35) } else { DIAGNOSTIC };
+                    let what = match ion.kind {
+                        sage_core::crosslink::LinkerIonKind::Ion => format!("m/z {:.4}", ion.mass),
+                        sage_core::crosslink::LinkerIonKind::Partner => format!("the other peptide {:+.4} Da", ion.mass),
+                    };
+                    let found = if hits.is_empty() { "not found".to_string() } else { format!("found: {}", hits.join(", ")) };
+                    let description = if ion.description.is_empty() { String::new() } else { format!("{}\n", ion.description) };
+                    ui.label(RichText::new(format!("■ {}", ion.name)).color(color))
+                        .on_hover_text(format!("{description}{what}\n{found}"));
                 }
             }
         }

@@ -4,6 +4,7 @@
 //! Keys the GUI does not edit (e.g. `bruker_config`, LFQ peak scoring) are kept
 //! when a configuration is loaded and written back unchanged.
 
+use sage_core::crosslink::LinkerIon;
 use serde_json::{json, Map, Value};
 
 pub use sage_core::crosslink::PrecursorSource;
@@ -305,11 +306,12 @@ pub enum Reagent {
     Phox,
     Tbdspp,
     Sda,
+    Tg2,
     Custom,
 }
 
 impl Reagent {
-    pub const ALL: [Reagent; 15] = [
+    pub const ALL: [Reagent; 16] = [
         Reagent::Dss,
         Reagent::Bs3,
         Reagent::Dsg,
@@ -324,6 +326,7 @@ impl Reagent {
         Reagent::Phox,
         Reagent::Tbdspp,
         Reagent::Sda,
+        Reagent::Tg2,
         Reagent::Custom,
     ];
 
@@ -343,6 +346,7 @@ impl Reagent {
             Reagent::Phox => "phox",
             Reagent::Tbdspp => "tbdspp",
             Reagent::Sda => "sda",
+            Reagent::Tg2 => "tg2",
             Reagent::Custom => "custom",
         }
     }
@@ -363,6 +367,7 @@ impl Reagent {
             Reagent::Phox => "PhoX / DSPP (209.972 Da, non-cleavable, IMAC-enrichable)",
             Reagent::Tbdspp => "TBDSPP / tBu-PhoX (209.972 Da once TFA has removed the tBu groups)",
             Reagent::Sda => "SDA / sulfo-SDA (82.042 Da, photo-crosslinker: amine to any residue)",
+            Reagent::Tg2 => "TG2 / transglutaminase 2 (-17.027 Da, enzymatic: lysine to glutamine)",
             Reagent::Custom => "Custom mass",
         }
     }
@@ -384,6 +389,7 @@ impl Reagent {
             Reagent::Clixlink => Some(267.05653),
             Reagent::Phox | Reagent::Tbdspp => Some(209.97181),
             Reagent::Sda => Some(82.04186),
+            Reagent::Tg2 => Some(-17.026549),
             Reagent::Custom => None,
         }
     }
@@ -412,8 +418,18 @@ impl Reagent {
             Reagent::Dspu => Some("DSPU"),
             Reagent::Clixlink => Some("cliXlink"),
             Reagent::Phox | Reagent::Tbdspp => Some("PhoX/TBDSPP"),
-            Reagent::Edc | Reagent::Dmtmm | Reagent::Sda | Reagent::Custom => None,
+            Reagent::Edc | Reagent::Dmtmm | Reagent::Sda | Reagent::Tg2 | Reagent::Custom => None,
         }
+    }
+
+    /// The same reagent in Sage's settings (`None` for a custom mass)
+    pub fn core(self) -> Option<sage_core::crosslink::Reagent> {
+        serde_json::from_value(serde_json::Value::String(self.key().into())).ok()
+    }
+
+    /// The preset's diagnostic ions (Sage's `Reagent::linker_ions`; none for a custom mass)
+    pub fn linker_ions(self) -> Vec<LinkerIon> {
+        self.core().map(sage_core::crosslink::Reagent::linker_ions).unwrap_or_default()
     }
 
     /// Asymmetric cleavable reagents: the stubs of the second arm
@@ -436,6 +452,11 @@ impl Reagent {
             Reagent::Sda => Some((
                 Site { residues: "KSTY".into(), protein_nterm: true, protein_cterm: false },
                 Site { residues: sage_core::crosslink::SDA_CARBENE.into(), protein_nterm: false, protein_cterm: false },
+            )),
+            // transglutaminase: a lysine's amine to a glutamine's amide
+            Reagent::Tg2 => Some((
+                Site { residues: "K".into(), protein_nterm: false, protein_cterm: false },
+                Site { residues: "Q".into(), protein_nterm: false, protein_cterm: false },
             )),
             _ => None,
         }
@@ -546,6 +567,10 @@ pub struct Crosslink {
     /// Also search multivalent species (several linkers), up to `valency` linkers
     pub multivalent: bool,
     pub valency: u8,
+    /// The crosslinker's diagnostic ions (a preset's to start with)
+    pub diagnostic_ions: Vec<LinkerIon>,
+    /// Add the bonus of each diagnostic ion found to its match's FDR score
+    pub diagnostic_scoring: bool,
 }
 
 impl Default for Crosslink {
@@ -585,6 +610,8 @@ impl Default for Crosslink {
             min_linked_peaks: 2,
             multivalent: false,
             valency: 2,
+            diagnostic_ions: Reagent::Dss.linker_ions(),
+            diagnostic_scoring: sage_core::crosslink::CrosslinkSettings::default().diagnostic_scoring,
         }
     }
 }
@@ -635,6 +662,17 @@ impl Crosslink {
             self.stub2_long = long;
             self.stub2_alt = list(alt);
         }
+    }
+
+    /// Load the selected preset's diagnostic ions (none for a custom mass)
+    pub fn reset_diagnostic(&mut self) {
+        self.diagnostic_ions = self.reagent.linker_ions();
+    }
+
+    /// Do the diagnostic ions differ from the preset's? (A custom reagent's
+    /// count as changed when there are any.)
+    pub fn diagnostic_edited(&self) -> bool {
+        self.diagnostic_ions != self.reagent.linker_ions()
     }
 
     /// Have the stub masses of a cleavable preset been changed from its defaults?
@@ -732,6 +770,14 @@ impl Crosslink {
         if self.multivalent {
             m.insert("multivalent".into(), json!(self.valency));
         }
+        // a preset's own diagnostic ions are implied by its reagent: written
+        // only when changed, and the scoring only when not Sage's default
+        if self.diagnostic_edited() {
+            m.insert("diagnostic_ions".into(), json!(self.diagnostic_ions));
+        }
+        if self.diagnostic_scoring != sage_core::crosslink::CrosslinkSettings::default().diagnostic_scoring {
+            m.insert("diagnostic_scoring".into(), json!(self.diagnostic_scoring));
+        }
         Value::Object(m)
     }
 
@@ -749,6 +795,13 @@ impl Crosslink {
             c.custom_mass = mass;
         }
         c.reset_stubs();
+        c.reset_diagnostic();
+        if let Some(list) = v.get("diagnostic_ions") {
+            if let Ok(ions) = serde_json::from_value::<Vec<LinkerIon>>(list.clone()) {
+                c.diagnostic_ions = ions;
+            }
+        }
+        c.diagnostic_scoring = bool_or(v.get("diagnostic_scoring"), c.diagnostic_scoring);
         if let Some(stubs) = v.get("cleavable").and_then(Value::as_object) {
             c.custom_cleavable = c.reagent == Reagent::Custom;
             c.stub_short = f64_or(stubs.get("short"), c.stub_short);
@@ -2766,6 +2819,58 @@ P1	3	S	UNIMOD:21
         assert!(errors.iter().any(|e| e.contains("add the lists")), "{errors:?}");
     }
 
+    /// The crosslinker's diagnostic ions: a preset's are implied by its
+    /// reagent (not written), edited ones and a custom reagent's are written
+    /// with their kind, bonus and description, and read back; the scoring
+    /// switch is written only when not Sage's default
+    #[test]
+    fn diagnostic_ions_round_trip() {
+        use sage_core::crosslink::{LinkerIon, LinkerIonKind};
+        let mut s = Settings::default();
+        s.crosslink.enabled = true;
+        s.crosslink.reagent = Reagent::Bs3;
+        s.crosslink.reset_diagnostic();
+        assert_eq!(s.crosslink.diagnostic_ions.len(), 6);
+        assert!(!s.crosslink.diagnostic_edited());
+        let v = s.to_json(&[]);
+        assert!(v["crosslink"].get("diagnostic_ions").is_none());
+        assert!(v["crosslink"].get("diagnostic_scoring").is_none());
+        let back = Settings::from_json(&v).unwrap();
+        assert_eq!(back.crosslink.diagnostic_ions, s.crosslink.diagnostic_ions);
+
+        // edited: a bonus, an ion of one's own, scoring off (on by default)
+        assert!(s.crosslink.diagnostic_scoring);
+        s.crosslink.diagnostic_ions[3].bonus = 2.0;
+        s.crosslink.diagnostic_ions.push(LinkerIon {
+            name: "Tris".into(),
+            mass: 343.2227,
+            kind: LinkerIonKind::Ion,
+            bonus: 0.0,
+            description: "Tris-quenched monolink N2".into(),
+        });
+        s.crosslink.diagnostic_scoring = false;
+        assert!(s.crosslink.diagnostic_edited());
+        let v = s.to_json(&[]);
+        assert_eq!(v["crosslink"]["diagnostic_ions"].as_array().unwrap().len(), 7);
+        assert_eq!(v["crosslink"]["diagnostic_ions"][6]["description"], json!("Tris-quenched monolink N2"));
+        assert_eq!(v["crosslink"]["diagnostic_scoring"], json!(false));
+        let back = Settings::from_json(&v).unwrap();
+        assert_eq!(back.crosslink.diagnostic_ions, s.crosslink.diagnostic_ions);
+        assert!(!back.crosslink.diagnostic_scoring);
+        let core: sage_core::crosslink::CrosslinkSettings = serde_json::from_value(v["crosslink"].clone()).unwrap();
+        assert!(core.validate().is_ok());
+        assert_eq!(core.linker_ions(), s.crosslink.diagnostic_ions);
+
+        // another preset brings its own ions; a custom reagent has none until added
+        s.crosslink.reagent = Reagent::Dsso;
+        s.crosslink.reset_diagnostic();
+        assert!(s.crosslink.diagnostic_ions.iter().any(|i| i.name == "K+thiol-NH3"));
+        s.crosslink.reagent = Reagent::Custom;
+        s.crosslink.reset_diagnostic();
+        assert!(s.crosslink.diagnostic_ions.is_empty() && !s.crosslink.diagnostic_edited());
+        assert!(s.to_json(&[])["crosslink"].get("diagnostic_ions").is_none());
+    }
+
     #[test]
     fn favor_lysine_round_trips_and_applies_where_k_competes() {
         let mut s = Settings::default();
@@ -3017,7 +3122,7 @@ P1	3	S	UNIMOD:21
         for r in Reagent::ALL {
             let Some(linker) = r.mass() else { continue };
             let found = QUENCH.iter().filter(|q| MONOLINKS.iter().any(|m| (m.mass - linker - **q).abs() < 1e-5)).count();
-            let none = matches!(r, Reagent::Edc | Reagent::Dmtmm | Reagent::Sda);
+            let none = matches!(r, Reagent::Edc | Reagent::Dmtmm | Reagent::Sda | Reagent::Tg2);
             assert_eq!(found, if none { 0 } else { 3 }, "{r:?}");
             // its row in the menu holds them
             let row: Vec<&Preset> = MONOLINKS.iter().filter(|m| Some(monolink_group_of(m)) == r.monolink_group()).collect();

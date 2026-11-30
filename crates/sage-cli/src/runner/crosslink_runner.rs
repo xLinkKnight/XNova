@@ -145,6 +145,17 @@ fn overlap(m: &CrosslinkMatch) -> &'static str {
     }
 }
 
+/// `diagnostic_ions` column: the names of the crosslinker's diagnostic ions
+/// found (bits of `found`), `;` between them; empty when none
+pub(crate) fn diagnostic_names(ions: &[sage_core::crosslink::LinkerIon], found: u32) -> String {
+    ions.iter()
+        .enumerate()
+        .filter(|(i, _)| *i < 32 && found & (1 << i) != 0)
+        .map(|(_, ion)| ion.name.as_str())
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 /// `topology` column: `a1b` (two peptides), `a1a` (two copies of one
 /// peptide), `loop`, or a multivalent species' shape (`a2b`, `a1b1c`, …)
 fn topology(m: &CrosslinkMatch) -> String {
@@ -1027,10 +1038,13 @@ impl Runner {
             "topology_peaks",
             "overlap",
             "precursor",
+            "diagnostic_ions",
+            "diagnostic_bonus",
         ]
         .into_iter()
         .map(String::from)
         .collect::<Vec<_>>();
+        let linker_ions = ctx.settings.linker_ions();
         // the link residues' positions in their proteins: a and b, and for
         // multivalent species one column per peptide (up to the valency + 1)
         let letters = abs_pos_letters(ctx.settings);
@@ -1110,6 +1124,8 @@ impl Runner {
                 m.species.as_deref().map(|s| s.topology_peaks.to_string()).unwrap_or_default(),
                 overlap(m).to_string(),
                 m.precursor.to_string(),
+                diagnostic_names(&linker_ions, m.diagnostic),
+                m.diagnostic_bonus.to_string(),
             ];
             record.extend(absolute_positions(ctx, m, letters.len()));
             if silac {

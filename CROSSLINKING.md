@@ -7,9 +7,9 @@ before. Two strategies are used, chosen by the reagent:
 * **MS-cleavable** reagents (**DSSO**, **DSBU**, **DSAU**, **DSPU**, **cliXlink**): `"crosslink": {"reagent": "dsso"}`.
   Recommended for proteome-scale work - see [Cleavable linkers](#ms-cleavable-linkers-dsso-dsbu-dsau-dspu-clixlink).
 * **Non-cleavable** reagents (DSS, BS3, DSG, BS2G, PhoX, TBDSPP, custom): the default.
-* **Zero-length / heterobifunctional** reagents (**EDC**, **DMTMM**, **SDA**, custom
-  `site1`/`site2`): ends that react with different groups - see
-  [Heterobifunctional and zero-length reagents](#heterobifunctional-and-zero-length-reagents-edc-dmtmm-sda).
+* **Zero-length / heterobifunctional** reagents (**EDC**, **DMTMM**, **SDA**, the
+  enzyme **TG2**, custom `site1`/`site2`): ends that react with different groups - see
+  [Heterobifunctional and zero-length reagents](#heterobifunctional-and-zero-length-reagents-edc-dmtmm-sda-tg2).
 
 ```json
 {
@@ -30,7 +30,7 @@ before. Two strategies are used, chosen by the reagent:
 
 | key | default | meaning |
 |---|---|---|
-| `reagent` | none | preset: `dss`, `bs3`, `dsg`, `bs2g`, `dsso`, `dsbu`, `dsau`, `dspu`, `clixlink`, `phox`, `tbdspp`, `edc`, `dmtmm`, `sda`. Sets the linker mass (and stub masses for cleavable reagents, sites for EDC/DMTMM/SDA) |
+| `reagent` | none | preset: `dss`, `bs3`, `dsg`, `bs2g`, `dsso`, `dsbu`, `dsau`, `dspu`, `clixlink`, `phox`, `tbdspp`, `edc`, `dmtmm`, `sda`, `tg2`. Sets the linker mass (and stub masses for cleavable reagents, sites for EDC/DMTMM/SDA/TG2, and the diagnostic ions) |
 | `mass` | `138.06808` | custom reagents only (not with `reagent`): mass added to the *pair* of peptides; may be negative down to -20 for zero-length couplings (-18.010565) |
 | `cleavable` | none | MS-cleavable stub masses: `{"short": .., "long": .., "alt": [..]}`; `short + long` must equal the linker mass. An asymmetric linker adds its second arm as `"other": {"short": .., "long": .., "alt": [..]}`; then each arm's short stub + the other arm's long stub must equal the linker mass. Required for custom cleavable reagents; with a cleavable preset it replaces the preset stubs |
 | `backend` | `"cpu"` | non-cleavable search algorithm / hardware: `cpu`, `reflect`, `gpu`, `auto` - see [Choosing a backend](#choosing-a-backend) |
@@ -41,6 +41,8 @@ before. Two strategies are used, chosen by the reagent:
 | `linear_protein_fdr` | `0.01` | `linear_proteins`: the PSM and peptide q-value a peptide needs to bring its proteins |
 | `skip_linear_spectra` | `false` | with `linear_search`: search for crosslinks only the spectra the linear search does not explain, see [Leaving out the spectra a linear peptide explains](#leaving-out-the-spectra-a-linear-peptide-explains) |
 | `linear_spectrum_fdr` | `0.01` | `skip_linear_spectra`: the PSM q-value at which a linear match explains its spectrum |
+| `diagnostic_ions` | the reagent's | the crosslinker's diagnostic ions, each `{"name": .., "mass": .., "kind": "ion" or "partner", "bonus": .., "description": ..}`; `[]` for none. See [Diagnostic ions](#diagnostic-ions) |
+| `diagnostic_scoring` | `true` | add the `bonus` of each diagnostic ion found to its match's FDR score (by default only IM-NH3 of DSS/BS3/DSG/BS2G, 4, and K+thiol-NH3 of DSSO/cliXlink, 3, have one) |
 | `require_complete_doublets` | `false` | cleavable only: require a doublet (two stub peaks) of *both* peptides. Default: a doublet of one peptide; the partner's mass follows from the precursor, and its stub peaks are counted in `stub_peaks` but not required (asymmetric linkers: one stub peak of the partner's own arm is) |
 | `precursor_window` | `true` | learn each run's precursor mass error from the confident matches of a first pass and accept only matches within the central 99% of it, see [FDR](#fdr-of-crosslink-searches). `false`: one pass, the whole precursor tolerance |
 | `precursors` | `"ms1"` | the precursors each MS2 spectrum is searched at, see [Precursors](#precursors): `ms1` the instrument's and those XNova finds in the MS1 scans; `instrument` the instrument's only; `file` the instrument's and those of `precursor_lists` |
@@ -338,7 +340,7 @@ bait and its candidate partners, give two FASTA files instead of `fasta`:
   both are given). In `sage-gui`: Files tab → Two-database crosslink search;
   setting either file greys out the FASTA field.
 
-## Heterobifunctional and zero-length reagents (EDC, DMTMM, SDA)
+## Heterobifunctional and zero-length reagents (EDC, DMTMM, SDA, TG2)
 
 ```json
 "crosslink": { "reagent": "edc" }
@@ -382,6 +384,20 @@ Every residue of a peptide is then a candidate link site, so an SDA search tries
 far more placements than an NHS-ester one and takes longer. A residue with a
 static modification (carbamidomethyl C) is not linked; there is no warning for
 it on the carbene end.
+
+**TG2** (`"reagent": "tg2"`, transglutaminase 2 or tissue transglutaminase) is
+an enzyme: it joins a lysine's side-chain amine to a glutamine's side-chain
+amide, an ε-(γ-glutamyl)lysine isopeptide bond, and releases ammonia. The
+"linker" mass is **-17.026549 Da** (NH3); nothing is added, so ProForma writes
+it as `Formula:H-3N-1`. Every link is a lysine (`site1`, `"K"`) to a glutamine
+(`site2`, `"Q"`). Transglutaminases also deamidate glutamine to glutamic acid
+(+0.984 Da) where water takes the place of the amine; add deamidation of Q as a
+variable modification to see those peptides. Its diagnostic ions (see
+[Diagnostic ions](#diagnostic-ions)) are the immonium ion of the linked
+residue pair, C10H18N3O2+ at m/z 212.1394, and its NH3 loss at 195.1128; and,
+as the isopeptide bond can break in the collision cell, the lysine peptide
+whole and the glutamine peptide less NH3 (Schopfer, Onder & Lockridge, PLoS
+ONE 2021, doi:10.1371/journal.pone.0254450).
 
 ## Non-cleavable phosphonate linkers (PhoX, TBDSPP)
 
@@ -489,6 +505,86 @@ linear peptide with any modification of about the linker's mass would pass.
 Loop-links get their own FDR group (`(decoys + 1) / targets`, see
 [FDR](#fdr-of-crosslink-searches)), as in non-cleavable mode; `linked_a`
 reports the matched ring ions.
+
+## Diagnostic ions
+
+A linked lysine leaves peaks of its own in HCD spectra besides the peptides'
+backbone ions (Steigenberger, Schiller, Pieters & Scheltema, Int J Mass
+Spectrom 2019, doi:10.1016/j.ijms.2019.116184). XNova looks for a crosslinker's
+diagnostic ions in the spectrum of every match it reports, writes the ones it
+finds to the `diagnostic_ions` column of `crosslinks.sage.tsv` (and the
+`Diagnostic ions` column of `crosslinks_CSMs.csv`), and shows them as violet
+peaks in the annotated spectra. They never decide whether a match is made: a
+spectrum without them keeps its match.
+
+Each crosslinker has a list (`crosslink.diagnostic_ions`; in sage-gui the
+"Diagnostic ions" table of the Crosslinking tab, saved with each saved
+crosslinker), and each ion has:
+
+* `name`: shown in the outputs and on the peaks (`M3`, `IM-NH3`);
+* `mass` and `kind`: `ion`, a singly charged ion at the m/z `mass`, or
+  `partner`, a peak of the other peptide of the pair plus `mass` (neutral), at
+  charges 1 to the precursor's minus one;
+* `bonus`: added to the match's FDR score when the ion is found, with
+  `diagnostic_scoring` on (0: shown only; see **Scoring** below);
+* `description`: what the mass is.
+
+The reagents come with these (at most 32 ions; `[]` for none; a custom linker
+mass has none until you add them):
+
+| Reagent | At a fixed m/z | The pair's (partner + mass) |
+|---|---|---|
+| DSS, BS3 | M1 222.1489 (lysine immonium + linker - NH3), M2 239.1754 (lysine immonium + linker), M3 305.2224 (M1 + tetrahydropyridine) | IM + 238.1681 (the lysine immonium of one peptide, linked to the whole other peptide), **IM-NH3 + 221.1416 (bonus 4)**, LC + 138.0681 (the other peptide with the whole linker) |
+| DSG, BS2G | M1 180.1019, M2 197.1285, M3 263.1754 | IM + 196.1212, **IM-NH3 + 179.0946 (bonus 4)**, LC + 96.0211 |
+| PhoX, TBDSPP | M1 294.0526, M2 311.0791, M3 377.1261 (the same chemistry; not checked against data) | IM + 310.0719, IM-NH3 + 293.0453, LC + 209.9718 |
+| DSSO | the lysine immonium with each stub and its NH3 loss: K+alkene 155.1179 / 138.0913, K+thiol 187.0900 / **K+thiol-NH3 170.0634 (bonus 3)**, K+sulfenic acid 205.1005 / 188.0740 | (the stub doublets, which the search scores already) |
+| DSBU | K+Bu 186.1601 / 169.1335, K+BuUr 212.1394 / 195.1128 | |
+| DSAU, DSPU | K+amine 158.1288 / 141.1022 and K+isocyanate 184.1081 / 167.0815 (DSAU); 172.1444 / 155.1179 and 198.1237 / 181.0972 (DSPU) | |
+| cliXlink | DSSO's (K+thiol-NH3 with its bonus of 3), and those of the alkyne-tagged arm | |
+| TG2 | KQ 212.1394 (the K-Q isopeptide immonium ion, C10H18N3O2+), KQ-NH3 195.1128 | P + 0 (a peptide the isopeptide bond releases whole: the lysine peptide), P-NH3 - 17.0265 (the glutamine peptide) |
+| EDC, DMTMM, SDA | none | |
+
+The m/z values are of the cations: the sum of the atoms' masses minus one
+electron (0.000549 Da); a sum of neutral atoms (169.1341 for K+Bu-NH3) is
+3 ppm too high. Ions at a fixed m/z are looked up in each spectrum's raw peaks,
+before deisotoping and the cut to the `max_peaks` most intense: in BS3
+crosslink spectra of a HEK293T lysate, M1 to M3 were among the 150 most intense
+peaks only 28% of the times they were there. The pair's ions are looked up
+among the peaks the scoring keeps.
+
+**What they tell.** In a crosslinked lysate the ions at a fixed m/z are in most
+spectra, crosslink or not: chimeric spectra and monolinked peptides carry them.
+On two HEK293T BS3 runs (Cao et al. 2026, PXD071417; XNova's own finds) M1 and
+M2 were in as many decoy matches as accepted crosslinks (42% and 38%), M3 in 44%
+of the accepted crosslinks and 24% of the decoy matches. The pair's ions are
+specific: IM-NH3 was in 70% of the accepted crosslinks and 4% of the decoy
+matches. They test the masses of the two peptides, not their sequences: a
+partner with the right mass but the wrong sequence (a reversed decoy of the
+true partner, an entrapment twin) carries them too.
+
+**Scoring** (`diagnostic_scoring`, on unless set to `false`). The bonus of each
+ion found is added to the match's FDR score (the weaker peptide's score, see
+[FDR](#fdr-of-crosslink-searches)), for targets and decoys alike, so the FDR
+stays an FDR. Only two ions carry a bonus by default, where it was measured to
+help; the rest are shown only:
+
+* **IM-NH3 of DSS, BS3, DSG and BS2G: 4.** On the HEK293T BS3 entrapment
+  searches (a shuffled twin of every protein; residues K, the instrument's
+  precursors) the CSMs at 1% went from 3,362 to 3,394 (`min_linked_peaks` 0,
+  0.24% then 0.23% false) and from 1,453 to 1,467 (`min_linked_peaks` 2, 0.41%
+  false both), the unique crosslinks from 1,478 to 1,489 and from 824 to 829 at
+  the same false share. A bonus for M1 to M3 raised the CSMs' false share to
+  0.41% and 0.68%.
+* **K+thiol-NH3 of DSSO (and cliXlink's DSSO-like arm): 3.** On seven searches
+  of the ribosome library of Matzinger et al. (three replicates; the library
+  mixed 1:5 with HEK peptides against 171, 5,171 and 20,334 proteins, and its SEC
+  fractions against 5,171), the unique residue pairs at 1% went from 3,940
+  (2.23% false) to 3,985 (2.16%), and the most a score cutoff keeps at a true 1%
+  from 3,436 to 3,467. The gain is at proteome scale (403 to 420 crosslinks at
+  5,171 proteins, 4.5% to 3.6% false); a replicate moved by up to 8 either way.
+
+These are small gains, about 1%. With `"diagnostic_scoring": false` the
+results are those of v2.1.0, with the ions found and written all the same.
 
 ## Multivalent crosslinks
 
@@ -1008,6 +1104,11 @@ precursor's.
 `rank` orders a spectrum's matches by hyperscore (`report_psms` of them are
 written). Only rank 1 takes part in the FDR.
 
+`diagnostic_ions` names the crosslinker's diagnostic ions found in the
+spectrum for this match, `;` between them (see [Diagnostic ions](#diagnostic-ions));
+`diagnostic_bonus` is what they added to the match's FDR score (0 unless
+`diagnostic_scoring` is on).
+
 `delta_next` is the match's lead in hyperscore over the next candidate of its
 spectrum that is another crosslink (other peptides or link sites). It counts
 every candidate the search scored, whatever `report_psms` keeps; with none, it
@@ -1113,7 +1214,7 @@ to `crosslinks.sage.tsv`:
   Upload it with the same FASTA and mzML files. It is not written when there are
   no target matches (ProXL rejects an empty file). The linker is named after the
   reagent (`dss`, `bs3`, `dsg`, `bs2g`, `dsso`, `dsbu`, `dsau`, `dspu`, `clixlink`, `phox`,
-  `tbdspp`, `edc`, `dmtmm`, `sda`; a custom
+  `tbdspp`, `edc`, `dmtmm`, `sda`, `tg2`; a custom
   mass is `custom`) and always carries its mass and reactive ends.
 
 Peptide positions in proteins come from the FASTA; a decoy peptide is placed
@@ -1251,6 +1352,11 @@ generates and matches its fragments. Nothing else needs to be installed.
   the protein (`K1246`), read from the search's FASTA. A peptide in more
   proteins shows `+ n`; hover for every protein and position. Decoys show
   their target's positions.
+* The crosslinker's **diagnostic ions** (see [Diagnostic ions](#diagnostic-ions))
+  are drawn in violet, a colour no ion series or stub has, with their name
+  (`M3`, `IM-NH3²+`) in front of any other interpretation of the peak. The
+  legend lists every diagnostic ion of the crosslinker, dimmed when it was not
+  found; hover for its description, mass and the peaks it matched.
 * MS-cleavable linkers: ions carrying a **stub** are found for each peptide
   (the peptide alone with the stub on its linked residue, fragmented by
   Annotator's engine) and shown in the stub's colour (DSSO: A alkene teal, T

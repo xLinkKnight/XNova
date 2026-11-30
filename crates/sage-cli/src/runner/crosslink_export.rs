@@ -381,6 +381,8 @@ fn proxl_linker(settings: &CrosslinkSettings) -> (&'static str, Option<&'static 
         // the crosslink left once TFA has removed the tert-butyl groups
         Some(Reagent::Tbdspp) => ("tbdspp", Some("C8H3O5P"), None),
         Some(Reagent::Sda) => ("sda", Some("C5H6O"), Some(3.9)),
+        // an isopeptide bond, as zero-length as EDC's amide
+        Some(Reagent::Tg2) => ("tg2", None, Some(0.0)),
         None if settings.mass.is_some() => ("custom", None, None),
         None => ("dss", Some("C8H10O2"), Some(11.4)),
     }
@@ -765,6 +767,8 @@ pub(super) mod test {
             delta_next: 3.25,
             pairs_scored: 100,
             stub_peaks: 0,
+            diagnostic: 0,
+            diagnostic_bonus: 0.0,
             charge_guessed: false,
             ims: 0.0,
             spectrum_q: 0.001,

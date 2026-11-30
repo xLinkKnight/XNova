@@ -13,7 +13,7 @@ use mzdata::mzpeaks::{CentroidPeak, PeakSet};
 use mzdata::spectrum::{CentroidSpectrum, SignalContinuity, SpectrumDescription};
 use sage_cloudpath::tdf::BrukerProcessingConfig;
 use sage_cloudpath::Url;
-use sage_core::crosslink::CrosslinkSettings;
+use sage_core::crosslink::{CrosslinkSettings, LinkerIon, LinkerIonKind};
 use sage_core::mass::Tolerance;
 use sage_core::modification::is_proforma_accession;
 use serde_json::Value;
@@ -450,6 +450,8 @@ impl Results {
                     stubs: stubs_of(&settings),
                     stub_peptides: Vec::new(),
                     peptides: peptides.iter().map(|p| rewrite(p, &[], &self.mod_masses)).collect(),
+                    linker_ions: settings.linker_ions(),
+                    peptide_masses: Vec::new(),
                 });
             }
             Kind::Crosslink => vec![(0, site(m.sites.0)), (1, site(m.sites.1))],
@@ -469,6 +471,15 @@ impl Results {
                     .collect()
             })
             .collect();
+        // the pair's diagnostic ions need each peptide's own mass
+        let peptide_masses = match m.kind {
+            Kind::Crosslink => [&m.peptide, &m.partner]
+                .iter()
+                .map(|p| peptide_mass(&rewrite(p, &[], &self.mod_masses)))
+                .collect::<Option<Vec<f64>>>()
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         Some(Link {
             kind: m.kind,
             links: vec![(sites[0].0, sites[0].1, sites[1].0, sites[1].1)],
@@ -478,6 +489,8 @@ impl Results {
             stubs,
             stub_peptides,
             peptides: Vec::new(),
+            linker_ions: settings.linker_ions(),
+            peptide_masses,
         })
     }
 
@@ -672,6 +685,11 @@ pub struct Link {
     pub stub_peptides: Vec<Vec<String>>,
     /// Multivalent species: each peptide alone, as ProForma
     pub peptides: Vec<String>,
+    /// The crosslinker's diagnostic ions (Sage's `crosslink.diagnostic_ions`)
+    pub linker_ions: Vec<LinkerIon>,
+    /// Crosslinks: the monoisotopic mass of each peptide alone, for the
+    /// diagnostic ions of the pair (the other peptide plus a mass)
+    pub peptide_masses: Vec<f64>,
 }
 
 impl Link {
@@ -956,6 +974,8 @@ pub enum Series {
     Other,
     /// Carries an MS-cleavable linker stub (index into [`Link::stubs`])
     Stub(u8),
+    /// One of the crosslinker's diagnostic ions ([`Link::linker_ions`])
+    Diagnostic,
 }
 
 impl Series {
@@ -987,8 +1007,21 @@ impl Series {
             Series::Internal => "internal",
             Series::Other => "other",
             Series::Stub(_) => "stub",
+            Series::Diagnostic => "diagnostic",
         }
     }
+}
+
+/// A diagnostic ion of the crosslinker found in the spectrum
+#[derive(Clone, Debug)]
+pub struct DiagnosticHit {
+    /// Index into [`Link::linker_ions`]
+    pub ion: usize,
+    pub theoretical_mz: f64,
+    /// The peak it matched (index into [`Annotation::peaks`])
+    pub peak: usize,
+    /// e.g. `M3`, `IM-NH3²+`
+    pub text: String,
 }
 
 /// One interpretation of a peak
@@ -1068,6 +1101,8 @@ pub struct Annotation {
     /// Crosslinked matches: the link, and the stub ions found
     pub link: Option<Link>,
     pub stub_ions: Vec<StubIon>,
+    /// The crosslinker's diagnostic ions found
+    pub diagnostic_ions: Vec<DiagnosticHit>,
 }
 
 /// `y7`, `b5²+`, `y4-H2O`: the label of a fragment
@@ -1396,6 +1431,55 @@ fn find_multi_stub_ions(views: &mut [PeakView], link: &Link, charge: u8, model: 
     found
 }
 
+/// The monoisotopic (neutral) mass of a peptide in ProForma
+fn peptide_mass(proforma: &str) -> Option<f64> {
+    let (ions, _) = PeptidoformIonSet::pro_forma(proforma, &mzcore::ontology::STATIC_ONTOLOGIES).ok()?;
+    ions.formulas().first().map(|f| f.monoisotopic_mass().value)
+}
+
+/// Find the crosslinker's diagnostic ions: those at a fixed m/z (singly
+/// charged), and, for a crosslink, the pair's (the other peptide plus a mass,
+/// for each peptide, at charges 1 to the precursor's minus one). Their peaks
+/// get a diagnostic label in front of the engine's own interpretations,
+/// which stay.
+fn find_diagnostic_ions(views: &mut [PeakView], link: &Link, charge: u8, tolerance: Tolerance) -> Vec<DiagnosticHit> {
+    let mut found = Vec::new();
+    let max_charge = charge.saturating_sub(1).max(1);
+    for (i, ion) in link.linker_ions.iter().enumerate() {
+        // (m/z, charge, peptide the label belongs to: the intact one)
+        let targets: Vec<(f64, u8, usize)> = match ion.kind {
+            LinkerIonKind::Ion => vec![(ion.mass as f64, 1, 0)],
+            LinkerIonKind::Partner if link.peptide_masses.len() == 2 => (0..2)
+                .flat_map(|k| {
+                    let other = link.peptide_masses[1 - k];
+                    (1..=max_charge).map(move |z| ((other + ion.mass as f64 + z as f64 * PROTON) / z as f64, z, 1 - k))
+                })
+                .collect(),
+            LinkerIonKind::Partner => Vec::new(),
+        };
+        for (mz, z, peptide) in targets {
+            let Some(peak) = find_peak(views, mz, tolerance) else { continue };
+            if found.iter().any(|h: &DiagnosticHit| h.ion == i && h.peak == peak) {
+                continue;
+            }
+            let text = format!("{}{}", ion.name, charge_text(z));
+            views[peak].labels.insert(
+                0,
+                IonLabel {
+                    text: text.clone(),
+                    series: Series::Diagnostic,
+                    peptide,
+                    theoretical_mz: mz,
+                    backbone: None,
+                    internal: None,
+                },
+            );
+            found.push(DiagnosticHit { ion: i, theoretical_mz: mz, peak, text });
+        }
+    }
+    found
+}
+
 /// Label a peak as a stub ion, replacing the engine's interpretations of the
 /// same mass (which do not say which stub)
 fn add_stub_label(views: &mut [PeakView], peak: usize, mz: f64, peptide: usize, stub: usize, text: &str) {
@@ -1642,6 +1726,7 @@ pub fn annotate(
         Some(link) if !link.stubs.is_empty() => find_stub_ions(&mut views, link, charge, model, tolerance),
         _ => Vec::new(),
     };
+    let diagnostic_ions = link.map(|l| find_diagnostic_ions(&mut views, l, charge, tolerance)).unwrap_or_default();
 
     // Backbone coverage from the plain ions (stub ions are drawn on their own)
     let (mut explained_peaks, mut explained_intensity, mut total, mut max_intensity) = (0usize, 0.0f32, 0.0f32, 0.0f32);
@@ -1669,6 +1754,7 @@ pub fn annotate(
         max_intensity,
         link: link.cloned(),
         stub_ions,
+        diagnostic_ions,
     })
 }
 
@@ -1786,6 +1872,8 @@ pub(crate) mod test {
             stubs,
             stub_peptides,
             peptides: Vec::new(),
+            linker_ions: Vec::new(),
+            peptide_masses: Vec::new(),
         }
     }
 
@@ -2088,6 +2176,8 @@ pub(crate) mod test {
             stubs,
             stub_peptides,
             peptides: Vec::new(),
+            linker_ions: Vec::new(),
+            peptide_masses: Vec::new(),
         };
 
         // b4 with the alkene on K3 and y7 with the sulfenic acid on K7 (ring ions),
@@ -2140,6 +2230,44 @@ pub(crate) mod test {
         assert_eq!(clix.len(), 6);
         assert!(clix[3].name == "A'" && clix[3].description.contains("alkyne"));
         assert!(stubs_of(&CrosslinkSettings::default()).is_empty(), "DSS is not cleavable");
+    }
+
+    /// The crosslinker's diagnostic ions get a label of their own, first on
+    /// their peak: those at a fixed m/z, and the pair's (the other peptide
+    /// plus a mass, at the charges the precursor allows)
+    #[test]
+    fn diagnostic_ions_are_labelled_apart() {
+        let settings = CrosslinkSettings { reagent: Some(sage_core::crosslink::Reagent::Bs3), ..Default::default() };
+        let masses = vec![peptide_mass("GLEKVSTAAMQR").unwrap(), peptide_mass("TDYHFPNEWKLIR").unwrap()];
+        let link = Link {
+            kind: Kind::Crosslink,
+            sites: vec![(0, 3), (1, 9)],
+            links: vec![(0, 3, 1, 9)],
+            linker: "BS3".into(),
+            linker_mass: 138.06808,
+            stubs: Vec::new(),
+            stub_peptides: Vec::new(),
+            peptides: Vec::new(),
+            linker_ions: settings.linker_ions(),
+            peptide_masses: masses.clone(),
+        };
+        // M3, IM-NH3 of the second peptide's lysine (the first peptide whole) at 2+, and another peak
+        let im_nh3 = (masses[0] + 138.06808 + 100.10005 - 17.02655 + 2.0 * PROTON) / 2.0;
+        let mut mz = vec![305.2224, 450.0, im_nh3];
+        mz.sort_by(f64::total_cmp);
+        let peaks = Peaks { intensity: vec![50.0; mz.len()], mz, precursor_mz: None, ion_mobility: None };
+        let proforma = "GLEK[XLMOD:02001#XL1]VSTAAMQR//TDYHFPNEWK[#XL1]LIR";
+        let a = annotate(&peaks, proforma, 4, Model::CidHcd, Tolerance::Ppm(-10.0, 10.0), Some(&link)).unwrap();
+        let mut found: Vec<&str> = a.diagnostic_ions.iter().map(|h| h.text.as_str()).collect();
+        found.sort_unstable();
+        assert_eq!(found, ["IM-NH3²+", "M3"]);
+        for h in &a.diagnostic_ions {
+            assert_eq!(a.peaks[h.peak].labels[0].series, Series::Diagnostic);
+            assert_eq!(link.linker_ions[h.ion].name, h.text.trim_end_matches("²+"));
+        }
+        // no link (a linear match): nothing looked for
+        let plain = annotate(&peaks, "GLEKVSTAAMQR", 2, Model::CidHcd, Tolerance::Ppm(-10.0, 10.0), None).unwrap();
+        assert!(plain.diagnostic_ions.is_empty());
     }
 
     #[test]

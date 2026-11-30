@@ -813,6 +813,7 @@ mod test {
                 charges: vec![1; pairs.len()],
                 mobilities: Vec::new(),
                 total_ion_current: 0.0,
+                markers: 0,
             });
         }
         let id = Identified {

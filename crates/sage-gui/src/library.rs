@@ -7,6 +7,7 @@
 //! written as soon as one is saved, edited or deleted.
 
 use crate::settings::{self, Crosslink, ModKind, Modification, Reagent, Site};
+use sage_core::crosslink::LinkerIon;
 use crate::theme;
 use crate::viewer::circos::{CircosStyle, Template};
 use eframe::egui::{self, Color32, ComboBox, RichText, TextEdit, Ui};
@@ -39,6 +40,9 @@ pub struct SavedLinker {
     pub site2: Site,
     /// On equal scores, link the K rather than an S, T or Y (`favor_lysine`)
     pub favor_lysine: bool,
+    /// Its diagnostic ions, and whether their bonus counts in the FDR score
+    pub diagnostic_ions: Vec<LinkerIon>,
+    pub diagnostic_scoring: bool,
 }
 
 impl SavedLinker {
@@ -46,6 +50,8 @@ impl SavedLinker {
     pub fn from_crosslink(name: &str, xl: &Crosslink) -> Self {
         let cleavable = xl.is_cleavable();
         Self {
+            diagnostic_ions: xl.diagnostic_ions.clone(),
+            diagnostic_scoring: xl.diagnostic_scoring,
             name: name.trim().to_string(),
             mass: xl.linker_mass(),
             cleavable,
@@ -84,6 +90,8 @@ impl SavedLinker {
         xl.site1 = self.site1.clone();
         xl.site2 = self.site2.clone();
         xl.favor_lysine = self.favor_lysine;
+        xl.diagnostic_ions = self.diagnostic_ions.clone();
+        xl.diagnostic_scoring = self.diagnostic_scoring;
     }
 
     /// Is `xl` set up with this crosslinker?
@@ -111,8 +119,20 @@ impl SavedLinker {
             && self.asymmetric == o.asymmetric
             && self.two_sites == o.two_sites
             && self.favor_lysine == o.favor_lysine
+            && self.diagnostic_ions == o.diagnostic_ions
+            && self.diagnostic_scoring == o.diagnostic_scoring
             && stubs
             && sites
+    }
+
+    /// The diagnostic ions' names, e.g. `M1, M2, M3, IM, IM-NH3, LC`, or `none`
+    pub fn diagnostic_text(&self) -> String {
+        if self.diagnostic_ions.is_empty() {
+            return "none".into();
+        }
+        let names: Vec<&str> = self.diagnostic_ions.iter().map(|i| i.name.as_str()).collect();
+        let scored = if self.diagnostic_scoring { ", scored" } else { "" };
+        format!("{}{scored}", names.join(", "))
     }
 
     /// The stub masses, e.g. `54.01056 / 103.9932 (+ 85.98264)`, or `non-cleavable`
@@ -175,6 +195,8 @@ impl SavedLinker {
         if !self.favor_lysine {
             m.insert("favor_lysine".into(), json!(false));
         }
+        m.insert("diagnostic_ions".into(), json!(self.diagnostic_ions));
+        m.insert("diagnostic_scoring".into(), json!(self.diagnostic_scoring));
         Value::Object(m)
     }
 
@@ -221,7 +243,27 @@ impl SavedLinker {
         }
         // saved before the setting existed: on, Sage's default
         l.favor_lysine = v.get("favor_lysine").and_then(Value::as_bool).unwrap_or(true);
+        // saved before diagnostic ions existed: those of the preset with the
+        // same mass and stubs, if any (a saved copy of BS3 keeps BS3's ions)
+        l.diagnostic_ions = match v.get("diagnostic_ions") {
+            Some(list) => serde_json::from_value(list.clone()).unwrap_or_default(),
+            None => l.preset_like().map(Reagent::linker_ions).unwrap_or_default(),
+        };
+        l.diagnostic_scoring = v.get("diagnostic_scoring").and_then(Value::as_bool).unwrap_or(d.diagnostic_scoring);
         Some(l)
+    }
+
+    /// The preset this crosslinker's mass and stubs are those of, if any
+    fn preset_like(&self) -> Option<Reagent> {
+        let same = |a: f64, b: f64| (a - b).abs() < 1e-4;
+        Reagent::ALL.into_iter().find(|r| {
+            r.mass().is_some_and(|m| same(m, self.mass))
+                && match (r.stubs(), self.cleavable) {
+                    (Some((short, long, _)), true) => same(short, self.stub_short) && same(long, self.stub_long),
+                    (None, false) => true,
+                    _ => false,
+                }
+        })
     }
 }
 
@@ -651,6 +693,8 @@ fn copy_chemistry(from: &Crosslink, to: &mut Crosslink) {
     to.protein_nterm = from.protein_nterm;
     to.site1 = from.site1.clone();
     to.site2 = from.site2.clone();
+    to.diagnostic_ions = from.diagnostic_ions.clone();
+    to.diagnostic_scoring = from.diagnostic_scoring;
 }
 
 // ---------------------------------------------------------------------------
@@ -731,8 +775,8 @@ pub fn linker_panel(ui: &mut Ui, xl: &mut Crosslink, lib: &mut Library, ed: &mut
     crate::note(
         ui,
         "Save the crosslinker set up above under a name: its linker mass, whether it is MS-cleavable, its stub \
-         masses and its reactive sites. Saved crosslinkers are kept on this computer for later searches and are \
-         also listed in the Reagent menu.",
+         masses, its reactive sites and its diagnostic ions. Saved crosslinkers are kept on this computer for \
+         later searches and are also listed in the Reagent menu.",
     );
 
     if let Some(edit) = &mut ed.linker_edit {
@@ -791,11 +835,13 @@ pub fn linker_panel(ui: &mut Ui, xl: &mut Crosslink, lib: &mut Library, ed: &mut
     ui.add_space(4.0);
     let editing = ed.linker_edit.is_some();
     let mut action = None;
-    egui::Grid::new("saved_linkers").num_columns(5).spacing([14.0, 6.0]).striped(true).show(ui, |ui| {
+    egui::Grid::new("saved_linkers").num_columns(6).spacing([14.0, 6.0]).striped(true).show(ui, |ui| {
         ui.label(theme::bold("Name"));
         ui.label(theme::bold("Linker mass"));
         ui.label(theme::bold("Stub masses")).on_hover_text("Short / long stub (Da), with any additional stubs in brackets.");
         ui.label(theme::bold("Reactive sites"));
+        ui.label(theme::bold("Diagnostic ions"))
+            .on_hover_text("The ions looked for in each match's spectrum; \"scored\": their bonus counts in the FDR score.");
         ui.label("");
         ui.end_row();
         for (i, l) in lib.crosslinkers.iter().enumerate() {
@@ -807,6 +853,15 @@ pub fn linker_panel(ui: &mut Ui, xl: &mut Crosslink, lib: &mut Library, ed: &mut
             ui.label(format!("{} Da", number(l.mass)));
             ui.label(l.stubs_text());
             ui.label(l.sites_text());
+            let details: Vec<String> = l
+                .diagnostic_ions
+                .iter()
+                .map(|d| format!("{} {:.4} ({}){}", d.name, d.mass, d.description, if d.bonus != 0.0 { format!(", bonus {}", d.bonus) } else { String::new() }))
+                .collect();
+            let cell = ui.label(l.diagnostic_text());
+            if !details.is_empty() {
+                cell.on_hover_text(details.join("\n"));
+            }
             ui.horizontal(|ui| {
                 if ed.linker_delete == Some(i) {
                     ui.label(format!("Delete \"{}\"?", l.name));
@@ -1121,6 +1176,7 @@ mod test {
             xl.site2 = s2;
         }
         xl.reset_stubs();
+        xl.reset_diagnostic();
         xl
     }
 
@@ -1207,6 +1263,45 @@ mod test {
         file["crosslinkers"][0].as_object_mut().unwrap().remove("favor_lysine");
         std::fs::write(&path, file.to_string()).unwrap();
         assert!(Library::load_from(&path).crosslinkers[0].favor_lysine);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A saved crosslinker keeps its diagnostic ions (with their bonus and
+    /// description) and their scoring switch; one saved before they existed
+    /// gets those of the preset with its mass and stubs
+    #[test]
+    fn a_saved_linker_keeps_its_diagnostic_ions() {
+        let path = temp_file("diagnostic");
+        let mut lib = Library::load_from(&path);
+        let mut dsso = with(Reagent::Dsso);
+        dsso.diagnostic_ions[3].bonus = 4.0;
+        dsso.diagnostic_ions[3].description = "the specific one".into();
+        dsso.diagnostic_scoring = true;
+        lib.put_linker(SavedLinker::from_crosslink("DSSO, scored", &dsso), None).unwrap();
+        let mut bs3 = with(Reagent::Bs3);
+        bs3.residues = "KSTY".into();
+        lib.put_linker(SavedLinker::from_crosslink("BS3 KSTY", &bs3), None).unwrap();
+        let back = Library::load_from(&path);
+        let saved = &back.crosslinkers[0];
+        assert_eq!(saved.diagnostic_ions, dsso.diagnostic_ions);
+        assert!(saved.diagnostic_scoring);
+        assert!(saved.diagnostic_text().ends_with(", scored"), "{}", saved.diagnostic_text());
+        let mut xl = with(Reagent::Dss);
+        saved.apply(&mut xl);
+        assert_eq!(xl.diagnostic_ions[3].description, "the specific one");
+        assert!(xl.diagnostic_scoring && saved.matches(&xl));
+        xl.diagnostic_ions[0].bonus = 1.0;
+        assert!(!saved.matches(&xl), "other ions: another crosslinker");
+        // saved before diagnostic ions existed: the preset's of the same mass and stubs
+        let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for l in file["crosslinkers"].as_array_mut().unwrap() {
+            l.as_object_mut().unwrap().remove("diagnostic_ions");
+            l.as_object_mut().unwrap().remove("diagnostic_scoring");
+        }
+        std::fs::write(&path, file.to_string()).unwrap();
+        let old = Library::load_from(&path);
+        assert_eq!(old.crosslinkers[0].diagnostic_ions, Reagent::Dsso.linker_ions());
+        assert_eq!(old.crosslinkers[1].diagnostic_ions, Reagent::Bs3.linker_ions());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

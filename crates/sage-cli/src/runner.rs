@@ -1014,11 +1014,15 @@ impl Runner {
             None => None,
         };
 
+        // a crosslinker's diagnostic ions at a fixed m/z are looked up in the raw
+        // peaks: they are often weaker than the top-N peaks the scoring keeps
+        let markers = self.parameters.crosslink.as_ref().map(|c| c.marker_mz()).unwrap_or_default();
         let sp = SpectrumProcessor::new(
             self.parameters.max_peaks,
             self.parameters.deisotope,
             min_deisotope_mz.unwrap_or(0.0),
-        );
+        )
+        .with_markers(markers, self.parameters.fragment_tol);
 
         // If the file format supports parallel reading, then we can read
         // then it is faster to read each file in series. (since each spectra

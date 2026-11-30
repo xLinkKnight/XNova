@@ -602,7 +602,7 @@ fn legend_svg(out: &mut String, a: &Annotation, y: f64) -> f64 {
         .peaks
         .iter()
         .flat_map(|p| p.labels.iter().map(|l| l.series))
-        .filter(|s| !matches!(s, Series::Stub(_)))
+        .filter(|s| !matches!(s, Series::Stub(_) | Series::Diagnostic))
         .collect();
     present.sort_by_key(|s| s.name());
     present.dedup();
@@ -614,6 +614,17 @@ fn legend_svg(out: &mut String, a: &Annotation, y: f64) -> f64 {
             if a.stub_ions.iter().any(|s| s.stubs.contains(&j)) {
                 items.push((stub_color(j), format!("{} {} ({:+.3})", stub.name, stub.description, stub.mass)));
             }
+        }
+        // the diagnostic series is listed above; its ions found by name here
+        let found: Vec<&str> = link
+            .linker_ions
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| a.diagnostic_ions.iter().any(|h| h.ion == *i))
+            .map(|(_, ion)| ion.name.as_str())
+            .collect();
+        if !found.is_empty() {
+            items.push((series_color(Series::Diagnostic), format!("diagnostic ions: {}", found.join(", "))));
         }
     }
     items.push((UNMATCHED, "unmatched".into()));

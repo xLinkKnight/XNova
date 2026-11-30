@@ -498,6 +498,16 @@ fn crosslinker(list: &mut List, mut xl: Map<String, Value>) {
             None => site_text(&format!("{}{}", s.residues, if s.protein_nterm { "[" } else { "" })),
         };
         list.item("reacts with", sites);
+        let ions = s.linker_ions();
+        if !ions.is_empty() {
+            let scored = s.diagnostic_scoring && ions.iter().any(|i| i.bonus != 0.0);
+            let names: Vec<String> = ions
+                .iter()
+                .map(|i| if scored && i.bonus != 0.0 { format!("{} ({:+})", i.name, i.bonus) } else { i.name.clone() })
+                .collect();
+            let how = if scored { "bonus to the FDR score when found" } else { "shown, not scored" };
+            list.item("diagnostic ions", format!("{} ({how})", names.join(", ")));
+        }
     } else {
         if let Some(r) = reagent {
             list.item("reagent", r.name().into());
@@ -506,7 +516,7 @@ fn crosslinker(list: &mut List, mut xl: Map<String, Value>) {
             list.item("stubs", text(&c));
         }
     }
-    for key in ["residues", "protein_nterm", "site1", "site2"] {
+    for key in ["residues", "protein_nterm", "site1", "site2", "diagnostic_ions", "diagnostic_scoring"] {
         take(&mut xl, key);
     }
     let flag = |xl: &mut Map<String, Value>, key: &str| take(xl, key).map(|v| yes(Some(v)));

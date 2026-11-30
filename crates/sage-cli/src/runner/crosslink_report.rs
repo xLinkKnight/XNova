@@ -241,6 +241,7 @@ pub fn csm_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames: &[
         "Hyperscore",
         "Stub peaks",
         "Topology peaks",
+        "Diagnostic ions",
         "Crosslinker",
         "Spectrum file",
         "Scan",
@@ -258,6 +259,7 @@ pub fn csm_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames: &[
     header.extend(peptide_headers(blocks, true));
     wtr.write_record(&header)?;
 
+    let linker_ions = ctx.settings.linker_ions();
     let (mut high, mut medium) = (0, 0);
     for m in rows {
         ctx.progress.add(1);
@@ -280,6 +282,7 @@ pub fn csm_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames: &[
             fixed(m.hyperscore, 2),
             if ctx.settings.is_cleavable() { m.stub_peaks.to_string() } else { String::new() },
             m.species.as_deref().map(|s| s.topology_peaks.to_string()).unwrap_or_default(),
+            super::crosslink_runner::diagnostic_names(&linker_ions, m.diagnostic).replace(';', ", "),
             linker.clone(),
             file,
             m.spec_id.clone(),

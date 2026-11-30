@@ -59,8 +59,9 @@ fn reagent_cv(ctx: &ExportContext) -> String {
         (Some(Reagent::Bs2g), _) => ("XLMOD", "XLMOD:02005", "BS2G"),
         (Some(Reagent::Dsso), _) => ("XLMOD", "XLMOD:02126", "DSSO"),
         (Some(Reagent::Dsbu), _) => ("XLMOD", "XLMOD:02120", "BuUrBu"),
-        // not in XLMOD (nor Unimod): named, with their masses in the cleavage terms
-        (Some(r @ (Reagent::Dsau | Reagent::Dspu)), _) => {
+        // not in XLMOD (nor Unimod): named, with their masses in the cleavage
+        // terms (TG2's isopeptide bond has neither)
+        (Some(r @ (Reagent::Dsau | Reagent::Dspu | Reagent::Tg2)), _) => {
             return ms("MS:1001460", "unknown modification", Some(r.name()))
         }
         (Some(Reagent::Dmtmm), _) => ("XLMOD", "XLMOD:02208", "DMTMM"),
