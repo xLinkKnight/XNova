@@ -194,11 +194,11 @@ Matzinger et al. built a synthetic crosslink library with a known answer ([Nat. 
 - 100 peptides of 38 *E. coli* ribosomal proteins, each with exactly one linkable lysine;
 - crosslinked in separate groups, then pooled.
 
-A crosslink between peptides of two different groups is therefore known to be false, so the **true** false-discovery rate of a search can be counted instead of estimated. The paper compared six search engines on this library: MeroX, MS Annika, XlinkX, pLink 2, MaxLynx and xiSEARCH. XNova 2.1.5 was run on the same raw files, with the paper's search settings, and scored with the same truth and unit (unique residue pairs). The other engines' numbers are the paper's own (its Source Data).
+A crosslink between peptides of two different groups is therefore known to be false, so the **true** false-discovery rate of a search can be counted instead of estimated. The paper compared six search engines on this library: MeroX, MS Annika, XlinkX, pLink 2, MaxLynx and xiSEARCH. **Every XNova result here is from XNova 2.1.6**, run on the same raw files with the paper's search settings and scored with the same truth and unit (unique residue pairs). The other engines' numbers are the paper's own (its Source Data).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/benchmark-engines-dark.svg">
-  <img src="assets/benchmark-engines.svg" alt="Bar charts of unique crosslinks per search engine on the DSSO ribosome library, mean of three replicates. At each tool's own 1% FDR, XNova finds 679 unique crosslinks with a true FDR of 2.2%, the most of the seven tools, as clean as MaxLynx's (635, 2.2%); MeroX 658 (5.7%), MS Annika 632 (2.7%), XlinkX 526 (4.4%), pLink 2 456 (4.0%), xiSEARCH 603 (3.3%). After a score cutoff to a true FDR of 1% or less, XNova keeps 645, the most of the seven: MeroX 529, MS Annika 491, XlinkX 426, pLink 2 114, MaxLynx 481, xiSEARCH 439." width="900">
+  <img src="assets/benchmark-engines.svg" alt="Bar charts of unique crosslinks per search engine on the DSSO ribosome library, mean of three replicates. At each tool's own 1% FDR, XNova 2.1.6 finds 679 unique crosslinks with a true FDR of 2.2%, the most of the seven tools, as clean as MaxLynx's (635, 2.2%); MeroX 658 (5.7%), MS Annika 632 (2.7%), XlinkX 526 (4.4%), pLink 2 456 (4.0%), xiSEARCH 603 (3.3%). After a score cutoff to a true FDR of 1% or less, XNova keeps 645, the most of the seven: MeroX 529, MS Annika 491, XlinkX 426, pLink 2 114, MaxLynx 481, xiSEARCH 439." width="900">
 </picture>
 
 - **At each tool's own 1% FDR**, XNova finds the most unique crosslinks, 679, at a true FDR of 2.2%, as low as MaxLynx's (635 crosslinks); the others range from 2.7% to 5.7%. Every tool's estimate is optimistic: none is at 1%.
@@ -211,7 +211,7 @@ A crosslink between peptides of two different groups is therefore known to be fa
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/benchmark-groups-dark.svg">
-  <img src="assets/benchmark-groups.svg" alt="Bar charts of inter- and intra-protein crosslinks per search engine with their true FDR, and of unique crosslinks by the length of the shorter peptide for XNova and MS Annika." width="900">
+  <img src="assets/benchmark-groups.svg" alt="Bar charts of inter- and intra-protein crosslinks per search engine with their true FDR, and of unique crosslinks by the length of the shorter peptide for XNova 2.1.6 and MS Annika." width="900">
 </picture>
 
 - **Inter-protein crosslinks**, most of the library, are where most tools err (XlinkX 18.5%, MeroX 6.6% false). XNova has the lowest FDR there of the seven tools, 2.1%.
@@ -222,16 +222,18 @@ A crosslink between peptides of two different groups is therefore known to be fa
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/benchmark-database-dark.svg">
-  <img src="assets/benchmark-database.svg" alt="Small bar charts per search engine of unique crosslinks and their true FDR as the database grows from 171 to 20,334 proteins, for the library mixed 1:5 with HEK peptides and after SEC enrichment. XNova's true FDR is 1.4%, 0.8%, 3.6% and 1.3% in the mix and 2.4%, 1.9%, 2.2% and 2.3% after SEC; at 20,334 proteins the other tools shown are 5.1% to 26.4% false. XNova keeps 316 and 577 crosslinks there, more than MS Annika (265, 470) and MaxLynx (245, 560)." width="900">
+  <img src="assets/benchmark-database.svg" alt="Small bar charts per search engine of unique crosslinks and their true FDR as the database grows from 171 to 20,334 proteins, for the library mixed 1:5 with HEK peptides and after SEC enrichment. XNova 2.1.6's true FDR is 1.4%, 0.8%, 2.6% and 1.9% in the mix and 2.4%, 1.9%, 3.4% and 2.4% after SEC; at 20,334 proteins the other tools shown are 5.1% to 26.4% false. XNova keeps 428 and 637 crosslinks there (420 and 622 correct), more than MS Annika (265, 470) and MaxLynx (245, 560)." width="900">
 </picture>
 
 - **At the paper's own database (171 proteins)**, XNova finds 562 crosslinks in the 1:5 mix at 1.4% false.
   - MS Annika finds 416 (1.7% false) and MaxLynx 444 (0.5%); MeroX finds 566, at 9.2%.
   - After SEC, XNova finds 757 (2.4%) and MaxLynx 793 (3.3%).
-- **Up to the whole human proteome, XNova's lists stay clean.** With 20,334 proteins they are 1.3% false in the mix and 2.3% after SEC, the only ones under 5% in this figure; the others reach 5.1-26.4%. XNova's highest is 3.6%, at 5,171 proteins.
-- **They also hold more crosslinks there than MS Annika's, MaxLynx's and pLink 2's.** XNova keeps 316 in the mix and 577 after SEC, against 265 and 470 for MS Annika and 245 and 560 for MaxLynx. MeroX and XlinkX report more (510 and 335 in the mix, 871 and 683 after SEC), but 17-26% of them are false.
+- **Up to the whole human proteome, XNova's lists stay clean.** With 20,334 proteins they are 1.9% false in the mix and 2.4% after SEC, the only ones under 5% in this figure; the others reach 5.1-26.4%. XNova's highest is 3.4%, at 5,171 proteins after SEC.
+- **They also hold the most correct crosslinks in three of the four large searches.**
+  - In the mix, XNova keeps 491 crosslinks at 5,171 proteins (478 correct) and 428 at 20,334 (420 correct). MeroX reports more, 588 and 510, but only 435 and 390 of them are correct. MS Annika keeps 267 and 265, MaxLynx 234 and 245.
+  - After SEC, XNova keeps 710 at 5,171 proteins (686 correct; MeroX 650 of 768) and 637 at 20,334 (622 correct). There MeroX keeps more correct ones, 641, in a list of 871 that is 26.4% false; XlinkX keeps 549 of 683.
   - xiSEARCH, which the paper's Source Data has no numbers for in this figure, kept 445 in the mix at 3.6% false after the paper's score cutoff (its Supplementary Fig. 2).
-  - Scoring that keeps more true crosslinks in large searches is the next step for XNova.
+- **New in 2.1.6:** large searches rank a crosslink with its partner's evidence, how far its partner peptide leads the spectrum's other candidate partners ([CROSSLINKING.md](CROSSLINKING.md)). With 20,334 proteins, XNova 2.1.5 kept 316 crosslinks in the mix (1.3% false) and 577 after SEC (2.3%); 2.1.6 keeps 428 (1.9%) and 637 (2.4%). At 5,171 proteins: 420 (3.6%) and 649 (2.2%) then, 491 (2.6%) and 710 (3.4%) now. The library alone and the searches against 171 or 671 proteins give what they gave.
 
 <details>
 <summary>How this was measured</summary>
@@ -239,7 +241,7 @@ A crosslink between peptides of two different groups is therefore known to be fa
 - **Data:** PRIDE PXD029252.
   - Figures 1 and 2: the DSSO main library, three replicates measured on different days on two Q Exactive HF-X instruments (stepped HCD).
   - Figure 3: the library mixed 1:5 (w/w) with linear tryptic HEK peptides, measured directly and after SEC enrichment (five fractions searched together).
-- **XNova 2.1.5, with the paper's search settings** (its Supplementary Data 3):
+- **XNova 2.1.6, with the paper's search settings** (its Supplementary Data 3):
   - 5 ppm precursor, 10 ppm fragments;
   - trypsin with 3 missed cleavages;
   - DSSO on K to K;
@@ -247,12 +249,13 @@ A crosslink between peptides of two different groups is therefore known to be fa
   - peptides of 6 or more residues;
   - the 171 *E. coli* ribosomal proteins of the paper's database, plus 500, 5,000 or 20,163 human proteins in Figure 3.
   - Everything else at XNova's defaults, including the MS1 precursor finder. Each replicate was searched on its own.
+  - The four searches against 5,171 and 20,334 proteins ranked their pairs with the partner's evidence, the others by the weaker peptide: XNova chooses for each search, and its log says which.
 - **Unit and truth, as the paper's IMP-X-FDR:**
   - Unique residue pairs (protein and position of both linked lysines) among the target CSMs XNova accepts at 1% (CSM and crosslink q-values both at 1%; two-peptide crosslinks).
   - A crosslink is correct when its two peptides are library peptides of a shared group.
   - Peptides that trypsin trimmed at an internal arginine are matched to their library peptide.
   - Scored this way, xiSEARCH's own result file for replicate 1 on PRIDE gives 2.9% false, against the paper's 2.7%.
-- **Score cutoff:** the lowest score at which the crosslinks at or above it are at most 1% false; XNova ranks a pair by its weaker peptide's score.
+- **Score cutoff:** the lowest score at which the crosslinks at or above it are at most 1% false; a crosslink's score is the weaker peptide's score of its best CSM.
 - **Lower bound:** the library's 100 peptides are in 20 groups of about 10, and each peptide is in two of them. A false link between two library peptides therefore lands in a shared group 18.5% of the time and counts as correct, so true FDRs here are somewhat underestimated, for every tool alike.
 - **The other engines** are the paper's settings and numbers (MeroX 2.0.1.4, MS Annika and XlinkX in Proteome Discoverer 2.5, pLink 2.3.9, xiSEARCH 1.7.6.5 with xiFDR 2.1.5.5, MaxLynx in MaxQuant 2.0.2.0), as published in 2022; current versions may do better.
 - **Speed:** a replicate searches in 4-15 s on a 16-thread desktop.
