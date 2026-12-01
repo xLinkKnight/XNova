@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v2.1.6] - 2026-12-01
 
 ### Added
 - **The partner's evidence in `crosslinks.sage.tsv`**: six new columns between `diagnostic_bonus` and `abs_pos_a` (XNova-ground-truth-proposals 4 and 5).
@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Five-protein mix:** the bonus took it from 456 to 505 unique crosslinks at 1%.
   - **HeLa lysate:** from 549 to 618 two-peptide crosslinks, none on a twin.
   - **Saved crosslinkers:** a PhoX or TBDSPP crosslinker that v2.1.5's sage-gui saved with its ions as they came gets the new ones; edited ions stay as saved.
+- **README benchmark** redone with XNova 2.1.6 (the same 17 searches); each figure now names the XNova version that searched. The library alone and the searches against 171 or 671 proteins give v2.1.5's numbers (679 unique crosslinks at each tool's 1% FDR, 2.2% truly false; 645 after a score cutoff to a true 1%). Against 5,171 and 20,334 proteins the mix keeps 491 and 428 unique crosslinks, 2.6% and 1.9% false (v2.1.5: 420 and 316), and the SEC fractions 710 and 637, 3.4% and 2.4% (649 and 577).
 
 ## [v2.1.5] - 2026-11-30
 
