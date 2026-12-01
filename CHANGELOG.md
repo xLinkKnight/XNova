@@ -6,6 +6,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The partner's evidence in `crosslinks.sage.tsv`**: five new columns between `diagnostic_bonus` and `abs_pos_a`. They are reported, not scored: features for a better score in large searches (XNova-ground-truth-proposals 4 and 5).
+  - **Why:** in a search against a whole proteome, most false matches are a right peptide with a wrong partner.
+  - **What they look at:** every candidate pair scored for the spectrum.
+  - **The columns:**
+    - `partners`: how many partner peptides of `peptide_a` (the better-supported one) were scored;
+    - `partner_margin`: `score_b` minus the best other partner's score;
+    - `partner_mean`, `partner_sd`: the other partners' scores;
+    - `stub_intensity` (MS-cleavable linkers): the stub-peptide peaks' share of the spectrum's intensity.
+  - **Scripts:** those that read the file by column position need to know.
+
 ### Fixed
 - **Crosslink FDR on many runs of one sample.**
   - **The problem:** since v2.1.0 two different peptides rank by their best CSM's score plus 6 ln(their CSMs). Across many runs, decoy crosslinks of species seen run after run (one peptide right, a decoy partner) gather weak CSMs too, and the term lifted them above true crosslinks. On 21 timsTOF runs of RNA Pol II (DSSO, a shuffled twin of every protein), the unique crosslinks at 1% fell from 372 (v2.0.0) to 216.

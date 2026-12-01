@@ -186,6 +186,15 @@ fn species_text(db: &sage_core::database::IndexedDatabase, s: &sage_core::crossl
     format!("{} | {}", peptides.join(" "), links.join("; "))
 }
 
+/// A number for the TSV, empty for NaN (does not apply)
+fn number_or_empty(x: f32) -> String {
+    if x.is_nan() {
+        String::new()
+    } else {
+        x.to_string()
+    }
+}
+
 /// The `abs_pos_` columns' letters: `a` and `b`, and for a multivalent search
 /// one per peptide a species may have (the valency + 1)
 fn abs_pos_letters(settings: &CrosslinkSettings) -> Vec<char> {
@@ -1052,6 +1061,11 @@ impl Runner {
             "precursor",
             "diagnostic_ions",
             "diagnostic_bonus",
+            "partners",
+            "partner_margin",
+            "partner_mean",
+            "partner_sd",
+            "stub_intensity",
         ]
         .into_iter()
         .map(String::from)
@@ -1138,6 +1152,12 @@ impl Runner {
                 m.precursor.to_string(),
                 diagnostic_names(&linker_ions, m.diagnostic),
                 m.diagnostic_bonus.to_string(),
+                // the partner evidence: empty where it does not apply (not a pair, no other partner)
+                if m.partners > 0 { m.partners.to_string() } else { String::new() },
+                number_or_empty(m.partner_margin),
+                number_or_empty(m.partner_mean),
+                number_or_empty(m.partner_sd),
+                number_or_empty(m.stub_intensity),
             ];
             record.extend(absolute_positions(ctx, m, letters.len()));
             if silac {

@@ -1360,6 +1360,26 @@ pub struct CrosslinkMatch {
     /// Added to [`rank_score`] for them (`diagnostic_scoring`): the sum of
     /// the found ions' `bonus`
     pub diagnostic_bonus: f32,
+    /// Pairs: how many partner peptides of `alpha` the spectrum's candidates
+    /// hold, this match's own included (0: not a pair). Like the other
+    /// `partner_` fields, set for the matches a spectrum keeps, from every
+    /// candidate pair scored for it (any precursor hypothesis, either chain
+    /// order), before the cut to `report_psms`. Reported, not scored.
+    pub partners: u32,
+    /// Pairs: `beta_score` minus the best chain score of another partner of
+    /// `alpha` among those candidates; NaN when there is none. A wrong
+    /// partner of a right peptide (most false matches in a large search)
+    /// seldom leads the others by much.
+    pub partner_margin: f32,
+    /// Pairs: mean of the other partners' chain scores (each partner's
+    /// best); NaN when there is none
+    pub partner_mean: f32,
+    /// Pairs: their standard deviation; NaN with fewer than two
+    pub partner_sd: f32,
+    /// MS-cleavable pairs: the share of the spectrum's peak intensity in the
+    /// stub-peptide peaks of both peptides (0 to 1); NaN for other matches.
+    /// Reported, not scored.
+    pub stub_intensity: f32,
     /// The precursor's charge was not recorded: this is the best of the
     /// charges tried (`precursor_charge`). Such matches get their FDR among
     /// themselves
@@ -1670,6 +1690,47 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
     }
 
     /// The diagnostic ions of match `m` in `query`: bit `i` for the `i`-th of
+    /// [`CrosslinkMatch::stub_intensity`]: of an MS-cleavable pair, the share
+    /// of the spectrum's peak intensity in the peaks of either peptide with
+    /// any stub of the linker's arms, at charges 1 to the precursor's minus one
+    /// (the stub-peptide ions are charge-reduced precursors, found as the
+    /// search finds the doublets); each peak counts once. NaN for other matches.
+    pub fn stub_intensity(&self, query: &ProcessedSpectrum, m: &CrosslinkMatch) -> f32 {
+        let (LinkKind::Inter, Some(beta), Some(stubs)) = (m.kind, m.beta, self.settings.stubs()) else {
+            return f32::NAN;
+        };
+        let total: f32 = query.intensities.iter().sum();
+        if total <= 0.0 {
+            return f32::NAN;
+        }
+        let db = self.scorer.db;
+        let arms = stubs.arms();
+        let windows: Vec<(f32, f32)> = [m.alpha, beta]
+            .iter()
+            .flat_map(|&p| {
+                let mass = db[p].monoisotopic;
+                arms.iter()
+                    .flat_map(move |arm| [arm.short, arm.long].into_iter().chain(arm.alt.iter().copied()).map(move |s| mass + s))
+                    .collect::<Vec<_>>()
+            })
+            .map(|stubbed| self.scorer.fragment_tol.bounds(stubbed))
+            .collect();
+        let near = |neutral: f32| windows.iter().any(|&(lo, hi)| neutral >= lo && neutral <= hi);
+        let max_charge = m.charge.saturating_sub(1).max(1);
+        let mut stubbed = 0.0f32;
+        for (idx, (&mass, &intensity)) in query.masses.iter().zip(&query.intensities).enumerate() {
+            // deisotoped peaks with a charge hold a neutral mass; the others are on a z=1 scale
+            let hit = match query.charges.get(idx).copied().unwrap_or(1) {
+                z if z > 1 => near(mass),
+                _ => (1..=max_charge).any(|z| near(mass * z as f32)),
+            };
+            if hit {
+                stubbed += intensity;
+            }
+        }
+        stubbed / total
+    }
+
     /// [`CrosslinkSettings::linker_ions`]. Ions at a fixed m/z come from the
     /// raw peaks ([`ProcessedSpectrum::markers`], looked up before the
     /// top-N cut); the peaks of the pair (the other peptide plus a mass, for
@@ -2403,12 +2464,19 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
         let keep = self.scorer.report_psms.max(1);
         // from every candidate, before the cut to `report_psms`
         let leads = leads_over_next(&found, keep);
+        let partner = partner_stats(&found, keep);
         found.truncate(keep);
         let db = self.scorer.db;
         for idx in 0..found.len() {
             found[idx].rank = idx as u32 + 1;
             found[idx].delta_next = leads[idx];
             found[idx].pairs_scored = pairs_scored;
+            let p = partner[idx];
+            found[idx].partners = p.partners;
+            found[idx].partner_margin = p.margin;
+            found[idx].partner_mean = p.mean;
+            found[idx].partner_sd = p.sd;
+            found[idx].stub_intensity = self.stub_intensity(query, &found[idx]);
             if let (LinkKind::Inter, Some(beta)) = (found[idx].kind, found[idx].beta) {
                 found[idx].overlap = Overlap::of(&db[found[idx].alpha].sequence, &db[beta].sequence);
             }
@@ -2965,6 +3033,64 @@ fn leads_over_next(sorted: &[CrosslinkMatch], keep: usize) -> Vec<f64> {
             let key = link_key(m);
             let next = sorted[i + 1..].iter().find(|o| link_key(o) != key).map_or(0.0, |o| o.hyperscore);
             m.hyperscore - next
+        })
+        .collect()
+}
+
+/// A pair's partner evidence ([`CrosslinkMatch::partners`] and the
+/// `partner_` fields after it)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PartnerStats {
+    partners: u32,
+    margin: f32,
+    mean: f32,
+    sd: f32,
+}
+
+impl PartnerStats {
+    /// Not a pair
+    const NONE: PartnerStats = PartnerStats { partners: 0, margin: f32::NAN, mean: f32::NAN, sd: f32::NAN };
+}
+
+/// The partner evidence of the first `keep` of a spectrum's candidates
+/// (`sorted` best first): for each two-peptide match, the other partners of
+/// its `alpha` (the better-supported chain) among all the candidates, either
+/// chain order, any precursor hypothesis, each by its best chain score.
+fn partner_stats(sorted: &[CrosslinkMatch], keep: usize) -> Vec<PartnerStats> {
+    sorted
+        .iter()
+        .take(keep)
+        .map(|m| {
+            let (LinkKind::Inter, Some(beta)) = (m.kind, m.beta) else {
+                return PartnerStats::NONE;
+            };
+            let mut others: HashMap<u32, f64> = HashMap::new();
+            for o in sorted {
+                let (LinkKind::Inter, Some(ob)) = (o.kind, o.beta) else { continue };
+                let (partner, score) = if o.alpha == m.alpha {
+                    (ob, o.beta_score)
+                } else if ob == m.alpha {
+                    (o.alpha, o.alpha_score)
+                } else {
+                    continue;
+                };
+                if partner != beta {
+                    let best = others.entry(partner.0).or_insert(f64::NEG_INFINITY);
+                    *best = best.max(score);
+                }
+            }
+            let n = others.len();
+            if n == 0 {
+                return PartnerStats { partners: 1, ..PartnerStats::NONE };
+            }
+            let next = others.values().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mean = others.values().sum::<f64>() / n as f64;
+            let sd = if n < 2 {
+                f64::NAN
+            } else {
+                (others.values().map(|s| (s - mean).powi(2)).sum::<f64>() / (n - 1) as f64).sqrt()
+            };
+            PartnerStats { partners: n as u32 + 1, margin: (m.beta_score - next) as f32, mean: mean as f32, sd: sd as f32 }
         })
         .collect()
 }
@@ -4263,6 +4389,10 @@ mod test {
         expected.sort();
         assert_eq!(found, expected);
         assert!(hit.alpha_matched >= 3 && hit.beta_matched >= 3);
+        // the partner evidence is reported; stub peaks only for MS-cleavable linkers
+        assert!(hit.partners >= 1, "{hit:?}");
+        assert_eq!(hit.partner_margin.is_nan(), hit.partners == 1);
+        assert!(hit.stub_intensity.is_nan());
     }
 
     #[test]
@@ -4686,6 +4816,16 @@ mod test {
         assert_eq!(hit.class, PairClass::TT);
         assert_eq!(hit.stub_peaks, 4);
         assert!(hit.precursor_ppm.abs() < 1.0, "ppm {}", hit.precursor_ppm);
+        // the four doublet peaks (each at 1+ and 2+) hold a share of the intensity
+        let doublets: f32 = [&a, &b]
+            .iter()
+            .flat_map(|p| [p.monoisotopic + stubs.short, p.monoisotopic + stubs.long])
+            .flat_map(|m| [m, m / 2.0])
+            .map(|m| query.masses.iter().zip(&query.intensities).filter(|(&x, _)| (x - m).abs() < 1e-3).map(|(_, &i)| i).sum::<f32>())
+            .sum();
+        let total: f32 = query.intensities.iter().sum();
+        assert!(hit.stub_intensity >= doublets / total - 1e-6 && hit.stub_intensity < 1.0, "{} {}", hit.stub_intensity, doublets / total);
+        assert!(hit.partners >= 1);
 
         let seq = |ix: PeptideIx| String::from_utf8(db[ix].sequence.to_vec()).unwrap();
         let mut found = vec![
@@ -6479,6 +6619,48 @@ mod test {
         assert_eq!(leads_over_next(&sorted, 1), vec![5.0], "the same crosslink again is no alternative");
         assert_eq!(leads_over_next(&sorted, 3), vec![5.0, 3.0, 5.0]);
         assert_eq!(leads_over_next(&sorted[3..], 1), vec![40.0], "nothing else: the hyperscore");
+    }
+
+    /// A pair's partner evidence: the other partners of its alpha among all
+    /// of the spectrum's candidates, either chain order, each by its best
+    /// chain score
+    #[test]
+    fn partner_evidence_of_a_pair() {
+        use PairClass::*;
+        let pair = |joint: f64, alpha: u32, a: f64, beta: u32, b: f64| CrosslinkMatch {
+            alpha_score: a,
+            beta_score: b,
+            ..csm(joint, TT, LinkKind::Inter, alpha, Some(beta))
+        };
+        // best first: 1-2 (partner 2 at 20); partner 3 of peptide 1 twice (12,
+        // 14); peptide 1 as the weaker chain of 4 (partner 4 at 15); 1-2 again
+        // at another precursor; an unrelated pair; a loop-link of peptide 1
+        let sorted = vec![
+            pair(50.0, 1, 30.0, 2, 20.0),
+            pair(45.0, 1, 30.0, 3, 12.0),
+            pair(44.0, 4, 15.0, 1, 14.5),
+            pair(43.0, 1, 29.0, 3, 14.0),
+            pair(42.0, 1, 28.0, 2, 19.0),
+            pair(41.0, 5, 25.0, 6, 16.0),
+            csm(40.0, TT, LinkKind::Loop, 1, None),
+        ];
+        let stats = partner_stats(&sorted, 7);
+        // 1-2: others 3 (best 14) and 4 (15)
+        assert_eq!(stats[0].partners, 3);
+        assert!((stats[0].margin - 5.0).abs() < 1e-6, "{:?}", stats[0]);
+        assert!((stats[0].mean - 14.5).abs() < 1e-6);
+        assert!((stats[0].sd - 0.5f32.sqrt()).abs() < 1e-6);
+        // 1-3 trails partner 2 (20): a negative margin
+        assert_eq!(stats[1].partners, 3);
+        assert!((stats[1].margin - (12.0 - 20.0)).abs() < 1e-6);
+        // 5-6: no other partner of 5
+        assert_eq!(stats[5].partners, 1);
+        assert!(stats[5].margin.is_nan() && stats[5].mean.is_nan() && stats[5].sd.is_nan());
+        // not a pair
+        assert_eq!(stats[6].partners, 0);
+        assert!(stats[6].margin.is_nan());
+        // only the kept ones
+        assert_eq!(partner_stats(&sorted, 1).len(), 1);
     }
 
     #[test]

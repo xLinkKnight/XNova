@@ -1135,6 +1135,34 @@ every candidate the search scored, whatever `report_psms` keeps; with none, it
 is the hyperscore. Up to v2.0.0 it was the lead over the next reported match,
 so with one match per spectrum it was the hyperscore itself.
 
+**The partner's evidence.** These columns are for two-peptide matches (since
+v2.1.6). They are reported, not scored: features for a better score in large
+searches.
+
+In a search against a whole proteome, most false matches have one right
+peptide and a wrong partner: of the ribosome library's spectra mixed with HEK
+peptides and searched against 20,334 proteins, 71% of the wrong top matches
+did.
+
+The columns look at every candidate pair the search scored for the spectrum,
+at any precursor charge or mass, whatever `report_psms` keeps. They describe the
+partners of `peptide_a`, the better-supported peptide (`score_a` >= `score_b`).
+
+* `partners`: how many partner peptides of `peptide_a` the candidates hold,
+  this match's `peptide_b` included.
+* `partner_margin`: `score_b` minus the best score of another partner of
+  `peptide_a`. Empty when there is none.
+* `partner_mean`, `partner_sd`: the mean and standard deviation of the other
+  partners' scores, each partner by its best. Empty when there is none, the
+  deviation with fewer than two.
+* `stub_intensity` (MS-cleavable linkers): the share of the spectrum's peak
+  intensity in the peaks of either peptide with a stub of the linker. These are
+  the peaks `stub_peaks` counts, with every stub and at charges 1 to the
+  precursor's minus one.
+
+They are empty for loop-links and multivalent species, and `stub_intensity` for
+non-cleavable linkers.
+
 `overlap` compares a pair's two sequences, with I and L alike and modifications
 set aside: `identical` for one sequence twice (such pairs have an FDR group of
 their own, see [FDR](#fdr-of-crosslink-searches)), `nested` when one peptide
