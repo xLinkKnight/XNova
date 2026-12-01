@@ -774,6 +774,7 @@ pub(super) mod test {
             partner_mean: 9.0,
             partner_sd: 2.0,
             stub_intensity: f32::NAN,
+            partner_bonus: 0.0,
             charge_guessed: false,
             ims: 0.0,
             spectrum_q: 0.001,

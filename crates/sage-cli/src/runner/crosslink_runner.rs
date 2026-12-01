@@ -10,7 +10,7 @@ use crate::telemetry;
 use log::info;
 use rayon::prelude::*;
 use sage_core::crosslink::{
-    assign_q_values_in_window, crosslink_fdr, link_key, CrosslinkMatch, CrosslinkScorer, CrosslinkSettings, CsmSupport,
+    assign_q_values_in_window, crosslink_fdr, link_key, CrosslinkMatch, CrosslinkScorer, CrosslinkSettings, CsmSupport, PairScore,
     LinkKind, Overlap, PairClass,
 };
 use sage_core::crosslink_quant::{quantify_lfq, CrosslinkLfq};
@@ -728,6 +728,17 @@ impl Runner {
                 counts.unique, counts.unique_other
             ),
         }
+        // what pairs are ranked by: the partner's evidence counts when it passes 10% more
+        match counts.pair_score {
+            PairScore::Partner => info!(
+                "pairs are ranked with their partner's evidence: {} unique two-peptide crosslinks at 1% FDR ({} by the weaker peptide alone)",
+                counts.pairs, counts.pairs_other
+            ),
+            PairScore::Weaker => info!(
+                "pairs are ranked by their weaker peptide: {} unique two-peptide crosslinks at 1% FDR ({} with the partner's evidence, which needs 10% more)",
+                counts.pairs, counts.pairs_other
+            ),
+        }
         matches.sort_by(|a, b| b.hyperscore.total_cmp(&a.hyperscore));
         log_fdr_groups(&matches);
         // counted as the result files hold them (both q-values at 1%), so the
@@ -1066,6 +1077,7 @@ impl Runner {
             "partner_mean",
             "partner_sd",
             "stub_intensity",
+            "partner_bonus",
         ]
         .into_iter()
         .map(String::from)
@@ -1158,6 +1170,7 @@ impl Runner {
                 number_or_empty(m.partner_mean),
                 number_or_empty(m.partner_sd),
                 number_or_empty(m.stub_intensity),
+                m.partner_bonus.to_string(),
             ];
             record.extend(absolute_positions(ctx, m, letters.len()));
             if silac {

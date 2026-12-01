@@ -950,7 +950,8 @@ q-values in its columns.
   half; ranked by the joint score, one long, well-matched peptide carries a
   partner matched by chance past true pairs. (MS Annika, pLink and Kojak rank
   the same way.) Loop-links and multivalent species are ranked by their
-  hyperscore. The rows of `crosslinks.sage.tsv` stay sorted by hyperscore.
+  hyperscore. The rows of `crosslinks.sage.tsv` stay sorted by hyperscore. In
+  large searches the partner's evidence can be added (below).
 * **A crosslink's CSMs count.** At the crosslink level, two different peptides
   rank by their best CSM's score plus 6 ln(n), `n` being the crosslink's CSMs
   in its group: a crosslink in 2 spectra gains 4.2, in 10 spectra 13.8.
@@ -979,6 +980,27 @@ q-values in its columns.
       - two PhoX searches (a five-protein mix and a HeLa lysate).
 
   The CSM level is unchanged.
+* **The partner's evidence counts where it helps** (since v2.1.6). In a search
+  against a whole proteome, most false matches have one right peptide and a
+  wrong partner. A wrong partner seldom leads the spectrum's other candidate
+  partners of that peptide by much, and seldom shows stub peaks of its own.
+  Each search runs the whole FDR twice, ranking its pairs:
+  - by the weaker peptide, as above;
+  - with the partner's evidence added (`partner_bonus`): the `partner_margin`, at most 20 (20 when the spectrum holds no other partner), plus 3 for each stub peak of the partner (MS-cleavable linkers: `stub_peaks` beyond the doublet's two).
+
+  It keeps the partner's evidence when that accepts at least 10% more unique
+  two-peptide crosslinks at 1% (both q-values, the count of the log), and the
+  weaker peptide alone otherwise. The log names the ranking it used.
+  - **Where it helps:** the ribosome library mixed 1:5 with HEK peptides, true FDR known:
+    - against 20,334 proteins, 428 unique residue pairs at 1% (1.9% false) rather than 316 (1.3%); a cutoff that knows the answer keeps 359 at a true 1% rather than 247;
+    - against 5,171 proteins, 491 (2.6%) rather than 420 (3.6%);
+    - its SEC fractions against 20,334 proteins, 637 (2.4%) rather than 577 (2.3%);
+    - its SEC fractions against 5,171 proteins, 710 (3.4%) rather than 649 (2.2%): 51 more correct, 10 more false.
+  - **Where it does not:**
+    - in small searches the evidence separates as well, but the target-decoy estimate turns optimistic: the Cas9 library (Beveridge 2020) would get 209 at 4.8% true FDR rather than 193 at 1.6%;
+    - a HeLa PhoX lysate would lose 46% of its two-peptide crosslinks, and RNA Pol II 25%.
+  - **Of 16 searches with a known answer or shuffled twins,** the four against 5,171 or 20,334 proteins switched, with 13-38% more. The other twelve kept the weaker peptide: -1.1% to +3.3% for the small library searches and BS3, +7.6% for Cas9, +7.3% for the PhoX mix, and far fewer for the HeLa lysate and Pol II (above).
+  - **Why both q-values:** the evidence changes the CSM level as much as the crosslink level. By the crosslink q-value alone, the two searches against 5,171 proteins gained 9.6% and 10.0% and Cas9 7.9%, too close for any threshold.
 * **Each target-decoy pair counts as one false target pair:** `TD / TT`, and
   never fewer than the decoy-decoy pairs. The classic `(TD - DD) / TT`
   (Walzthoeni 2012) assumes the two peptides of a false pair are wrong
@@ -1061,7 +1083,8 @@ other candidate stay in `crosslinks.sage.tsv`.
   the first protein of a peptide found in several), `;` between the links of
   a species.
 * **Scores:** `Score` (what the FDR ranks: a pair's weaker peptide, a
-  loop-link's or species' hyperscore), `Hyperscore` (the joint score), `Stub
+  loop-link's or species' hyperscore, each with its `diagnostic_bonus` and a
+  pair with its `partner_bonus`), `Hyperscore` (the joint score), `Stub
   peaks` and `Topology peaks` (MS-cleavable linkers), `Crosslinker`.
 * **The spectrum:** `Spectrum file`, `Scan`, `RT [min]`, `Ion mobility
   [1/K0]` (timsTOF), `Charge`, `Precursor m/z`, `Experimental mass [Da]`,
@@ -1136,8 +1159,9 @@ is the hyperscore. Up to v2.0.0 it was the lead over the next reported match,
 so with one match per spectrum it was the hyperscore itself.
 
 **The partner's evidence.** These columns are for two-peptide matches (since
-v2.1.6). They are reported, not scored: features for a better score in large
-searches.
+v2.1.6). `partner_margin` (with `stub_peaks`) counts in the FDR when the
+search ranks its pairs by the partner's evidence, as `partner_bonus` (see
+[FDR](#fdr-of-crosslink-searches)); the others are reported only.
 
 In a search against a whole proteome, most false matches have one right
 peptide and a wrong partner: of the ribosome library's spectra mixed with HEK
@@ -1159,6 +1183,10 @@ partners of `peptide_a`, the better-supported peptide (`score_a` >= `score_b`).
   intensity in the peaks of either peptide with a stub of the linker. These are
   the peaks `stub_peaks` counts, with every stub and at charges 1 to the
   precursor's minus one.
+* `partner_bonus`: what the partner's evidence added to the pair's FDR score:
+  `partner_margin` up to 20 (20 when it is empty), plus 3 per stub peak of the
+  partner. 0 when the search ranked its pairs by the weaker peptide alone, and
+  for other matches.
 
 They are empty for loop-links and multivalent species, and `stub_intensity` for
 non-cleavable linkers.

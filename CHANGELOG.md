@@ -7,14 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **The partner's evidence in `crosslinks.sage.tsv`**: five new columns between `diagnostic_bonus` and `abs_pos_a`. They are reported, not scored: features for a better score in large searches (XNova-ground-truth-proposals 4 and 5).
+- **The partner's evidence in `crosslinks.sage.tsv`**: six new columns between `diagnostic_bonus` and `abs_pos_a` (XNova-ground-truth-proposals 4 and 5).
   - **Why:** in a search against a whole proteome, most false matches are a right peptide with a wrong partner.
   - **What they look at:** every candidate pair scored for the spectrum.
   - **The columns:**
     - `partners`: how many partner peptides of `peptide_a` (the better-supported one) were scored;
     - `partner_margin`: `score_b` minus the best other partner's score;
     - `partner_mean`, `partner_sd`: the other partners' scores;
-    - `stub_intensity` (MS-cleavable linkers): the stub-peptide peaks' share of the spectrum's intensity.
+    - `stub_intensity` (MS-cleavable linkers): the stub-peptide peaks' share of the spectrum's intensity;
+    - `partner_bonus`: what the partner's evidence added to the pair's FDR score (below; 0 when the search did not rank by it).
   - **Scripts:** those that read the file by column position need to know.
 
 ### Fixed
@@ -29,6 +30,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - two PhoX searches.
 
 ### Changed
+- **Large searches rank their pairs with the partner's evidence** (XNova-ground-truth-proposal 4).
+  - **What:** a pair's FDR score adds its `partner_margin`, at most 20 (20 with no other partner), and 3 per stub peak of the partner (MS-cleavable linkers). The `Score` of the CSM and unique-crosslink reports includes it.
+  - **When:** each search runs the FDR both ways and keeps the evidence only when it accepts at least 10% more unique two-peptide crosslinks at 1% (both q-values). The log names the ranking it used.
+  - **The ribosome library mixed 1:5 with HEK peptides** (Matzinger 2022, true FDR known), unique residue pairs at 1%:
+    - 20,334 proteins: 316 (1.3% false) -> 428 (1.9%);
+    - 5,171 proteins: 420 (3.6%) -> 491 (2.6%);
+    - its SEC fractions, 20,334 proteins: 577 (2.3%) -> 637 (2.4%);
+    - its SEC fractions, 5,171 proteins: 649 (2.2%) -> 710 (3.4%).
+  - **Unchanged, the twelve other searches of 16:** the library alone and against 171 or 671 proteins, the Cas9 library, the PhoX mix and HeLa lysate, RNA Pol II and the HEK293T BS3 entrapment. There the evidence would have cost crosslinks (HeLa -46%, Pol II -25%) or made the estimate optimistic (Cas9: 4.8% true FDR rather than 1.6%).
 - **PhoX and TBDSPP: IM-NH3 carries a bonus of 4**, as for DSS/BS3.
   - **Evidence:** two PhoX searches of PXD018189, each with a shuffled twin of every protein. IM-NH3 was in 42-59% of the accepted CSMs and 5-6% of the decoy matches.
   - **Five-protein mix:** the bonus took it from 456 to 505 unique crosslinks at 1%.

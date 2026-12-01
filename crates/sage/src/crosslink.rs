@@ -1364,7 +1364,8 @@ pub struct CrosslinkMatch {
     /// hold, this match's own included (0: not a pair). Like the other
     /// `partner_` fields, set for the matches a spectrum keeps, from every
     /// candidate pair scored for it (any precursor hypothesis, either chain
-    /// order), before the cut to `report_psms`. Reported, not scored.
+    /// order), before the cut to `report_psms`. The margin counts in the FDR
+    /// only through `partner_bonus`.
     pub partners: u32,
     /// Pairs: `beta_score` minus the best chain score of another partner of
     /// `alpha` among those candidates; NaN when there is none. A wrong
@@ -1380,6 +1381,10 @@ pub struct CrosslinkMatch {
     /// stub-peptide peaks of both peptides (0 to 1); NaN for other matches.
     /// Reported, not scored.
     pub stub_intensity: f32,
+    /// Pairs: what the partner's evidence ([`partner_terms`]) adds to
+    /// [`rank_score`]. Set by the FDR when it ranks the pairs by it
+    /// ([`PairScore::Partner`]), 0 otherwise.
+    pub partner_bonus: f32,
     /// The precursor's charge was not recorded: this is the best of the
     /// charges tried (`precursor_charge`). Such matches get their FDR among
     /// themselves
@@ -3223,14 +3228,57 @@ fn ppm_delta(observed: f32, isotope_error: i8, calculated: f32) -> f32 {
 /// MS Annika, pLink and Kojak, which all rank by the weaker peptide).
 /// Loop-links and multivalent species keep their hyperscore. With
 /// `diagnostic_scoring`, the bonus of the crosslinker's diagnostic ions found
-/// in the spectrum is added (`diagnostic_bonus`).
+/// in the spectrum is added (`diagnostic_bonus`). Pairs add the partner's
+/// evidence (`partner_bonus`) when the FDR ranks them by it (see
+/// [`assign_q_values`]).
 pub fn rank_score(m: &CrosslinkMatch) -> f64 {
     let score = match (m.kind, m.beta) {
-        (LinkKind::Inter, Some(_)) => m.alpha_score.min(m.beta_score),
+        (LinkKind::Inter, Some(_)) => m.alpha_score.min(m.beta_score) + m.partner_bonus as f64,
         _ => m.hyperscore,
     };
     score + m.diagnostic_bonus as f64
 }
+
+/// The partner's evidence of a pair, what it adds to [`rank_score`] when the
+/// FDR ranks the pairs by it ([`CrosslinkMatch::partner_bonus`]):
+///
+/// * its `partner_margin`, at most [`PARTNER_MARGIN_CAP`]; the cap itself
+///   when the spectrum holds no other partner of its `alpha`;
+/// * [`PARTNER_STUB_PEAK`] for each stub peak of the partner (MS-cleavable
+///   linkers: `stub_peaks` beyond the two of the doublet).
+///
+/// In a search against a whole proteome most false pairs have one right
+/// peptide and a wrong partner. A wrong partner seldom leads the spectrum's
+/// other partners of that peptide by much, and seldom shows stub peaks of its
+/// own. On the ribosome library of Matzinger et al. 2022 mixed 1:5 with HEK
+/// peptides and searched against 20,334 proteins, the accepted pairs' partner
+/// margin was 23.9 (median) against the decoys' 0.9.
+///
+/// 0 for loop-links, multivalent species and pairs whose partners were not
+/// counted (`partners` 0).
+pub fn partner_terms(m: &CrosslinkMatch) -> f32 {
+    match (m.kind, m.beta) {
+        (LinkKind::Inter, Some(_)) if m.partners > 0 => {
+            let margin = if m.partner_margin.is_nan() {
+                PARTNER_MARGIN_CAP
+            } else {
+                m.partner_margin.min(PARTNER_MARGIN_CAP)
+            };
+            margin + PARTNER_STUB_PEAK * m.stub_peaks.saturating_sub(2) as f32
+        }
+        _ => 0.0,
+    }
+}
+
+/// The most a pair's partner margin adds in [`partner_terms`], and what a
+/// pair with no other partner gets. A partner that leads by 20 is as certain
+/// as a partner gets; a larger lead must not carry a weak peptide.
+pub const PARTNER_MARGIN_CAP: f32 = 20.0;
+
+/// What each stub peak of the partner adds in [`partner_terms`]. On the whole
+/// proteome (above), 49% of the correct matches whose weaker peptide scored
+/// 30-45 showed the partner's stub peaks, and 3.4% of the decoys.
+pub const PARTNER_STUB_PEAK: f32 = 3.0;
 
 /// q-values for items sorted by score (best first).
 ///
@@ -3410,6 +3458,21 @@ pub fn link_key(m: &CrosslinkMatch) -> (u32, u16, u32, u16, u64) {
 ///   the ribosome library's benchmark, the Cas9 library of Beveridge et al.
 ///   2020, two of the BS3 entrapment, two PhoX searches and Pol II) only Pol
 ///   II switched; the others gave what they did.
+/// * **The partner's evidence ranks the pairs where it helps** ([`PairScore`]).
+///   The whole FDR runs twice: the pairs ranked by their weaker peptide, and
+///   with their partner's evidence added ([`partner_terms`], in
+///   `partner_bonus`). The evidence stays when it accepts at least 10% more
+///   unique two-peptide crosslinks at 1% ([`PARTNER_LEAD`]). Against a whole
+///   proteome it tells a right peptide's wrong partner from the right one: the
+///   ribosome library mixed 1:5 with HEK peptides gave 428 unique residue
+///   pairs at 1% (1.9% false) rather than 316 (1.3%) against 20,334
+///   proteins, and 491 (2.6%) rather than 420 (3.6%) against 5,171. In small
+///   searches it separates too, but the target-decoy estimate turns
+///   optimistic (the Cas9 library of Beveridge et al. 2020: 209 at a true FDR
+///   of 4.8% rather than 193 at 1.6%), and it cost a HeLa PhoX lysate 46% of
+///   its two-peptide crosslinks and RNA Pol II 25%. Of 16 searches with a
+///   known answer or shuffled twins, the four against 5,171 or 20,334
+///   proteins switched (13-38% more); the others did not (at most 7.6% more).
 /// * **Pairs of one peptide twice need [`MIN_IDENTICAL_CSMS`] CSMs** for their
 ///   crosslink to pass; with fewer, its `crosslink_q` is 1. With the `+ 1` of
 ///   their group (v1.9.12 to v2.0.0) none passed in that library, where 100
@@ -3425,10 +3488,59 @@ pub fn assign_q_values(matches: &mut [CrosslinkMatch]) -> (usize, usize) {
     (counts.csms, counts.unique)
 }
 
-/// [`assign_q_values`], saying which CSMs of a crosslink counted
+/// [`assign_q_values`], saying which CSMs of a crosslink counted and what the
+/// pairs were ranked by
 pub fn crosslink_fdr(matches: &mut [CrosslinkMatch]) -> FdrCounts {
-    let all = vec![true; matches.len()];
-    assign_q(matches, &all)
+    let one_pass = |matches: &mut [CrosslinkMatch]| {
+        let all = vec![true; matches.len()];
+        (assign_q(matches, &all), ())
+    };
+    by_pair_score(matches, one_pass).0
+}
+
+/// What the FDR ranks two-peptide matches by (see [`assign_q_values`])
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairScore {
+    /// the weaker peptide's score (the only ranking up to v2.1.5)
+    Weaker,
+    /// the weaker peptide's score plus the partner's evidence
+    /// ([`partner_terms`], in `partner_bonus`)
+    Partner,
+}
+
+/// Run a whole FDR (`fdr`: one pass, or two with the precursor windows) with
+/// the pairs ranked by their partner's evidence and without it. The
+/// evidence stays, in `partner_bonus` and the q-values of its run, only when
+/// it passes at least [`PARTNER_LEAD`] more unique two-peptide crosslinks at
+/// 1% (`FdrCounts::pairs`).
+fn by_pair_score<T>(matches: &mut [CrosslinkMatch], fdr: impl Fn(&mut [CrosslinkMatch]) -> (FdrCounts, T)) -> (FdrCounts, T) {
+    let terms: Vec<f32> = matches.iter().map(partner_terms).collect();
+    let rank_by_partner = |matches: &mut [CrosslinkMatch], on: bool| {
+        for (m, &t) in matches.iter_mut().zip(&terms) {
+            m.partner_bonus = if on { t } else { 0.0 };
+        }
+    };
+    if terms.iter().all(|&t| t == 0.0) {
+        // no partner evidence (no pairs, or not measured): one ranking
+        rank_by_partner(matches, false);
+        let (counts, extra) = fdr(matches);
+        return (FdrCounts { pair_score: PairScore::Weaker, pairs_other: counts.pairs, ..counts }, extra);
+    }
+    rank_by_partner(matches, true);
+    let (partner, partner_extra) = fdr(matches);
+    let q: Vec<(f32, f32)> = matches.iter().map(|m| (m.spectrum_q, m.crosslink_q)).collect();
+    rank_by_partner(matches, false);
+    let (weaker, weaker_extra) = fdr(matches);
+    let switch = partner.pairs > weaker.pairs && partner.pairs * PARTNER_LEAD.1 >= weaker.pairs * PARTNER_LEAD.0;
+    if !switch {
+        return (FdrCounts { pair_score: PairScore::Weaker, pairs_other: partner.pairs, ..weaker }, weaker_extra);
+    }
+    rank_by_partner(matches, true);
+    for (m, &(spectrum_q, crosslink_q)) in matches.iter_mut().zip(&q) {
+        m.spectrum_q = spectrum_q;
+        m.crosslink_q = crosslink_q;
+    }
+    (FdrCounts { pair_score: PairScore::Partner, pairs_other: weaker.pairs, ..partner }, partner_extra)
 }
 
 /// Which of a crosslink's CSMs count in its rank, [`CSM_SUPPORT`] x
@@ -3454,6 +3566,15 @@ pub struct FdrCounts {
     pub support: CsmSupport,
     /// unique target crosslinks at 1% had the other CSMs counted
     pub unique_other: usize,
+    /// unique target two-peptide crosslinks with a CSM accepted at 1% (both
+    /// q-values, as the log and sage-gui count them), each once: what the
+    /// choice of [`PairScore`] goes by
+    pub pairs: usize,
+    /// what the pairs were ranked by
+    pub pair_score: PairScore,
+    /// `pairs` had they been ranked the other way (as `pairs` when no pair
+    /// had partner evidence)
+    pub pairs_other: usize,
 }
 
 /// Weight of a crosslink's CSMs in its rank: two different peptides rank by
@@ -3475,6 +3596,17 @@ pub const MIN_IDENTICAL_CSMS: usize = 2;
 /// to 593 at 2.70%. Where counting all CSMs went wrong, on RNA Pol II, the
 /// CSMs at 1% passed 75% more.
 const CONFIDENT_MARGIN: (usize, usize) = (11, 10);
+
+/// How many more unique two-peptide crosslinks accepted at 1% ranking the
+/// pairs by their partner's evidence must give before it replaces ranking
+/// them by their weaker peptide alone, as `(numerator, denominator)`: 11/10,
+/// at least 10% more, as [`CONFIDENT_MARGIN`]. The count is the log's, with
+/// both q-values: the evidence moves the CSM level as much as the crosslink
+/// level. By `crosslink_q` alone the two searches against 5,171 proteins (see
+/// [`assign_q_values`]) gained 9.6% and 10.0%, against the Cas9 library's
+/// 7.9%: no threshold had room between them. With both q-values they gained
+/// 13% and 19%, and the Cas9 library 7.6%.
+const PARTNER_LEAD: (usize, usize) = (11, 10);
 
 /// Fewest confident matches of a run (or of all runs) to learn its precursor
 /// mass error from
@@ -3522,9 +3654,17 @@ pub fn precursor_windows(matches: &[CrosslinkMatch]) -> HashMap<usize, (f32, f32
 /// mass error ([`precursor_windows`]), the second assigns the q-values among
 /// the matches within it. Matches outside get `spectrum_q` and `crosslink_q`
 /// of 1. Returns the counts at 1% FDR and the windows (empty: too few
-/// confident matches to learn from, and one pass).
+/// confident matches to learn from, and one pass). Both passes rank the pairs
+/// alike: each ranking of [`PairScore`] learns its own windows.
 pub fn assign_q_values_in_window(matches: &mut [CrosslinkMatch]) -> (FdrCounts, HashMap<usize, (f32, f32)>) {
-    let first = crosslink_fdr(matches);
+    by_pair_score(matches, two_passes)
+}
+
+/// [`assign_q_values_in_window`] with the pairs ranked as their
+/// `partner_bonus` says
+fn two_passes(matches: &mut [CrosslinkMatch]) -> (FdrCounts, HashMap<usize, (f32, f32)>) {
+    let all = vec![true; matches.len()];
+    let first = assign_q(matches, &all);
     let windows = precursor_windows(matches);
     if windows.is_empty() {
         return (first, windows);
@@ -3568,19 +3708,36 @@ fn assign_q(matches: &mut [CrosslinkMatch], include: &[bool]) -> FdrCounts {
     // those at 1% CSM FDR when that passes CONFIDENT_MARGIN more crosslinks
     let all = link_q_values(matches, &groups, CsmSupport::All);
     let confident = link_q_values(matches, &groups, CsmSupport::Confident);
-    let (n_all, n_confident) = (all.1.len(), confident.1.len());
+    let (n_all, n_confident) = (all.passing.len(), confident.passing.len());
     let switch = n_confident > n_all && n_confident * CONFIDENT_MARGIN.1 >= n_all * CONFIDENT_MARGIN.0;
-    let ((link_q, passing), support, unique_other) = if switch {
+    let (links, support, unique_other) = if switch {
         (confident, CsmSupport::Confident, n_all)
     } else {
         (all, CsmSupport::All, n_confident)
     };
-    for ((_, idx), link_q) in groups.iter().zip(&link_q) {
+    for ((_, idx), link_q) in groups.iter().zip(&links.q) {
         for &i in idx {
             matches[i].crosslink_q = link_q[&link_key(&matches[i])];
         }
     }
-    FdrCounts { csms: csm_count, unique: passing.len(), support, unique_other }
+    // two-peptide crosslinks with a CSM accepted at 1% (both q-values), as the log counts them
+    let pairs: HashSet<LinkKey> = groups
+        .iter()
+        .filter(|(group, _)| matches!(group % FDR_KINDS, INTRA_PROTEIN | INTER_PROTEIN | IDENTICAL_PAIRS))
+        .flat_map(|(_, idx)| idx)
+        .filter(|&&i| matches[i].accepted(0.01))
+        .map(|&i| link_key(&matches[i]))
+        .collect();
+    let by_partner = groups.iter().flat_map(|(_, idx)| idx).any(|&i| matches[i].partner_bonus != 0.0);
+    FdrCounts {
+        csms: csm_count,
+        unique: links.passing.len(),
+        support,
+        unique_other,
+        pairs: pairs.len(),
+        pair_score: if by_partner { PairScore::Partner } else { PairScore::Weaker },
+        pairs_other: pairs.len(),
+    }
 }
 
 /// Best first: by the rank score, then the joint hyperscore
@@ -3614,14 +3771,18 @@ fn group_q_values(kind: usize, sorted: &[usize], matches: &[CrosslinkMatch]) -> 
 
 type LinkKey = (u32, u16, u32, u16, u64);
 
+/// What [`link_q_values`] found
+struct LinkLevel {
+    /// each group's crosslink q-values
+    q: Vec<HashMap<LinkKey, f32>>,
+    /// the target crosslinks at 1% of every group, each once
+    passing: HashSet<LinkKey>,
+}
+
 /// The crosslink-level q-values of each of `groups` (its matches best first,
 /// their `spectrum_q` set), a crosslink's CSMs counted as `support` says, and
 /// the target crosslinks at 1% of every group, each once
-fn link_q_values(
-    matches: &[CrosslinkMatch],
-    groups: &[(usize, Vec<usize>)],
-    support: CsmSupport,
-) -> (Vec<HashMap<LinkKey, f32>>, HashSet<LinkKey>) {
+fn link_q_values(matches: &[CrosslinkMatch], groups: &[(usize, Vec<usize>)], support: CsmSupport) -> LinkLevel {
     let mut passing = HashSet::new();
     let mut out = Vec::with_capacity(groups.len());
     for (group, idx) in groups {
@@ -3674,7 +3835,7 @@ fn link_q_values(
         }
         out.push(link_q);
     }
-    (out, passing)
+    LinkLevel { q: out, passing }
 }
 
 #[cfg(test)]
@@ -6585,6 +6746,84 @@ mod test {
         }
         let counts = crosslink_fdr(&mut near);
         assert_eq!((counts.support, counts.unique, counts.unique_other), (CsmSupport::All, 185, 200));
+    }
+
+    /// What the partner's evidence adds to a pair's rank score: its margin up
+    /// to 20 (20 with no other partner) and 3 per stub peak of the partner
+    #[test]
+    fn partner_terms_of_a_pair() {
+        use PairClass::*;
+        let pair = CrosslinkMatch {
+            alpha_score: 40.0,
+            beta_score: 30.0,
+            partners: 3,
+            partner_margin: 7.5,
+            ..csm(70.0, TT, LinkKind::Inter, 1, Some(2))
+        };
+        assert_eq!(partner_terms(&pair), 7.5);
+        assert_eq!(partner_terms(&CrosslinkMatch { partner_margin: -4.0, ..pair.clone() }), -4.0, "a better other partner costs");
+        assert_eq!(partner_terms(&CrosslinkMatch { partner_margin: 35.0, ..pair.clone() }), PARTNER_MARGIN_CAP);
+        let alone = CrosslinkMatch { partners: 1, partner_margin: f32::NAN, ..pair.clone() };
+        assert_eq!(partner_terms(&alone), PARTNER_MARGIN_CAP, "no other partner");
+        // MS-cleavable linkers: the doublet's two stub peaks, then the partner's
+        assert_eq!(partner_terms(&CrosslinkMatch { stub_peaks: 2, ..pair.clone() }), 7.5);
+        assert_eq!(partner_terms(&CrosslinkMatch { stub_peaks: 5, ..pair.clone() }), 7.5 + 3.0 * PARTNER_STUB_PEAK);
+        // not measured, or not a pair
+        assert_eq!(partner_terms(&CrosslinkMatch { partners: 0, ..pair.clone() }), 0.0);
+        let looped = CrosslinkMatch { partner_margin: 7.5, ..csm(40.0, TT, LinkKind::Loop, 1, None) };
+        assert_eq!(partner_terms(&looped), 0.0);
+        // the rank score adds it once the FDR has set `partner_bonus`
+        assert_eq!(rank_score(&pair), 30.0);
+        assert_eq!(rank_score(&CrosslinkMatch { partner_bonus: 7.5, ..pair.clone() }), 37.5);
+        assert_eq!(rank_score(&CrosslinkMatch { partner_bonus: 7.5, ..looped }), 40.0, "loop-links: the hyperscore");
+    }
+
+    /// Pairs are ranked by their partner's evidence only when that accepts at
+    /// least 10% more two-peptide crosslinks at 1%. 100 strong targets, two
+    /// decoys, and weak targets below both decoys whose partners lead their
+    /// spectra's other partners by 10, against none for the others.
+    #[test]
+    fn partner_evidence_ranks_pairs_only_where_it_helps() {
+        use PairClass::*;
+        let pair = |score: f64, class, alpha, margin: f32| CrosslinkMatch {
+            alpha_score: score,
+            beta_score: score,
+            partners: 2,
+            partner_margin: margin,
+            ..csm(2.0 * score, class, LinkKind::Inter, alpha, Some(alpha + 1000))
+        };
+        let search = |weak: u32| {
+            let mut m: Vec<CrosslinkMatch> = (0..100).map(|i| pair(60.0 + i as f64 * 0.1, TT, i, 0.0)).collect();
+            m.push(pair(46.0, TD, 200, 0.0));
+            m.push(pair(45.0, TD, 201, 0.0));
+            m.extend((0..weak).map(|j| pair(41.0 + j as f64 * 0.1, TT, 300 + j, 10.0)));
+            m
+        };
+        // 15 weak targets: 115 crosslinks against 100, the partner's evidence ranks
+        let mut m = search(15);
+        let counts = crosslink_fdr(&mut m);
+        assert_eq!((counts.pair_score, counts.pairs, counts.pairs_other), (PairScore::Partner, 115, 100));
+        assert!(m[102..].iter().all(|x| x.partner_bonus == 10.0 && x.accepted(0.01)), "above both decoys");
+        assert_eq!(rank_score(&m[102]), 51.0);
+        assert!(m[..102].iter().all(|x| x.partner_bonus == 0.0));
+        assert!(m[100..102].iter().all(|x| x.spectrum_q > 0.0));
+        // the same choice with the precursor windows (all matches at 0 ppm, inside)
+        let mut windowed = search(15);
+        let (counts, windows) = assign_q_values_in_window(&mut windowed);
+        assert_eq!((windows.len(), counts.pair_score, counts.pairs), (1, PairScore::Partner, 115));
+
+        // 5 weak targets: 105 against 100, a near tie; the weaker peptide ranks
+        let mut m = search(5);
+        let counts = crosslink_fdr(&mut m);
+        assert_eq!((counts.pair_score, counts.pairs, counts.pairs_other), (PairScore::Weaker, 100, 105));
+        assert!(m.iter().all(|x| x.partner_bonus == 0.0));
+        assert!(m[102..].iter().all(|x| !x.accepted(0.01)), "below both decoys: 2 / 105");
+        assert_eq!(assign_q_values(&mut m), (counts.csms, counts.unique));
+
+        // no partner evidence measured (`partners` 0): one ranking, as before
+        let mut plain: Vec<CrosslinkMatch> = search(15).into_iter().map(|x| CrosslinkMatch { partners: 0, ..x }).collect();
+        let counts = crosslink_fdr(&mut plain);
+        assert_eq!((counts.pair_score, counts.pairs, counts.pairs_other), (PairScore::Weaker, 100, 100));
     }
 
     /// Only each spectrum's best match takes part in the FDR: the others
