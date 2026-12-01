@@ -440,13 +440,18 @@ impl Reagent {
             Reagent::Edc | Reagent::Dmtmm | Reagent::Sda => Vec::new(),
         };
         // A bonus only where it was measured to help (CROSSLINKING.md,
-        // "Diagnostic ions"): IM-NH3 of the aliphatic NHS esters (on HEK293T
-        // BS3 entrapment searches, 1% more CSMs at the same false share; M1-M3
-        // raised it) and DSSO's K+thiol-NH3 (on the ribosome library and its
-        // HEK mixes, 1% more unique crosslinks at a lower true FDR), with
-        // cliXlink's DSSO-like arm. Every other ion is shown only.
+        // "Diagnostic ions"): IM-NH3 of the NHS esters (on HEK293T BS3
+        // entrapment searches, 1% more CSMs at the same false share; on the
+        // PhoX searches of PXD018189 with shuffled twins, 11% more unique
+        // crosslinks in a five-protein mix and 13% more two-peptide ones in a
+        // HeLa lysate, none on a twin; M1-M3 raised the false share) and
+        // DSSO's K+thiol-NH3 (on the ribosome library and its HEK mixes, 1%
+        // more unique crosslinks at a lower true FDR), with cliXlink's
+        // DSSO-like arm. Every other ion is shown only.
         let bonus = match self {
-            Reagent::Dss | Reagent::Bs3 | Reagent::Dsg | Reagent::Bs2g => Some(("IM-NH3", 4.0)),
+            Reagent::Dss | Reagent::Bs3 | Reagent::Dsg | Reagent::Bs2g | Reagent::Phox | Reagent::Tbdspp => {
+                Some(("IM-NH3", 4.0))
+            }
             Reagent::Dsso | Reagent::Clixlink => Some(("K+thiol-NH3", 3.0)),
             _ => None,
         };
@@ -3265,6 +3270,20 @@ pub fn link_key(m: &CrosslinkMatch) -> (u32, u16, u32, u16, u64) {
 ///   to 565 (its SEC fractions). On HEK293T BS3 runs searched with a shuffled
 ///   twin of every protein (entrapment), they stayed within 4 crosslinks of
 ///   what they were, at the same false share.
+/// * **Which CSMs count is chosen by the data** ([`CsmSupport`]): all of a
+///   crosslink's CSMs, unless counting only those at 1% CSM FDR passes at
+///   least 10% more unique crosslinks at 1% ([`CONFIDENT_MARGIN`]). In one
+///   run a crosslink's weak CSMs are evidence, decoy crosslinks seldom having
+///   two. Across many runs of one sample they need not be: in 21 timsTOF runs
+///   of RNA Pol II (DSSO, shuffled twins), decoys of species seen run after
+///   run (one peptide right, a decoy partner) gathered up to 18 weak CSMs,
+///   and counting them all took the unique crosslinks at 1% from 367 to 206.
+///   Counting only the CSMs at 1% gives 370 there, but in single runs it
+///   gives back part of the gain (the ribosome library's 11 runs: 6,542 ->
+///   6,337). Of 23 searches with a known answer or shuffled twins (the 17 of
+///   the ribosome library's benchmark, the Cas9 library of Beveridge et al.
+///   2020, two of the BS3 entrapment, two PhoX searches and Pol II) only Pol
+///   II switched; the others gave what they did.
 /// * **Pairs of one peptide twice need [`MIN_IDENTICAL_CSMS`] CSMs** for their
 ///   crosslink to pass; with fewer, its `crosslink_q` is 1. With the `+ 1` of
 ///   their group (v1.9.12 to v2.0.0) none passed in that library, where 100
@@ -3276,8 +3295,39 @@ pub fn link_key(m: &CrosslinkMatch) -> (u32, u16, u32, u16, u64) {
 /// and `crosslink_q` apart. A crosslink with matches in two groups (a recorded
 /// and a guessed charge) counts once, as in `crosslinks_FDRfiltered.sage.tsv`.
 pub fn assign_q_values(matches: &mut [CrosslinkMatch]) -> (usize, usize) {
+    let counts = crosslink_fdr(matches);
+    (counts.csms, counts.unique)
+}
+
+/// [`assign_q_values`], saying which CSMs of a crosslink counted
+pub fn crosslink_fdr(matches: &mut [CrosslinkMatch]) -> FdrCounts {
     let all = vec![true; matches.len()];
     assign_q(matches, &all)
+}
+
+/// Which of a crosslink's CSMs count in its rank, [`CSM_SUPPORT`] x
+/// ln(CSMs); [`assign_q_values`] counts only those at 1% CSM FDR when that
+/// passes at least 10% more crosslinks
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CsmSupport {
+    /// every CSM of the crosslink in its FDR group (the only count of
+    /// v2.1.0 to v2.1.5)
+    All,
+    /// only its CSMs at 1% CSM FDR (`spectrum_q`); at least one
+    Confident,
+}
+
+/// What [`crosslink_fdr`] found
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FdrCounts {
+    /// target CSMs at 1% FDR (`spectrum_q`)
+    pub csms: usize,
+    /// unique target crosslinks at 1% FDR (`crosslink_q`), each once
+    pub unique: usize,
+    /// which CSMs of a crosslink counted in its rank
+    pub support: CsmSupport,
+    /// unique target crosslinks at 1% had the other CSMs counted
+    pub unique_other: usize,
 }
 
 /// Weight of a crosslink's CSMs in its rank: two different peptides rank by
@@ -3288,6 +3338,17 @@ pub const CSM_SUPPORT: f64 = 6.0;
 
 /// CSMs a crosslink of one peptide twice needs to pass (see [`assign_q_values`])
 pub const MIN_IDENTICAL_CSMS: usize = 2;
+
+/// How many more unique crosslinks at 1% counting only a crosslink's CSMs at
+/// 1% CSM FDR must pass before that count replaces counting all of them, as
+/// `(numerator, denominator)`: 11/10, at least 10% more. A smaller lead is
+/// within the noise of the estimate, and taking the larger of two near-equal
+/// counts takes the noise too: on the ribosome library's replicates searched
+/// with the instrument's precursors, where the CSMs at 1% passed 1-3% more,
+/// they would have taken the unique crosslinks from 579 at a true FDR of 2.25%
+/// to 593 at 2.70%. Where counting all CSMs went wrong, on RNA Pol II, the
+/// CSMs at 1% passed 75% more.
+const CONFIDENT_MARGIN: (usize, usize) = (11, 10);
 
 /// Fewest confident matches of a run (or of all runs) to learn its precursor
 /// mass error from
@@ -3336,8 +3397,8 @@ pub fn precursor_windows(matches: &[CrosslinkMatch]) -> HashMap<usize, (f32, f32
 /// the matches within it. Matches outside get `spectrum_q` and `crosslink_q`
 /// of 1. Returns the counts at 1% FDR and the windows (empty: too few
 /// confident matches to learn from, and one pass).
-pub fn assign_q_values_in_window(matches: &mut [CrosslinkMatch]) -> ((usize, usize), HashMap<usize, (f32, f32)>) {
-    let first = assign_q_values(matches);
+pub fn assign_q_values_in_window(matches: &mut [CrosslinkMatch]) -> (FdrCounts, HashMap<usize, (f32, f32)>) {
+    let first = crosslink_fdr(matches);
     let windows = precursor_windows(matches);
     if windows.is_empty() {
         return (first, windows);
@@ -3350,10 +3411,8 @@ pub fn assign_q_values_in_window(matches: &mut [CrosslinkMatch]) -> ((usize, usi
 }
 
 /// The q-values of the rank-1 matches marked in `include`; the others get 1
-fn assign_q(matches: &mut [CrosslinkMatch], include: &[bool]) -> (usize, usize) {
+fn assign_q(matches: &mut [CrosslinkMatch], include: &[bool]) -> FdrCounts {
     let mut csm_count = 0;
-    // passing crosslinks of every group, each once
-    let mut passing = HashSet::new();
     // each spectrum's best match (rank 0: not ranked by a search, as in tests)
     let counted: Vec<bool> = matches.iter().zip(include).map(|(m, &inside)| inside && m.rank <= 1).collect();
     for (m, &counts) in matches.iter_mut().zip(&counted) {
@@ -3362,58 +3421,96 @@ fn assign_q(matches: &mut [CrosslinkMatch], include: &[bool]) -> (usize, usize) 
             m.crosslink_q = 1.0;
         }
     }
-    // best first: by the rank score, then the joint hyperscore
-    let better = |a: &CrosslinkMatch, b: &CrosslinkMatch| {
-        rank_score(b).total_cmp(&rank_score(a)).then(b.hyperscore.total_cmp(&a.hyperscore))
-    };
 
+    // CSM level: each group's matches best first, and their q-values
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::with_capacity(2 * FDR_KINDS);
     for group in 0..2 * FDR_KINDS {
-        let kind = group % FDR_KINDS;
-        // single peptides: loop-links
-        let single = kind == LOOP_LINKS;
-        // q-values of matches sorted best first, by the group's estimate
-        let q_of = |sorted: &[usize], matches: &[CrosslinkMatch]| {
-            if kind == MULTIVALENT {
-                let species: Vec<(bool, u8)> = sorted
-                    .iter()
-                    .map(|&i| match &matches[i].species {
-                        Some(s) => {
-                            let mut distinct = s.peptides.clone();
-                            distinct.sort_unstable();
-                            distinct.dedup();
-                            (s.decoys > 0, distinct.len() as u8)
-                        }
-                        None => (matches[i].class != PairClass::TT, 2),
-                    })
-                    .collect();
-                q_multivalent(&species)
-            } else {
-                let classes: Vec<PairClass> = sorted.iter().map(|&i| matches[i].class).collect();
-                q_from_sorted(&classes, single)
-            }
-        };
-
-        // CSM level
         let mut idx = (0..matches.len())
             .filter(|&i| counted[i] && fdr_group(&matches[i]) == group)
             .collect::<Vec<_>>();
-        idx.sort_by(|&a, &b| better(&matches[a], &matches[b]));
-        for (&i, q) in idx.iter().zip(q_of(&idx, matches)) {
+        idx.sort_by(|&a, &b| best_first(&matches[a], &matches[b]));
+        for (&i, q) in idx.iter().zip(group_q_values(group % FDR_KINDS, &idx, matches)) {
             matches[i].spectrum_q = q;
             if q <= 0.01 && matches[i].class == PairClass::TT {
                 csm_count += 1;
             }
         }
+        groups.push((group, idx));
+    }
 
-        // Unique-crosslink level: best CSM per link, and its CSMs
-        let mut best: HashMap<(u32, u16, u32, u16, u64), usize> = HashMap::new();
-        let mut csms: HashMap<(u32, u16, u32, u16, u64), usize> = HashMap::new();
-        for &i in &idx {
+    // Unique-crosslink level, counting a crosslink's CSMs both ways: only
+    // those at 1% CSM FDR when that passes CONFIDENT_MARGIN more crosslinks
+    let all = link_q_values(matches, &groups, CsmSupport::All);
+    let confident = link_q_values(matches, &groups, CsmSupport::Confident);
+    let (n_all, n_confident) = (all.1.len(), confident.1.len());
+    let switch = n_confident > n_all && n_confident * CONFIDENT_MARGIN.1 >= n_all * CONFIDENT_MARGIN.0;
+    let ((link_q, passing), support, unique_other) = if switch {
+        (confident, CsmSupport::Confident, n_all)
+    } else {
+        (all, CsmSupport::All, n_confident)
+    };
+    for ((_, idx), link_q) in groups.iter().zip(&link_q) {
+        for &i in idx {
+            matches[i].crosslink_q = link_q[&link_key(&matches[i])];
+        }
+    }
+    FdrCounts { csms: csm_count, unique: passing.len(), support, unique_other }
+}
+
+/// Best first: by the rank score, then the joint hyperscore
+fn best_first(a: &CrosslinkMatch, b: &CrosslinkMatch) -> std::cmp::Ordering {
+    rank_score(b).total_cmp(&rank_score(a)).then(b.hyperscore.total_cmp(&a.hyperscore))
+}
+
+/// q-values of a group's matches (or crosslinks) sorted best first, by the
+/// estimate of its kind ([`fdr_group`] modulo [`FDR_KINDS`])
+fn group_q_values(kind: usize, sorted: &[usize], matches: &[CrosslinkMatch]) -> Vec<f32> {
+    if kind == MULTIVALENT {
+        let species: Vec<(bool, u8)> = sorted
+            .iter()
+            .map(|&i| match &matches[i].species {
+                Some(s) => {
+                    let mut distinct = s.peptides.clone();
+                    distinct.sort_unstable();
+                    distinct.dedup();
+                    (s.decoys > 0, distinct.len() as u8)
+                }
+                None => (matches[i].class != PairClass::TT, 2),
+            })
+            .collect();
+        q_multivalent(&species)
+    } else {
+        let classes: Vec<PairClass> = sorted.iter().map(|&i| matches[i].class).collect();
+        // single peptides: loop-links
+        q_from_sorted(&classes, kind == LOOP_LINKS)
+    }
+}
+
+type LinkKey = (u32, u16, u32, u16, u64);
+
+/// The crosslink-level q-values of each of `groups` (its matches best first,
+/// their `spectrum_q` set), a crosslink's CSMs counted as `support` says, and
+/// the target crosslinks at 1% of every group, each once
+fn link_q_values(
+    matches: &[CrosslinkMatch],
+    groups: &[(usize, Vec<usize>)],
+    support: CsmSupport,
+) -> (Vec<HashMap<LinkKey, f32>>, HashSet<LinkKey>) {
+    let mut passing = HashSet::new();
+    let mut out = Vec::with_capacity(groups.len());
+    for (group, idx) in groups {
+        let kind = group % FDR_KINDS;
+        // best CSM per link, its CSMs, and those of them at 1% CSM FDR
+        let mut best: HashMap<LinkKey, usize> = HashMap::new();
+        let mut csms: HashMap<LinkKey, (usize, usize)> = HashMap::new();
+        for &i in idx {
             let key = link_key(&matches[i]);
-            *csms.entry(key).or_default() += 1;
+            let n = csms.entry(key).or_default();
+            n.0 += 1;
+            n.1 += (matches[i].spectrum_q <= 0.01) as usize;
             best.entry(key)
                 .and_modify(|j| {
-                    if better(&matches[i], &matches[*j]).is_lt() {
+                    if best_first(&matches[i], &matches[*j]).is_lt() {
                         *j = i
                     }
                 })
@@ -3421,16 +3518,20 @@ fn assign_q(matches: &mut [CrosslinkMatch], include: &[bool]) -> (usize, usize) 
         }
         let mut link_q = HashMap::new();
         // two different peptides: the best CSM's rank score + CSM_SUPPORT x ln(CSMs)
-        let support = matches!(kind, INTRA_PROTEIN | INTER_PROTEIN);
+        let lifted = matches!(kind, INTRA_PROTEIN | INTER_PROTEIN);
         let mut reps: Vec<(f64, usize)> = Vec::with_capacity(best.len());
         for (key, &i) in &best {
-            let n = csms[key];
+            let (n, confident) = csms[key];
             if kind == IDENTICAL_PAIRS && n < MIN_IDENTICAL_CSMS {
                 // one peptide twice, too few CSMs: cannot pass
                 link_q.insert(*key, 1.0f32);
                 continue;
             }
-            let bonus = if support { CSM_SUPPORT * (n as f64).ln() } else { 0.0 };
+            let counted = match support {
+                CsmSupport::All => n,
+                CsmSupport::Confident => confident.max(1),
+            };
+            let bonus = if lifted { CSM_SUPPORT * (counted as f64).ln() } else { 0.0 };
             reps.push((rank_score(&matches[i]) + bonus, i));
         }
         reps.sort_by(|a, b| {
@@ -3439,17 +3540,15 @@ fn assign_q(matches: &mut [CrosslinkMatch], include: &[bool]) -> (usize, usize) 
                 .then_with(|| link_key(&matches[a.1]).cmp(&link_key(&matches[b.1])))
         });
         let reps: Vec<usize> = reps.into_iter().map(|(_, i)| i).collect();
-        for (&i, q) in reps.iter().zip(q_of(&reps, matches)) {
+        for (&i, q) in reps.iter().zip(group_q_values(kind, &reps, matches)) {
             link_q.insert(link_key(&matches[i]), q);
             if q <= 0.01 && matches[i].class == PairClass::TT {
                 passing.insert(link_key(&matches[i]));
             }
         }
-        for &i in &idx {
-            matches[i].crosslink_q = link_q[&link_key(&matches[i])];
-        }
+        out.push(link_q);
     }
-    (csm_count, passing.len())
+    (out, passing)
 }
 
 #[cfg(test)]
@@ -3736,13 +3835,18 @@ mod test {
         .unwrap();
         assert!(own.validate().is_ok());
         assert!(own.diagnostic_scoring, "on unless set to false");
-        // the measured bonuses: IM-NH3 of DSS/BS3, K+thiol-NH3 of DSSO; the rest shown only
+        // the measured bonuses: IM-NH3 of DSS/BS3 and PhoX, K+thiol-NH3 of DSSO; the rest shown only
         let bonus = |cfg: &CrosslinkSettings| {
             cfg.linker_ions().iter().filter(|i| i.bonus != 0.0).map(|i| (i.name.clone(), i.bonus)).collect::<Vec<_>>()
         };
         assert_eq!(bonus(&CrosslinkSettings::default()), [("IM-NH3".to_string(), 4.0)]);
         assert_eq!(bonus(&dsso()), [("K+thiol-NH3".to_string(), 3.0)]);
-        assert!(bonus(&CrosslinkSettings { reagent: Some(Reagent::Phox), ..Default::default() }).is_empty());
+        for phox in [Reagent::Phox, Reagent::Tbdspp] {
+            let cfg = CrosslinkSettings { reagent: Some(phox), ..Default::default() };
+            assert_eq!(bonus(&cfg), [("IM-NH3".to_string(), 4.0)], "{phox:?}");
+            assert!(near(&ions(&cfg), "IM-NH3", 293.0453), "{phox:?}: the partner + linker + lysine immonium - NH3");
+        }
+        assert!(bonus(&CrosslinkSettings { reagent: Some(Reagent::Dsbu), ..Default::default() }).is_empty());
         let list = own.linker_ions();
         assert_eq!((list[0].kind, list[0].bonus, list[0].description.as_str()), (LinkerIonKind::Ion, 2.0, "M3"));
         assert_eq!(list[1].kind, LinkerIonKind::Partner);
@@ -6152,17 +6256,17 @@ mod test {
         assert!(lo > -4.0 && lo < 2.0 && hi > 10.0 && hi < 16.0, "{lo} {hi}");
         let (lo, hi) = windows[&1];
         assert!(lo < -4.0 && hi < 4.0, "{lo} {hi}");
-        let ((csms, _), windows) = assign_q_values_in_window(&mut m);
+        let (counts, windows) = assign_q_values_in_window(&mut m);
         assert_eq!(windows.len(), 2);
-        assert_eq!(csms, 121, "the weak target inside the window passes: the decoys were outside");
+        assert_eq!(counts.csms, 121, "the weak target inside the window passes: the decoys were outside");
         assert_eq!(m[120].spectrum_q, 1.0, "outside the window");
         assert_eq!(m[120].crosslink_q, 1.0);
         assert_eq!(m[121].spectrum_q, 0.0);
         // too few confident matches: one pass, no window
         let mut few: Vec<CrosslinkMatch> = (0..10).map(|i| pair(50.0, TT, i, 0, 6.0)).collect();
-        let ((csms, _), windows) = assign_q_values_in_window(&mut few);
+        let (counts, windows) = assign_q_values_in_window(&mut few);
         assert!(windows.is_empty());
-        assert_eq!(csms, 10);
+        assert_eq!(counts.csms, 10);
     }
 
     #[test]
@@ -6263,7 +6367,8 @@ mod test {
 
     /// A crosslink's CSMs count in its rank: below two decoys by its best CSM,
     /// a target crosslink with three CSMs passes, one with a single CSM does
-    /// not. The CSM level is unchanged.
+    /// not. The CSM level is unchanged. A decoy crosslink with three weak
+    /// CSMs would gain as much: then only CSMs at 1% CSM FDR count.
     #[test]
     fn crosslinks_with_more_csms_rank_higher() {
         use PairClass::*;
@@ -6281,17 +6386,65 @@ mod test {
         for k in 0..3 {
             three.push(pair(54.0 - k as f64 * 0.1, TT, 300));
         }
-        let (_, links) = assign_q_values(&mut three);
-        assert_eq!(links, 51);
+        let counts = crosslink_fdr(&mut three);
+        assert_eq!((counts.unique, counts.support, counts.unique_other), (51, CsmSupport::All, 50));
         assert!(three[52..].iter().all(|x| x.crosslink_q == 0.0));
         assert!(three[52..].iter().all(|x| x.spectrum_q > 0.01), "each CSM still below both decoys");
-        // decoys gain as targets do: 58 + 6 ln 3 = 64.6, among the targets
+        // a decoy would gain as targets do: 58 + 6 ln 3 = 64.6, above 46 of the
+        // targets. Its CSMs are not at 1% CSM FDR: counting only those keeps
+        // all 50 targets, so that count stays
         let mut decoy = base.clone();
         for k in 0..3 {
             decoy.push(pair(58.0 - k as f64 * 0.1, TD, 400));
         }
-        assign_q_values(&mut decoy);
-        assert_eq!(decoy[..50].iter().filter(|x| x.crosslink_q > 0.0).count(), 46, "the targets below 64.6");
+        let counts = crosslink_fdr(&mut decoy);
+        assert_eq!((counts.unique, counts.support, counts.unique_other), (50, CsmSupport::Confident, 4));
+        assert!(decoy[..50].iter().all(|x| x.crosslink_q == 0.0));
+        assert!(decoy[52..].iter().all(|x| x.spectrum_q > 0.01 && x.crosslink_q > 0.01));
+    }
+
+    /// Many runs of one sample (the shape of RNA Pol II's 21 timsTOF runs):
+    /// decoy crosslinks of a species seen again and again gather weak CSMs.
+    /// Counting them all, those decoys rank among the targets; counting only
+    /// CSMs at 1% CSM FDR keeps them below and passes 25% more, so that count
+    /// stays. Targets whose extra CSMs are at 1% gain either way. With less
+    /// than 10% more (a near tie), all CSMs keep counting.
+    #[test]
+    fn weak_csms_count_only_where_they_help() {
+        use PairClass::*;
+        let pair = |score: f64, class, alpha| CrosslinkMatch { alpha_score: score, beta_score: score, ..csm(2.0 * score, class, LinkKind::Inter, alpha, Some(alpha + 1000)) };
+        // 300 target crosslinks, one CSM each, and two with three strong CSMs
+        let mut m: Vec<CrosslinkMatch> = (0..300).map(|i| pair(40.0 + i as f64 * 0.1, TT, i)).collect();
+        for k in 0..3 {
+            m.push(pair(60.0 - k as f64 * 0.1, TT, 500));
+            m.push(pair(55.0 - k as f64 * 0.1, TT, 501));
+        }
+        // weak decoys: four crosslinks of 20 CSMs each, below every target CSM
+        for d in 0..4 {
+            for k in 0..20 {
+                m.push(pair(30.0 - d as f64 - k as f64 * 0.01, TD, 600 + d));
+            }
+        }
+        let counts = crosslink_fdr(&mut m);
+        assert_eq!(counts.support, CsmSupport::Confident);
+        assert_eq!(counts.unique, 302, "every target crosslink");
+        assert_eq!(counts.unique_other, 242, "all CSMs counted: 30 + 6 ln 20 = 48.0 lifts the decoys above 80 targets");
+        assert!(m[..306].iter().all(|x| x.spectrum_q == 0.0 && x.crosslink_q == 0.0));
+        assert!(m[306..].iter().all(|x| x.crosslink_q > 0.0), "the decoys rank below every target");
+        // the counts agree with assign_q_values
+        assert_eq!(assign_q_values(&mut m), (counts.csms, counts.unique));
+
+        // a near tie: three decoys of three weak CSMs among 200 targets hold
+        // back 15 of them counting all CSMs; counting those at 1% passes all
+        // 200, but that is only 8% more
+        let mut near: Vec<CrosslinkMatch> = (0..200).map(|i| pair(40.0 + i as f64 * 0.1, TT, i)).collect();
+        for d in 0..3 {
+            for k in 0..3 {
+                near.push(pair(35.0 - d as f64 * 0.1 - k as f64 * 0.01, TD, 700 + d));
+            }
+        }
+        let counts = crosslink_fdr(&mut near);
+        assert_eq!((counts.support, counts.unique, counts.unique_other), (CsmSupport::All, 185, 200));
     }
 
     /// Only each spectrum's best match takes part in the FDR: the others

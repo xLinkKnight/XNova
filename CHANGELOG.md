@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Crosslink FDR on many runs of one sample.**
+  - **The problem:** since v2.1.0 two different peptides rank by their best CSM's score plus 6 ln(their CSMs). Across many runs, decoy crosslinks of species seen run after run (one peptide right, a decoy partner) gather weak CSMs too, and the term lifted them above true crosslinks. On 21 timsTOF runs of RNA Pol II (DSSO, a shuffled twin of every protein), the unique crosslinks at 1% fell from 372 (v2.0.0) to 216.
+  - **The fix:** each search now counts a crosslink's CSMs both ways, all of them or only those at 1% CSM FDR. It takes the second when it passes at least 10% more unique crosslinks at 1%; a smaller lead is within the noise of the estimate. The log names the count it used.
+  - **Pol II:** 370 unique crosslinks at 1%.
+  - **Unchanged, none of them switched:**
+    - the 17 searches of the README benchmark;
+    - the Cas9 library of Beveridge et al. 2020;
+    - the HEK293T BS3 entrapment;
+    - two PhoX searches.
+
+### Changed
+- **PhoX and TBDSPP: IM-NH3 carries a bonus of 4**, as for DSS/BS3.
+  - **Evidence:** two PhoX searches of PXD018189, each with a shuffled twin of every protein. IM-NH3 was in 42-59% of the accepted CSMs and 5-6% of the decoy matches.
+  - **Five-protein mix:** the bonus took it from 456 to 505 unique crosslinks at 1%.
+  - **HeLa lysate:** from 549 to 618 two-peptide crosslinks, none on a twin.
+  - **Saved crosslinkers:** a PhoX or TBDSPP crosslinker that v2.1.5's sage-gui saved with its ions as they came gets the new ones; edited ions stay as saved.
+
 ## [v2.1.5] - 2026-11-30
 
 ### Added

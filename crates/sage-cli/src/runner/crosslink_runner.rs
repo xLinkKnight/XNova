@@ -10,7 +10,7 @@ use crate::telemetry;
 use log::info;
 use rayon::prelude::*;
 use sage_core::crosslink::{
-    assign_q_values, assign_q_values_in_window, link_key, CrosslinkMatch, CrosslinkScorer, CrosslinkSettings,
+    assign_q_values_in_window, crosslink_fdr, link_key, CrosslinkMatch, CrosslinkScorer, CrosslinkSettings, CsmSupport,
     LinkKind, Overlap, PairClass,
 };
 use sage_core::crosslink_quant::{quantify_lfq, CrosslinkLfq};
@@ -691,9 +691,9 @@ impl Runner {
         };
 
         let part = parts.start("crosslink FDR", matches.len(), "matches", false);
-        if settings.precursor_window {
+        let counts = if settings.precursor_window {
             // each run's precursor mass error, learned from a first pass
-            let (_, windows) = assign_q_values_in_window(&mut matches);
+            let (counts, windows) = assign_q_values_in_window(&mut matches);
             if windows.is_empty() {
                 info!("precursor mass window: too few confident matches to learn it from; none applied");
             }
@@ -704,8 +704,20 @@ impl Runner {
                 let name = filenames.get(file).map(String::as_str).unwrap_or_default();
                 info!("precursor mass window of {name}: {lo:+.1} to {hi:+.1} ppm ({outside} matches outside, left out)");
             }
+            counts
         } else {
-            assign_q_values(&mut matches);
+            crosslink_fdr(&mut matches)
+        };
+        // which CSMs of a crosslink counted in its rank: the count that accepts more crosslinks
+        match counts.support {
+            CsmSupport::All => info!(
+                "crosslink ranks count all of a crosslink's CSMs: {} unique crosslinks pass their crosslink FDR at 1% ({} counting only its CSMs at 1%)",
+                counts.unique, counts.unique_other
+            ),
+            CsmSupport::Confident => info!(
+                "crosslink ranks count only a crosslink's CSMs at 1% CSM FDR: {} unique crosslinks pass their crosslink FDR at 1% ({} counting all its CSMs; decoy crosslinks gathered weak ones)",
+                counts.unique, counts.unique_other
+            ),
         }
         matches.sort_by(|a, b| b.hyperscore.total_cmp(&a.hyperscore));
         log_fdr_groups(&matches);

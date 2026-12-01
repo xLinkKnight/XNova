@@ -536,7 +536,7 @@ mass has none until you add them):
 |---|---|---|
 | DSS, BS3 | M1 222.1489 (lysine immonium + linker - NH3), M2 239.1754 (lysine immonium + linker), M3 305.2224 (M1 + tetrahydropyridine) | IM + 238.1681 (the lysine immonium of one peptide, linked to the whole other peptide), **IM-NH3 + 221.1416 (bonus 4)**, LC + 138.0681 (the other peptide with the whole linker) |
 | DSG, BS2G | M1 180.1019, M2 197.1285, M3 263.1754 | IM + 196.1212, **IM-NH3 + 179.0946 (bonus 4)**, LC + 96.0211 |
-| PhoX, TBDSPP | M1 294.0526, M2 311.0791, M3 377.1261 (the same chemistry; not checked against data) | IM + 310.0719, IM-NH3 + 293.0453, LC + 209.9718 |
+| PhoX, TBDSPP | M1 294.0526, M2 311.0791, M3 377.1261 (the same chemistry) | IM + 310.0719, **IM-NH3 + 293.0453 (bonus 4)**, LC + 209.9718 |
 | DSSO | the lysine immonium with each stub and its NH3 loss: K+alkene 155.1179 / 138.0913, K+thiol 187.0900 / **K+thiol-NH3 170.0634 (bonus 3)**, K+sulfenic acid 205.1005 / 188.0740 | (the stub doublets, which the search scores already) |
 | DSBU | K+Bu 186.1601 / 169.1335, K+BuUr 212.1394 / 195.1128 | |
 | DSAU, DSPU | K+amine 158.1288 / 141.1022 and K+isocyanate 184.1081 / 167.0815 (DSAU); 172.1444 / 155.1179 and 198.1237 / 181.0972 (DSPU) | |
@@ -568,13 +568,16 @@ ion found is added to the match's FDR score (the weaker peptide's score, see
 stays an FDR. Only two ions carry a bonus by default, where it was measured to
 help; the rest are shown only:
 
-* **IM-NH3 of DSS, BS3, DSG and BS2G: 4.** On the HEK293T BS3 entrapment
+* **IM-NH3 of DSS, BS3, DSG, BS2G, PhoX and TBDSPP: 4.** On the HEK293T BS3 entrapment
   searches (a shuffled twin of every protein; residues K, the instrument's
   precursors) the CSMs at 1% went from 3,362 to 3,394 (`min_linked_peaks` 0,
   0.24% then 0.23% false) and from 1,453 to 1,467 (`min_linked_peaks` 2, 0.41%
   false both), the unique crosslinks from 1,478 to 1,489 and from 824 to 829 at
   the same false share. A bonus for M1 to M3 raised the CSMs' false share to
   0.41% and 0.68%.
+  - **PhoX** (since v2.1.6): on two timsTOF runs of PXD018189 (Steigenberger et al. 2020), searched with a shuffled twin of every protein, IM-NH3 was in 42% and 59% of the accepted CSMs and in 6% and 5% of the decoy matches.
+  - **Five-protein mix:** the bonus took its unique crosslinks at 1% from 456 to 505.
+  - **HeLa lysate:** it took the two-peptide crosslinks from 549 to 618, still with none on a twin. M1 to M3 again raised the false share.
 * **K+thiol-NH3 of DSSO (and cliXlink's DSSO-like arm): 3.** On seven searches
   of the ribosome library of Matzinger et al. (three replicates; the library
   mixed 1:5 with HEK peptides against 171, 5,171 and 20,334 proteins, and its SEC
@@ -583,8 +586,9 @@ help; the rest are shown only:
   from 3,436 to 3,467. The gain is at proteome scale (403 to 420 crosslinks at
   5,171 proteins, 4.5% to 3.6% false); a replicate moved by up to 8 either way.
 
-These are small gains, about 1%. With `"diagnostic_scoring": false` the
-results are those of v2.1.0, with the ions found and written all the same.
+For BS3 and DSSO these are small gains, about 1%; for PhoX, 11-13%. With
+`"diagnostic_scoring": false` no ion counts in the FDR score, as before v2.1.5,
+and the ions are found and written all the same.
 
 ## Multivalent crosslinks
 
@@ -957,6 +961,22 @@ q-values in its columns.
     - the unique residue pairs at 1% went from 5,913 to 6,478, at 2.10% true FDR against 1.84%;
     - with all 20,334 proteins, from 250 to 310 (the 1:5 mix) and from 408 to 565 (its SEC fractions);
     - on the HEK293T BS3 entrapment (below), they stayed within 4 crosslinks of what they were, at the same false share.
+  - **Which CSMs count is chosen by the data** (since v2.1.6). Each search counts a crosslink's CSMs both ways:
+    - all of them;
+    - only those at 1% CSM FDR (at least one).
+
+    It counts only the CSMs at 1% when that passes at least 10% more unique crosslinks at 1%, and all of them otherwise. The log names the count it used.
+    - **Single runs:** weak extra CSMs are evidence, since decoy crosslinks seldom have two.
+    - **Many runs of one sample:** they need not be. In 21 timsTOF runs of RNA Pol II (DSSO, a shuffled twin of every protein), decoys of species seen run after run (one peptide right, a decoy partner) gathered up to 18 weak CSMs each. Counting them all, as v2.1.0 to v2.1.5 did, cut the unique crosslinks at 1% from 367 to 206; counting the CSMs at 1% gives 370.
+    - **Why not always the CSMs at 1%:** in single runs that gives back part of the gain (the 11 ribosome runs: 6,542 rather than 6,337).
+    - **Why the 10% margin:** taking the larger of two near-equal counts takes the noise of the estimate with it.
+      - On the ribosome library's replicates searched with the instrument's precursors, the CSMs at 1% passed 1-3% more. Taking them would have moved the unique crosslinks from 579 at a true FDR of 2.25% to 593 at 2.70%.
+      - On Pol II they passed 75% more.
+    - **Of 23 searches with a known answer or shuffled twins, only Pol II switched.** The others give what v2.1.5 gave:
+      - the 17 of the README benchmark;
+      - the Cas9 library (Beveridge 2020, PXD014337);
+      - two BS3 entrapment searches;
+      - two PhoX searches (a five-protein mix and a HeLa lysate).
 
   The CSM level is unchanged.
 * **Each target-decoy pair counts as one false target pair:** `TD / TT`, and

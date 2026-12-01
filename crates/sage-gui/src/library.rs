@@ -246,7 +246,15 @@ impl SavedLinker {
         // saved before diagnostic ions existed: those of the preset with the
         // same mass and stubs, if any (a saved copy of BS3 keeps BS3's ions)
         l.diagnostic_ions = match v.get("diagnostic_ions") {
-            Some(list) => serde_json::from_value(list.clone()).unwrap_or_default(),
+            Some(list) => {
+                let ions: Vec<LinkerIon> = serde_json::from_value(list.clone()).unwrap_or_default();
+                match l.preset_like() {
+                    // PhoX's and TBDSPP's ions as v2.1.5 saved them, without a
+                    // bonus: the preset's, whose IM-NH3 has had one since
+                    Some(r @ (Reagent::Phox | Reagent::Tbdspp)) if ions == without_bonus(r.linker_ions()) => r.linker_ions(),
+                    _ => ions,
+                }
+            }
             None => l.preset_like().map(Reagent::linker_ions).unwrap_or_default(),
         };
         l.diagnostic_scoring = v.get("diagnostic_scoring").and_then(Value::as_bool).unwrap_or(d.diagnostic_scoring);
@@ -265,6 +273,12 @@ impl SavedLinker {
                 }
         })
     }
+}
+
+/// The ions with every bonus 0
+fn without_bonus(mut ions: Vec<LinkerIon>) -> Vec<LinkerIon> {
+    ions.iter_mut().for_each(|i| i.bonus = 0.0);
+    ions
 }
 
 fn same_residues(a: &str, b: &str) -> bool {
@@ -1302,6 +1316,27 @@ mod test {
         let old = Library::load_from(&path);
         assert_eq!(old.crosslinkers[0].diagnostic_ions, Reagent::Dsso.linker_ions());
         assert_eq!(old.crosslinkers[1].diagnostic_ions, Reagent::Bs3.linker_ions());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// PhoX saved by v2.1.5 with its ions as they came (no bonus) gets the
+    /// preset's, with IM-NH3's bonus; edited ones stay as they were saved
+    #[test]
+    fn phox_saved_without_a_bonus_gets_the_presets() {
+        let path = temp_file("phox_bonus");
+        let mut lib = Library::load_from(&path);
+        let mut as_v215 = with(Reagent::Phox);
+        as_v215.diagnostic_ions = without_bonus(Reagent::Phox.linker_ions());
+        lib.put_linker(SavedLinker::from_crosslink("PhoX v2.1.5", &as_v215), None).unwrap();
+        let mut edited = with(Reagent::Phox);
+        edited.diagnostic_ions = without_bonus(Reagent::Phox.linker_ions());
+        edited.diagnostic_ions[0].description = "my note".into();
+        lib.put_linker(SavedLinker::from_crosslink("PhoX, edited", &edited), None).unwrap();
+        let back = Library::load_from(&path);
+        let ions = &back.crosslinkers[0].diagnostic_ions;
+        assert_eq!(*ions, Reagent::Phox.linker_ions());
+        assert!(ions.iter().any(|i| i.name == "IM-NH3" && i.bonus == 4.0), "{ions:?}");
+        assert_eq!(back.crosslinkers[1].diagnostic_ions, edited.diagnostic_ions, "edited: kept");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
