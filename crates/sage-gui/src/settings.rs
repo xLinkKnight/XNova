@@ -548,6 +548,9 @@ pub struct Crosslink {
     pub require_complete_doublets: bool,
     /// Learn each run's precursor mass error and keep matches within it
     pub precursor_window: bool,
+    /// Check each pair's retention time against a model learned from the
+    /// run's confident pairs; matches far off keep q = 1 (on by default)
+    pub retention_time: bool,
     /// The precursors each MS2 spectrum is searched at (Sage's `precursors`)
     pub precursors: PrecursorSource,
     /// `precursors` file: the lists' files or folders, one per line
@@ -600,6 +603,7 @@ impl Default for Crosslink {
             min_chain_peaks: 3,
             require_complete_doublets: false,
             precursor_window: true,
+            retention_time: true,
             precursors: PrecursorSource::Ms1,
             precursor_lists: String::new(),
             backend: Backend::Cpu,
@@ -744,6 +748,10 @@ impl Crosslink {
             json!(self.require_complete_doublets),
         );
         m.insert("precursor_window".into(), json!(self.precursor_window));
+        // only when off (on is the default; older versions do not know it)
+        if !self.retention_time {
+            m.insert("retention_time".into(), json!(false));
+        }
         // only when not Sage's default (`ms1`)
         if self.precursors != PrecursorSource::Ms1 {
             m.insert("precursors".into(), json!(self.precursors.key()));
@@ -844,6 +852,7 @@ impl Crosslink {
         c.require_complete_doublets =
             bool_or(v.get("require_complete_doublets"), c.require_complete_doublets);
         c.precursor_window = bool_or(v.get("precursor_window"), c.precursor_window);
+        c.retention_time = bool_or(v.get("retention_time"), c.retention_time);
         if let Some(p) = v.get("precursors").and_then(Value::as_str) {
             if let Some(p) = PrecursorSource::ALL.iter().find(|x| x.key() == p) {
                 c.precursors = *p;
@@ -2869,6 +2878,25 @@ P1	3	S	UNIMOD:21
         s.crosslink.reset_diagnostic();
         assert!(s.crosslink.diagnostic_ions.is_empty() && !s.crosslink.diagnostic_edited());
         assert!(s.to_json(&[])["crosslink"].get("diagnostic_ions").is_none());
+    }
+
+    /// The retention-time check is on by default and written only when off
+    #[test]
+    fn retention_time_check_round_trips() {
+        let mut s = Settings::default();
+        s.crosslink.enabled = true;
+        assert!(s.crosslink.retention_time);
+        let v = s.to_json(&[]);
+        assert!(v["crosslink"].get("retention_time").is_none());
+        let core: sage_core::crosslink::CrosslinkSettings = serde_json::from_value(v["crosslink"].clone()).unwrap();
+        assert!(core.retention_time, "sage's default");
+
+        s.crosslink.retention_time = false;
+        let v = s.to_json(&[]);
+        assert_eq!(v["crosslink"]["retention_time"], json!(false));
+        assert!(!Settings::from_json(&v).unwrap().crosslink.retention_time);
+        let core: sage_core::crosslink::CrosslinkSettings = serde_json::from_value(v["crosslink"].clone()).unwrap();
+        assert!(!core.retention_time);
     }
 
     #[test]

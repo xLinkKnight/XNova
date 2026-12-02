@@ -728,6 +728,13 @@ pub struct CrosslinkSettings {
     /// On unless set to `false`.
     #[serde(default = "default_true")]
     pub precursor_window: bool,
+    /// Check each two-peptide match's retention time against a model of the
+    /// pair's retention time learned from the run's confident pairs
+    /// ([`retention_time_check`]): a match more than
+    /// [`RT_OUTLIER_SIGMAS`] robust standard deviations off keeps its row
+    /// with q = 1. On unless set to `false`.
+    #[serde(default = "default_true")]
+    pub retention_time: bool,
     /// Search algorithm / hardware, see [`Backend`]
     #[serde(default)]
     pub backend: Backend,
@@ -824,6 +831,7 @@ impl Default for CrosslinkSettings {
             min_chain_peaks: default_chain_peaks(),
             require_complete_doublets: false,
             precursor_window: true,
+            retention_time: true,
             backend: Backend::Cpu,
             chain_survivors: default_chain_survivors(),
             linear_search: default_linear_search(),
@@ -1385,6 +1393,17 @@ pub struct CrosslinkMatch {
     /// [`rank_score`]. Set by the FDR when it ranks the pairs by it
     /// ([`PairScore::Partner`]), 0 otherwise.
     pub partner_bonus: f32,
+    /// Pairs: the residues of both peptides as the retention-time model
+    /// counts them ([`rt_composition`]); zeros for other matches
+    pub composition: [u8; RT_COUNTS],
+    /// Pairs: the retention time a model learned from the run's confident
+    /// pairs predicts for this pair from its residues
+    /// ([`retention_time_check`]), in the units of `rt`; NaN without a model
+    pub rt_predicted: f32,
+    /// Pairs: `rt` minus `rt_predicted`, in robust standard deviations of the
+    /// model's confident pairs; NaN without a model. A match more than
+    /// [`RT_OUTLIER_SIGMAS`] off keeps its row with q = 1.
+    pub rt_error: f32,
     /// The precursor's charge was not recorded: this is the best of the
     /// charges tried (`precursor_charge`). Such matches get their FDR among
     /// themselves
@@ -2482,8 +2501,13 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
             found[idx].partner_mean = p.mean;
             found[idx].partner_sd = p.sd;
             found[idx].stub_intensity = self.stub_intensity(query, &found[idx]);
+            found[idx].rt_predicted = f32::NAN;
+            found[idx].rt_error = f32::NAN;
             if let (LinkKind::Inter, Some(beta)) = (found[idx].kind, found[idx].beta) {
                 found[idx].overlap = Overlap::of(&db[found[idx].alpha].sequence, &db[beta].sequence);
+                let a = rt_composition(&db[found[idx].alpha], &db.modifications);
+                let b = rt_composition(&db[beta], &db.modifications);
+                found[idx].composition = std::array::from_fn(|k| a[k].saturating_add(b[k]));
             }
             if !self.linker_ions.is_empty() {
                 let bits = self.diagnostic_ions(query, &found[idx]);
@@ -3648,6 +3672,288 @@ pub fn precursor_windows(matches: &[CrosslinkMatch]) -> HashMap<usize, (f32, f32
             own.or(everywhere).map(|w| (file, w))
         })
         .collect()
+}
+
+/// Residues the retention-time model counts, in this order; oxidised
+/// methionine is the 21st count ([`rt_composition`])
+const RT_RESIDUES: &[u8; 20] = b"ACDEFGHIKLMNPQRSTVWY";
+
+/// Counts per pair in the retention-time model: the 20 residues and
+/// oxidised methionine
+pub const RT_COUNTS: usize = 21;
+
+/// Monoisotopic mass of oxidation (Unimod 35)
+const OXIDATION: f32 = 15.994915;
+
+/// Matches more than this many robust standard deviations from their pair's
+/// predicted retention time keep their row with q = 1
+/// ([`retention_time_check`]). Correct pairs of the ribosome library and the
+/// Cas9 library sat at a median of 0.7 and a 90th percentile of 2; 5 took
+/// 39 of 152 false crosslinks out of twelve searches' lists at 1% and 17 of
+/// 6,887 correct ones (XNova-NN-rescoring-assessment.md).
+pub const RT_OUTLIER_SIGMAS: f32 = 5.0;
+
+/// Fewest confident pairs (all runs together) to learn the retention-time
+/// model from; with fewer, no match is checked
+const RT_MIN_PAIRS: usize = 100;
+
+/// Fewest confident pairs of a run for a model of its own; a run with fewer
+/// uses the model of all runs together
+const RT_MIN_RUN_PAIRS: usize = 60;
+
+/// Ridge weight on the residue counts (not on the intercept): keeps the
+/// model defined when a residue is missing from the confident pairs
+const RT_RIDGE: f64 = 1.0;
+
+/// A peptide's residues as the retention-time model counts them: the 20
+/// residues, oxidised methionine apart from methionine; other modifications
+/// count as their residue
+pub fn rt_composition(peptide: &Peptide, mods: &Modifications) -> [u8; RT_COUNTS] {
+    let mut counts = [0u8; RT_COUNTS];
+    for (i, &residue) in peptide.sequence.iter().enumerate() {
+        let oxidised = residue == b'M'
+            && peptide.modifications.get(i).is_some_and(|&m| (mods.mass(m) - OXIDATION).abs() < 0.01);
+        if oxidised {
+            counts[RT_COUNTS - 1] = counts[RT_COUNTS - 1].saturating_add(1);
+        } else if let Some(k) = RT_RESIDUES.iter().position(|&r| r == residue) {
+            counts[k] = counts[k].saturating_add(1);
+        }
+    }
+    counts
+}
+
+/// FNV-1a, 64 bit: which half of the confident pairs a spectrum falls in for
+/// the model's cross-validation
+fn fnv1a(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in text.as_bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// The model's inputs for a match: its residue counts and 1 (the intercept)
+fn rt_features(m: &CrosslinkMatch) -> [f64; RT_COUNTS + 1] {
+    let mut x = [1.0; RT_COUNTS + 1];
+    for (k, &count) in m.composition.iter().enumerate() {
+        x[k] = count as f64;
+    }
+    x
+}
+
+/// Ridge regression of `rt` on [`rt_features`]: solves
+/// (X'X + [`RT_RIDGE`] I') b = X'y, I' leaving out the intercept
+fn rt_fit(matches: &[CrosslinkMatch], rows: &[usize]) -> [f64; RT_COUNTS + 1] {
+    const N: usize = RT_COUNTS + 1;
+    let mut a = [[0.0f64; N]; N];
+    let mut b = [0.0f64; N];
+    for &i in rows {
+        let x = rt_features(&matches[i]);
+        let y = matches[i].rt as f64;
+        for r in 0..N {
+            b[r] += x[r] * y;
+            for c in 0..N {
+                a[r][c] += x[r] * x[c];
+            }
+        }
+    }
+    for (k, row) in a.iter_mut().enumerate().take(RT_COUNTS) {
+        row[k] += RT_RIDGE;
+    }
+    // Gaussian elimination with partial pivoting
+    for col in 0..N {
+        let pivot = (col..N).max_by(|&p, &q| a[p][col].abs().total_cmp(&a[q][col].abs())).unwrap_or(col);
+        a.swap(col, pivot);
+        b.swap(col, pivot);
+        let d = a[col][col];
+        if d.abs() < 1e-12 {
+            continue;
+        }
+        for r in col + 1..N {
+            let f = a[r][col] / d;
+            if f != 0.0 {
+                for c in col..N {
+                    a[r][c] -= f * a[col][c];
+                }
+                b[r] -= f * b[col];
+            }
+        }
+    }
+    let mut coef = [0.0f64; N];
+    for r in (0..N).rev() {
+        let mut s = b[r];
+        for c in r + 1..N {
+            s -= a[r][c] * coef[c];
+        }
+        coef[r] = if a[r][r].abs() < 1e-12 { 0.0 } else { s / a[r][r] };
+    }
+    coef
+}
+
+fn rt_predict(coef: &[f64; RT_COUNTS + 1], m: &CrosslinkMatch) -> f64 {
+    rt_features(m).iter().zip(coef).map(|(x, c)| x * c).sum()
+}
+
+/// The median, as the mean of the two middle values when their number is even
+fn median(values: &mut [f64]) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    if n % 2 == 1 {
+        values[n / 2]
+    } else {
+        (values[n / 2 - 1] + values[n / 2]) / 2.0
+    }
+}
+
+/// A retention-time model fitted on some confident pairs
+struct RtFit {
+    /// fitted on all of them
+    full: [f64; RT_COUNTS + 1],
+    /// each of them predicted by the model of the other half
+    cross_validated: HashMap<usize, f64>,
+    /// robust standard deviation of the cross-validated errors
+    sigma: f64,
+    /// correlation of the cross-validated predictions with the retention times
+    r: f64,
+}
+
+/// Fit on `train` (indices of confident pairs), two halves by a hash of the
+/// spectrum id, each predicted by the model of the other
+fn rt_model(matches: &[CrosslinkMatch], train: &[usize]) -> RtFit {
+    let full = rt_fit(matches, train);
+    let halves: [Vec<usize>; 2] = [0u64, 1].map(|h| train.iter().copied().filter(|&i| fnv1a(&matches[i].spec_id) & 1 == h).collect());
+    let mut cross_validated = HashMap::with_capacity(train.len());
+    for k in 0..2 {
+        let other = &halves[1 - k];
+        let coef = if other.len() > RT_COUNTS + 1 { rt_fit(matches, other) } else { full };
+        for &i in &halves[k] {
+            cross_validated.insert(i, rt_predict(&coef, &matches[i]));
+        }
+    }
+    let mut errors: Vec<f64> = train.iter().map(|&i| matches[i].rt as f64 - cross_validated[&i]).collect();
+    let centre = median(&mut errors);
+    let mut deviations: Vec<f64> = errors.iter().map(|e| (e - centre).abs()).collect();
+    let sigma = (1.4826 * median(&mut deviations)).max(1e-3);
+    let (ys, ps): (Vec<f64>, Vec<f64>) = train.iter().map(|&i| (matches[i].rt as f64, cross_validated[&i])).unzip();
+    RtFit { full, cross_validated, sigma, r: pearson(&ys, &ps) }
+}
+
+fn pearson(x: &[f64], y: &[f64]) -> f64 {
+    let n = x.len() as f64;
+    if x.len() < 3 {
+        return f64::NAN;
+    }
+    let (mx, my) = (x.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
+    let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+    for (a, b) in x.iter().zip(y) {
+        sxy += (a - mx) * (b - my);
+        sxx += (a - mx) * (a - mx);
+        syy += (b - my) * (b - my);
+    }
+    sxy / (sxx * syy).sqrt()
+}
+
+/// What [`retention_time_check`] did
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RtCheck {
+    /// confident pairs the model was learned from (all runs)
+    pub pairs: usize,
+    /// runs, and those with enough confident pairs for a model of their own
+    pub runs: usize,
+    pub own_models: usize,
+    /// robust standard deviation of the runs' cross-validated errors (lowest,
+    /// highest), in the units of `rt`
+    pub sigma: (f64, f64),
+    /// correlation of the cross-validated predictions with the retention
+    /// times (lowest, highest over the models used)
+    pub r: (f64, f64),
+    /// target matches at 1% (both q-values) that were more than
+    /// [`RT_OUTLIER_SIGMAS`] off, and the unique crosslinks that left the
+    /// 1% list with them
+    pub outliers: usize,
+    pub unique_lost: usize,
+}
+
+/// Check each two-peptide match's retention time against a model of the
+/// pair's retention time, after the q-values are assigned.
+///
+/// * **The model** is a ridge regression of the retention time on the
+///   residues of both peptides ([`rt_composition`]), learned per run from the
+///   target pairs accepted at 1% (both q-values); a run with fewer than
+///   [`RT_MIN_RUN_PAIRS`] uses the model of all runs together. Each
+///   confident pair is predicted by the model of the other half of them
+///   (two halves by spectrum), so none is predicted by a model it trained.
+///   With fewer than [`RT_MIN_PAIRS`] confident pairs nothing is checked.
+/// * **Every two-peptide match**, targets and decoys, gets `rt_predicted` and
+///   `rt_error` (in robust standard deviations of the run's confident pairs).
+/// * **A match more than [`RT_OUTLIER_SIGMAS`] off** keeps its row with
+///   `spectrum_q` and `crosslink_q` of 1. The other matches' q-values stay as
+///   they were: removing matches from the accepted lists cannot make the
+///   estimate of their FDR optimistic.
+///
+/// Why only a check: as a score term, the retention time separated true from
+/// false pairs in the ribosome library (the most a cutoff that knows the
+/// answer keeps at a true 1% rose 5%) but made the target-decoy estimate
+/// optimistic: false pairs near the threshold fit their predicted retention
+/// time about twice as often as decoys do (they are often half right), so
+/// they lost less to it than the decoys that estimate them. As a check, on
+/// 16 searches with a known answer or shuffled twins, it took 26% of the
+/// false crosslinks out of the libraries' lists at 1% (152 -> 113) for 0.25%
+/// of the correct ones, and Pol II's one twin.
+pub fn retention_time_check(matches: &mut [CrosslinkMatch]) -> Option<RtCheck> {
+    let pairs: Vec<usize> = (0..matches.len())
+        .filter(|&i| matches!((matches[i].kind, matches[i].beta), (LinkKind::Inter, Some(_))) && matches[i].rt.is_finite())
+        .collect();
+    let train: Vec<usize> = pairs.iter().copied().filter(|&i| matches[i].accepted(0.01)).collect();
+    if train.len() < RT_MIN_PAIRS {
+        return None;
+    }
+    let mut by_run: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &i in &pairs {
+        by_run.entry(matches[i].file_id).or_default().push(i);
+    }
+    let pooled = rt_model(matches, &train);
+    let mut check = RtCheck { pairs: train.len(), runs: by_run.len(), sigma: (f64::INFINITY, 0.0), r: (f64::INFINITY, f64::NEG_INFINITY), ..Default::default() };
+    let mut runs: Vec<usize> = by_run.keys().copied().collect();
+    runs.sort_unstable();
+    let mut lost = HashSet::new();
+    let mut kept = HashSet::new();
+    for run in runs {
+        let rows = &by_run[&run];
+        let own: Vec<usize> = rows.iter().copied().filter(|&i| matches[i].accepted(0.01)).collect();
+        let fitted;
+        let model = if own.len() >= RT_MIN_RUN_PAIRS {
+            check.own_models += 1;
+            fitted = rt_model(matches, &own);
+            &fitted
+        } else {
+            &pooled
+        };
+        check.sigma = (check.sigma.0.min(model.sigma), check.sigma.1.max(model.sigma));
+        if model.r.is_finite() {
+            check.r = (check.r.0.min(model.r), check.r.1.max(model.r));
+        }
+        for &i in rows {
+            let predicted = model.cross_validated.get(&i).copied().unwrap_or_else(|| rt_predict(&model.full, &matches[i]));
+            let m = &mut matches[i];
+            m.rt_predicted = predicted as f32;
+            m.rt_error = ((m.rt as f64 - predicted) / model.sigma) as f32;
+            if m.rt_error.abs() > RT_OUTLIER_SIGMAS {
+                if m.accepted(0.01) {
+                    check.outliers += 1;
+                    lost.insert(link_key(m));
+                }
+                m.spectrum_q = 1.0;
+                m.crosslink_q = 1.0;
+            }
+        }
+    }
+    for m in matches.iter().filter(|m| m.accepted(0.01)) {
+        kept.insert(link_key(m));
+    }
+    check.unique_lost = lost.difference(&kept).count();
+    Some(check)
 }
 
 /// [`assign_q_values`] in two passes: the first learns each run's precursor
@@ -6824,6 +7130,75 @@ mod test {
         let mut plain: Vec<CrosslinkMatch> = search(15).into_iter().map(|x| CrosslinkMatch { partners: 0, ..x }).collect();
         let counts = crosslink_fdr(&mut plain);
         assert_eq!((counts.pair_score, counts.pairs, counts.pairs_other), (PairScore::Weaker, 100, 100));
+    }
+
+    /// The retention-time model counts a peptide's residues, oxidised
+    /// methionine apart; other modifications count as their residue
+    #[test]
+    fn rt_composition_of_a_peptide() {
+        let mut mods = Modifications::default();
+        let ox = mods.insert(OXIDATION, None).unwrap();
+        let cam = mods.insert(57.021465, None).unwrap();
+        let mut p = peptide("AMKCMR", "P1", Position::Internal);
+        let mut sites: Vec<Option<crate::modification::ModId>> = p.modifications.to_vec();
+        sites[3] = Some(cam);
+        sites[4] = Some(ox);
+        p.modifications = sites.into_boxed_slice();
+        let c = rt_composition(&p, &mods);
+        let at = |r: u8| c[RT_RESIDUES.iter().position(|&x| x == r).unwrap()];
+        assert_eq!((at(b'A'), at(b'M'), at(b'K'), at(b'C'), at(b'R')), (1, 1, 1, 1, 1));
+        assert_eq!(c[RT_COUNTS - 1], 1, "the oxidised methionine");
+        assert_eq!(c.iter().map(|&x| x as u32).sum::<u32>(), 6);
+    }
+
+    /// The retention-time check: a model learned from the accepted pairs
+    /// predicts every pair; a match more than RT_OUTLIER_SIGMAS off keeps its
+    /// row with q = 1, the others keep their q-values; too few confident pairs
+    /// and nothing is checked
+    #[test]
+    fn retention_time_check_sets_far_off_matches_aside() {
+        use PairClass::*;
+        // retention time follows the residues: 10 min, + 2 per A, + 5 per W
+        let rt_of = |a: u8, w: u8| 10.0 + 2.0 * a as f32 + 5.0 * w as f32;
+        let pair = |i: u32, a: u8, w: u8, rt: f32, class| {
+            let mut composition = [0u8; RT_COUNTS];
+            composition[0] = a;
+            composition[18] = w;
+            CrosslinkMatch {
+                spec_id: format!("scan={i}"),
+                composition,
+                rt,
+                spectrum_q: 0.001,
+                crosslink_q: 0.001,
+                ..csm(50.0, class, LinkKind::Inter, i, Some(i + 10_000))
+            }
+        };
+        let mut m: Vec<CrosslinkMatch> = (0..200u32)
+            .map(|i| {
+                let (a, w) = ((i % 7) as u8, (i % 5) as u8);
+                let noise = ((i * 37 % 11) as f32 - 5.0) * 0.1;
+                pair(i, a, w, rt_of(a, w) + noise, TT)
+            })
+            .collect();
+        // an accepted target and a decoy 30 min off; a loop-link is not checked
+        m.push(pair(500, 3, 2, rt_of(3, 2) + 30.0, TT));
+        m.push(CrosslinkMatch { spectrum_q: 0.5, crosslink_q: 0.5, ..pair(501, 1, 1, rt_of(1, 1) - 30.0, TD) });
+        m.push(CrosslinkMatch { rt: 999.0, spectrum_q: 0.001, crosslink_q: 0.001, ..csm(40.0, TT, LinkKind::Loop, 600, None) });
+
+        let check = retention_time_check(&mut m).expect("201 confident pairs");
+        assert_eq!((check.pairs, check.runs, check.own_models), (201, 1, 1));
+        assert_eq!((check.outliers, check.unique_lost), (1, 1));
+        // the outlier is an accepted pair too, and lowers the correlation
+        assert!(check.sigma.1 < 1.0 && check.r.0 > 0.95, "{check:?}");
+        assert!(m[200].rt_error > RT_OUTLIER_SIGMAS && (m[200].spectrum_q, m[200].crosslink_q) == (1.0, 1.0));
+        assert!(m[201].rt_error < -RT_OUTLIER_SIGMAS && m[201].spectrum_q == 1.0, "decoys alike");
+        assert!(m[..200].iter().all(|x| x.rt_error.abs() <= RT_OUTLIER_SIGMAS && x.accepted(0.01)));
+        assert!((m[0].rt_predicted - rt_of(0, 0)).abs() < 0.5);
+        assert!(m[202].accepted(0.01) && m[202].rt_error == 0.0, "the loop-link is untouched");
+
+        // fewer than RT_MIN_PAIRS confident pairs: nothing is checked
+        let mut few: Vec<CrosslinkMatch> = m[..50].iter().cloned().collect();
+        assert!(retention_time_check(&mut few).is_none());
     }
 
     /// Only each spectrum's best match takes part in the FDR: the others

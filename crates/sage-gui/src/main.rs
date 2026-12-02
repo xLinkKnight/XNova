@@ -3479,6 +3479,14 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
                 whole precursor tolerance, true ones do not, and an uncalibrated run is centred off zero. Matches \
                 outside keep their row with q = 1; the log gives each run's window. On by default.",
                 |ui| ui.checkbox(&mut xl.precursor_window, "learn it per run"));
+            row(ui, "Retention time check", "After the FDR, learn each run's retention time of a crosslinked pair from \
+                the residues of its two peptides (from the pairs accepted at 1%), and give every pair its predicted \
+                retention time and its error (rt_predicted, rt_error in crosslinks.sage.tsv). A match more than 5 \
+                robust standard deviations off keeps its row with q = 1. On the ribosome library this took a quarter \
+                of the false crosslinks out of the lists at 1% for a quarter of a percent of the correct ones. It \
+                only removes matches, so it cannot make the FDR estimate optimistic. Needs 100 confident pairs; \
+                the log says what it did. On by default.",
+                |ui| ui.checkbox(&mut xl.retention_time, "check each pair's retention time"));
             row(ui, "Precursors", "The precursors each MS2 spectrum is searched at. It keeps its best match, and the \
                 precursor column of crosslinks.sage.tsv says which one that explains (0 = the instrument's).\n\
                 • Found in the MS1 scans (the default): XNova also looks for isotope envelopes inside each \

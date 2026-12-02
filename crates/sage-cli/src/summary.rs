@@ -563,6 +563,9 @@ fn crosslinker(list: &mut List, mut xl: Map<String, Value>) {
     if let Some(v) = flag(&mut xl, "precursor_window") {
         list.item("precursor mass window", v);
     }
+    if let Some(v) = flag(&mut xl, "retention_time") {
+        list.item("retention time check", v);
+    }
     if let Some(v) = take(&mut xl, "backend") {
         let survivors = take(&mut xl, "chain_survivors").map(|s| format!(" ({} chain survivors on reflect/gpu)", num(&s)));
         list.item("backend", format!("{}{}", text(&v), survivors.unwrap_or_default()));

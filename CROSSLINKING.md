@@ -45,6 +45,7 @@ before. Two strategies are used, chosen by the reagent:
 | `diagnostic_scoring` | `true` | add the `bonus` of each diagnostic ion found to its match's FDR score (by default only IM-NH3 of DSS/BS3/DSG/BS2G, 4, and K+thiol-NH3 of DSSO/cliXlink, 3, have one) |
 | `require_complete_doublets` | `false` | cleavable only: require a doublet (two stub peaks) of *both* peptides. Default: a doublet of one peptide; the partner's mass follows from the precursor, and its stub peaks are counted in `stub_peaks` but not required (asymmetric linkers: one stub peak of the partner's own arm is) |
 | `precursor_window` | `true` | learn each run's precursor mass error from the confident matches of a first pass and accept only matches within the central 99% of it, see [FDR](#fdr-of-crosslink-searches). `false`: one pass, the whole precursor tolerance |
+| `retention_time` | `true` | after the FDR, check each two-peptide match's retention time against a model of the pair's retention time learned from the confident pairs; a match more than 5 robust standard deviations off keeps its row with q = 1, see [FDR](#fdr-of-crosslink-searches). `false`: no check |
 | `precursors` | `"ms1"` | the precursors each MS2 spectrum is searched at, see [Precursors](#precursors): `ms1` the instrument's and those XNova finds in the MS1 scans; `instrument` the instrument's only; `file` the instrument's and those of `precursor_lists` |
 | `precursor_lists` | none | `precursors` `"file"`: another program's lists (PepPre, Crux Bullseye, or a table), as files or folders |
 | `residues` | `"K"` | residues the linker reacts with (e.g. `"KST"`) |
@@ -906,6 +907,13 @@ discovered 9 unique target inter-protein crosslinks at 1% FDR
 discovered 165 unique target loop-links at 1% FDR
 ```
 
+Before them, with the retention-time check on, a line says what the check
+learned and took out:
+
+```
+retention time: each pair's predicted from its residues by a model of 4094 confident pairs (1 of 1 runs with a model of their own; robust sd 3.57 min, r 0.963); 22 target matches at 1% more than 5 sd off keep q = 1 (3 unique crosslinks fewer)
+```
+
 The CSMs are the rows of `crosslinks_FDRfiltered.sage.tsv` (and the High rows
 of `crosslinks_CSMs.csv`), the unique crosslinks the High rows of
 `crosslinks_unique.csv`; the two-peptide crosslinks (inter-protein among them),
@@ -1059,6 +1067,42 @@ q-values in its columns.
   pass assigns the q-values among the matches within centre +- 2.58 spreads
   (the central 99%). Matches outside keep their row with `spectrum_q` and
   `crosslink_q` of 1. The log gives each run's window.
+* **Retention-time check** (`retention_time`, on by default). After the
+  q-values are assigned, XNova learns how a crosslinked pair's retention time
+  follows from the residues of its two peptides, and sets aside the matches
+  that are far off.
+  - **The model:** a ridge regression of the retention time on the counts of the
+    20 residues of both peptides (oxidised methionine apart), learned per run
+    from the target pairs accepted at 1% (both q-values). A run with fewer than
+    60 of them uses the model of all runs together; with fewer than 100 in all,
+    nothing is checked. Each confident pair is predicted by a model learned from
+    the other half of them (halves by spectrum), so none is predicted by a model
+    it trained.
+  - **Every two-peptide match**, targets and decoys, gets `rt_predicted` and
+    `rt_error`: its distance from the prediction in robust standard deviations
+    of the run's confident pairs (1.4826 x the median absolute deviation).
+  - **A match more than 5 off** keeps its row with `spectrum_q` and
+    `crosslink_q` of 1. The other matches' q-values stay as they were, so the
+    check can only take matches out of the lists, never make their FDR estimate
+    optimistic. The log says how many target matches at 1% it took out, and how
+    many unique crosslinks went with them.
+  - **On data with a known answer**, at 1%:
+    - twelve searches of the ribosome library (Matzinger 2022) and the Cas9
+      library (Beveridge 2020): 39 of 152 false crosslinks went (26%), and 17 of
+      6,887 correct ones (0.25%); for example 757 crosslinks at 2.38% true FDR ->
+      748 at 1.34% (SEC fractions, 171 proteins);
+    - RNA Pol II (21 timsTOF runs, shuffled twins): 370 -> 369, and its one twin
+      crosslink went;
+    - the HEK293T BS3 entrapment and two PhoX searches (shuffled twins): 3-4
+      fewer, their share of entrapment or twin crosslinks unchanged.
+  - **Why only a check:** as a term of the rank score, the retention time also
+    separated true from false pairs (the most a cutoff that knows the answer
+    keeps at a true 1% rose 5%), but it made the target-decoy estimate
+    optimistic: false pairs near the threshold fit their predicted retention time
+    about twice as often as decoys do, being often half right, so they lost less
+    to it than the decoys that estimate them. One library search went from 1.7%
+    to 3.3% truly false at 1%.
+  - Loop-links and multivalent species are not checked.
 
 ## CSM report
 
@@ -1190,6 +1234,17 @@ partners of `peptide_a`, the better-supported peptide (`score_a` >= `score_b`).
 
 They are empty for loop-links and multivalent species, and `stub_intensity` for
 non-cleavable linkers.
+
+**Retention time.** For two-peptide matches, when the retention-time check ran
+(see [FDR](#fdr-of-crosslink-searches)):
+
+* `rt_predicted`: the retention time the run's model predicts for the pair from
+  the residues of both peptides, in the units of `rt`.
+* `rt_error`: `rt` minus `rt_predicted`, in robust standard deviations of the
+  run's confident pairs. Beyond +-5 the match keeps its row with q = 1.
+
+Both are empty for loop-links and multivalent species, and when the check was
+off or had too few confident pairs to learn from.
 
 `overlap` compares a pair's two sequences, with I and L alike and modifications
 set aside: `identical` for one sequence twice (such pairs have an FDR group of

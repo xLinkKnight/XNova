@@ -10,7 +10,8 @@ use crate::telemetry;
 use log::info;
 use rayon::prelude::*;
 use sage_core::crosslink::{
-    assign_q_values_in_window, crosslink_fdr, link_key, CrosslinkMatch, CrosslinkScorer, CrosslinkSettings, CsmSupport, PairScore,
+    assign_q_values_in_window, crosslink_fdr, link_key, retention_time_check, CrosslinkMatch, CrosslinkScorer, CrosslinkSettings,
+    CsmSupport, PairScore, RT_OUTLIER_SIGMAS,
     LinkKind, Overlap, PairClass,
 };
 use sage_core::crosslink_quant::{quantify_lfq, CrosslinkLfq};
@@ -739,6 +740,32 @@ impl Runner {
                 counts.pairs, counts.pairs_other
             ),
         }
+        // each pair's retention time against a model learned from the confident pairs
+        if settings.retention_time {
+            match retention_time_check(&mut matches) {
+                Some(rt) => {
+                    let span = |(lo, hi): (f64, f64), digits: usize| {
+                        if (hi - lo).abs() < 0.5 * 10f64.powi(-(digits as i32)) {
+                            format!("{lo:.digits$}")
+                        } else {
+                            format!("{lo:.digits$}-{hi:.digits$}")
+                        }
+                    };
+                    info!(
+                        "retention time: each pair's predicted from its residues by a model of {} confident pairs ({} of {} runs with a model of their own; robust sd {} min, r {}); {} target matches at 1% more than {} sd off keep q = 1 ({} unique crosslinks fewer)",
+                        rt.pairs,
+                        rt.own_models,
+                        rt.runs,
+                        span(rt.sigma, 2),
+                        span(rt.r, 3),
+                        rt.outliers,
+                        RT_OUTLIER_SIGMAS,
+                        rt.unique_lost
+                    )
+                }
+                None => info!("retention time: too few confident pairs to learn it from; not checked"),
+            }
+        }
         matches.sort_by(|a, b| b.hyperscore.total_cmp(&a.hyperscore));
         log_fdr_groups(&matches);
         // counted as the result files hold them (both q-values at 1%), so the
@@ -1078,6 +1105,8 @@ impl Runner {
             "partner_sd",
             "stub_intensity",
             "partner_bonus",
+            "rt_predicted",
+            "rt_error",
         ]
         .into_iter()
         .map(String::from)
@@ -1171,6 +1200,8 @@ impl Runner {
                 number_or_empty(m.partner_sd),
                 number_or_empty(m.stub_intensity),
                 m.partner_bonus.to_string(),
+                number_or_empty(m.rt_predicted),
+                number_or_empty(m.rt_error),
             ];
             record.extend(absolute_positions(ctx, m, letters.len()));
             if silac {
