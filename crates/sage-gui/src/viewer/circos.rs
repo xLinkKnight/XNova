@@ -16,7 +16,7 @@ use super::figure;
 use super::mobiligram::Class;
 use super::model::{parse_species, Kind, Match, Results};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
@@ -418,9 +418,6 @@ pub struct CircosStyle {
     pub loops: bool,
     /// Each link of a multivalent species
     pub multivalent: bool,
-    /// A peptide found in several proteins (or places) linked in each of
-    /// them; otherwise only in its first
-    pub all_places: bool,
 
     // the proteins
     /// Accessions in drawing order (clockwise); proteins not listed follow,
@@ -520,7 +517,6 @@ impl Default for CircosStyle {
             intra: true,
             loops: true,
             multivalent: true,
-            all_places: false,
             order: Vec::new(),
             hidden: Vec::new(),
             labels: BTreeMap::new(),
@@ -605,7 +601,6 @@ impl Preset {
             s.intra = base.intra;
             s.loops = base.loops;
             s.multivalent = base.multivalent;
-            s.all_places = base.all_places;
             s.order = base.order.clone();
             s.hidden = base.hidden.clone();
             s.labels = base.labels.clone();
@@ -643,11 +638,11 @@ impl Preset {
 impl CircosStyle {
     /// The parts that decide which crosslinks and proteins are in the plot
     /// (the data is rebuilt only when they change)
-    pub fn selection(&self) -> (f32, u32, [bool; 5], Vec<String>, String, bool, String) {
+    pub fn selection(&self) -> (f32, u32, [bool; 4], Vec<String>, String, bool, String) {
         (
             self.max_q,
             self.min_csms,
-            [self.inter, self.intra, self.loops, self.multivalent, self.all_places],
+            [self.inter, self.intra, self.loops, self.multivalent],
             self.hidden.clone(),
             self.annotations.clone(),
             self.coverage,
@@ -785,17 +780,40 @@ pub struct Segment {
 }
 
 /// A crosslink between two residues (1-based positions in their proteins),
-/// with every CSM of it at the style's q-value
+/// with every CSM of it at the style's q-value. The two ends can be the same
+/// residue: two copies of a protein linked there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Link {
     pub a: (String, usize),
     pub b: (String, usize),
+    /// The kind it is drawn as: of the kinds of match that saw the two
+    /// residues, two peptides first, then loop-link, then multivalent
     pub class: Class,
+    /// Its CSMs, each spectrum once (`spectra.len()`)
     pub csms: u32,
+    /// The matches that saw it, as indices into the results' matches: one
+    /// per spectrum
+    pub spectra: Vec<u32>,
+    /// Every CSM of it has a peptide found in more than one protein (the
+    /// isoforms of an entry are one) or twice in one: placed where the other
+    /// evidence points, and drawn dashed
+    pub shared: bool,
     /// Lowest crosslink q-value of its CSMs
     pub q: f32,
     /// Highest hyperscore of its CSMs
     pub score: f64,
+}
+
+impl Link {
+    /// One residue linked to itself: two copies of the protein
+    pub fn same_residue(&self) -> bool {
+        self.a == self.b
+    }
+}
+
+/// The spectra of some links, each once
+pub fn spectra_of<'a>(links: impl IntoIterator<Item = &'a Link>) -> usize {
+    links.into_iter().flat_map(|l| l.spectra.iter()).collect::<std::collections::HashSet<_>>().len()
 }
 
 /// A region of an annotation file
@@ -838,9 +856,10 @@ fn bare(peptide: &str) -> String {
     out
 }
 
-/// Where a peptide sits: `(accession, 0-based start)` in the proteins Sage
-/// listed for it (else any FASTA protein holding it); only the first unless `all`
-fn places(results: &Results, sequence: &str, listed: Option<&String>, all: bool) -> Vec<(String, usize)> {
+/// Every place a peptide sits: `(accession, 0-based start)` in the target
+/// proteins Sage listed for it (else any FASTA protein holding it), in Sage's
+/// order and, within a protein, from its start
+fn places(results: &Results, sequence: &str, listed: Option<&String>) -> Vec<(String, usize)> {
     let mut accessions: Vec<String> = listed
         .map(|l| l.split(';').map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect())
         .unwrap_or_default();
@@ -856,12 +875,135 @@ fn places(results: &Results, sequence: &str, listed: Option<&String>, all: bool)
         let Some(protein) = results.protein(&accession) else { continue };
         for (start, _) in protein.sequence.match_indices(sequence) {
             out.push((accession.clone(), start));
-            if !all {
-                return out;
-            }
         }
     }
     out
+}
+
+/// A protein's entry: its accession without an isoform's number (UniProt's
+/// `sp|P14618-2|KPYM_HUMAN` → `P14618`)
+fn entry(accession: &str) -> &str {
+    let id = accession.split('|').nth(1).unwrap_or(accession);
+    match id.rsplit_once('-') {
+        Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => id,
+    }
+}
+
+/// Places of a peptide in more than one entry (the isoforms of one are one
+/// protein), or twice in one protein: where it is drawn is a choice
+fn ambiguous(places: &[(String, usize)]) -> bool {
+    let mut accessions: Vec<&str> = places.iter().map(|(a, _)| a.as_str()).collect();
+    let found = accessions.len();
+    // the places come protein by protein
+    accessions.dedup();
+    accessions.len() < found || accessions.iter().map(|a| entry(a)).collect::<HashSet<_>>().len() > 1
+}
+
+/// An isoform's accession (UniProt's `P14618-2`): the canonical entry goes
+/// first when the evidence is even
+fn isoform(accession: &str) -> bool {
+    entry(accession) != accession.split('|').nth(1).unwrap_or(accession)
+}
+
+/// Where a peptide found in several proteins (or places in one) is drawn:
+/// once, in the protein the search's other evidence points to. The evidence
+/// is the distinct peptides accepted at the plot's q-value (both ends of
+/// every crosslink match, and the linear search's peptides): first those
+/// found in that protein and no other, then all found in it. Even evidence
+/// goes to a canonical entry over an isoform, then to Sage's order; a hidden
+/// protein comes last.
+struct Placement<'a> {
+    results: &'a Results,
+    hidden: &'a [String],
+    /// accession → (peptides found in it and no other protein, peptides found in it)
+    support: HashMap<String, (u32, u32)>,
+}
+
+impl<'a> Placement<'a> {
+    fn new(results: &'a Results, style: &'a CircosStyle) -> Self {
+        let mut found: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut add = |sequence: String, listed: Option<&String>| {
+            let proteins = found.entry(sequence).or_default();
+            for accession in listed.into_iter().flat_map(|l| l.split(';')).map(str::trim) {
+                if !accession.is_empty() && !accession.starts_with(results.decoy_tag()) && results.protein(accession).is_some() {
+                    proteins.insert(accession.to_string());
+                }
+            }
+        };
+        for m in results.matches.iter().filter(|m| m.rank <= 1 && m.accepted(style.max_q)) {
+            if m.kind == Kind::Linear {
+                add(bare(&m.peptide), m.protein_lists.first());
+            }
+            for ((pa, la, _), (pb, lb, _)) in ends_of(m) {
+                add(pa, la.as_ref());
+                add(pb, lb.as_ref());
+            }
+        }
+        let mut support: HashMap<String, (u32, u32)> = HashMap::new();
+        for proteins in found.values() {
+            for accession in proteins {
+                let s = support.entry(accession.clone()).or_default();
+                s.0 += u32::from(proteins.len() == 1);
+                s.1 += 1;
+            }
+        }
+        Placement { results, hidden: &style.hidden, support }
+    }
+
+    /// Every place of a peptide, and whether it is shared: found in more
+    /// than one entry (the isoforms of one are one protein) or twice in one
+    /// protein
+    fn candidates(&self, sequence: &str, listed: Option<&String>) -> (Vec<(String, usize)>, bool) {
+        let all = places(self.results, sequence, listed);
+        let shared = ambiguous(&all);
+        (all, shared)
+    }
+
+    /// The place the evidence points to, of `all` (in Sage's order)
+    fn best(&self, all: &[(String, usize)]) -> Option<(String, usize)> {
+        let (_, best) = all.iter().enumerate().min_by_key(|(i, (accession, _))| {
+            let (only, any) = self.support.get(accession).copied().unwrap_or_default();
+            (self.hidden.contains(accession), std::cmp::Reverse(only), std::cmp::Reverse(any), isoform(accession), *i)
+        })?;
+        Some(best.clone())
+    }
+
+    /// Where the two ends of a link are drawn, and whether each is shared.
+    /// `together` (two peptides Sage found in one protein, `intra_protein`,
+    /// and loop-links): in one protein holding both, as the reports count
+    /// them; otherwise each where its own evidence points.
+    #[allow(clippy::type_complexity)]
+    fn place_pair(
+        &self,
+        (sa, la): (&str, Option<&String>),
+        (sb, lb): (&str, Option<&String>),
+        together: bool,
+    ) -> Option<(((String, usize), bool), ((String, usize), bool))> {
+        let (all_a, shared_a) = self.candidates(sa, la);
+        let (all_b, shared_b) = self.candidates(sb, lb);
+        if together {
+            let in_both: Vec<(String, usize)> =
+                all_a.iter().filter(|(accession, _)| all_b.iter().any(|(other, _)| other == accession)).cloned().collect();
+            if let Some(a) = self.best(&in_both) {
+                let b = all_b.iter().find(|(accession, _)| *accession == a.0)?.clone();
+                // shared only if the proteins holding both are more than one
+                let shared = ambiguous(&in_both);
+                return Some(((a, shared), (b, shared)));
+            }
+        }
+        Some(((self.best(&all_a)?, shared_a), (self.best(&all_b)?, shared_b)))
+    }
+}
+
+/// The kind a pair of residues seen by several kinds of match is drawn as:
+/// two peptides, then loop-link, then multivalent
+fn precedence(class: Class) -> u8 {
+    match class {
+        Class::InterProtein | Class::IntraProtein => 0,
+        Class::Loop => 1,
+        _ => 2,
+    }
 }
 
 /// A protein's default label: gene, else entry name (`RPB1_YEAST`), else accession
@@ -902,12 +1044,13 @@ fn ends_of(m: &Match) -> Vec<((String, Option<String>, usize), (String, Option<S
     }
 }
 
-/// The plot's data from a loaded results folder
+/// The plot's data from a loaded results folder: one link per pair of
+/// residues, whichever kinds of match saw it, with each spectrum once
 pub fn build(results: &Results, style: &CircosStyle) -> CircosData {
-    let mut merged: BTreeMap<((String, usize), (String, usize), u8), Link> = BTreeMap::new();
-    let class_rank = |c: Class| c as u8;
-    for m in &results.matches {
-        if !m.target || m.rank > 1 || m.spectrum_q > style.max_q || m.q > style.max_q {
+    let placement = Placement::new(results, style);
+    let mut merged: BTreeMap<((String, usize), (String, usize)), Link> = BTreeMap::new();
+    for (index, m) in results.matches.iter().enumerate() {
+        if m.rank > 1 || !m.accepted(style.max_q) {
             continue;
         }
         let wanted = match m.kind {
@@ -919,45 +1062,61 @@ pub fn build(results: &Results, style: &CircosStyle) -> CircosData {
         if !wanted {
             continue;
         }
+        // two peptides Sage found in one protein, and loop-links: in one protein
+        let together = match m.kind {
+            Kind::Crosslink => m.intra_protein,
+            Kind::Loop => true,
+            Kind::Multi | Kind::Linear => false,
+        };
         for ((pa, la, ra), (pb, lb, rb)) in ends_of(m) {
-            let here = places(results, &pa, la.as_ref(), style.all_places);
-            let there = places(results, &pb, lb.as_ref(), style.all_places);
-            for (acc_a, start_a) in &here {
-                for (acc_b, start_b) in &there {
-                    let a = (acc_a.clone(), start_a + ra + 1);
-                    let b = (acc_b.clone(), start_b + rb + 1);
-                    let class = match m.kind {
-                        Kind::Multi => Class::Multivalent,
-                        Kind::Loop => Class::Loop,
-                        _ if acc_a == acc_b => Class::IntraProtein,
-                        _ => Class::InterProtein,
-                    };
-                    let shown = match class {
-                        Class::InterProtein => style.inter,
-                        Class::IntraProtein => style.intra,
-                        _ => true,
-                    };
-                    if !shown || (a == b && class != Class::Multivalent) {
-                        continue;
-                    }
-                    let (a, b) = if a <= b { (a, b) } else { (b, a) };
-                    let link = merged.entry((a.clone(), b.clone(), class_rank(class))).or_insert(Link {
-                        a,
-                        b,
-                        class,
-                        csms: 0,
-                        q: f32::MAX,
-                        score: f64::MIN,
-                    });
-                    link.csms += 1;
-                    link.q = link.q.min(m.q);
-                    link.score = link.score.max(m.score);
-                }
+            let Some((((acc_a, start_a), shared_a), ((acc_b, start_b), shared_b))) =
+                placement.place_pair((&pa, la.as_ref()), (&pb, lb.as_ref()), together)
+            else {
+                continue;
+            };
+            let class = match m.kind {
+                Kind::Multi => Class::Multivalent,
+                Kind::Loop => Class::Loop,
+                _ if acc_a == acc_b => Class::IntraProtein,
+                _ => Class::InterProtein,
+            };
+            let shown = match class {
+                Class::InterProtein => style.inter,
+                Class::IntraProtein => style.intra,
+                _ => true,
+            };
+            if !shown {
+                continue;
             }
+            let (a, b) = ((acc_a, start_a + ra + 1), (acc_b, start_b + rb + 1));
+            let (a, b) = if a <= b { (a, b) } else { (b, a) };
+            let link = merged.entry((a.clone(), b.clone())).or_insert(Link {
+                a,
+                b,
+                class,
+                csms: 0,
+                spectra: Vec::new(),
+                shared: true,
+                q: f32::MAX,
+                score: f64::MIN,
+            });
+            if precedence(class) < precedence(link.class) {
+                link.class = class;
+            }
+            link.spectra.push(index as u32);
+            link.shared &= shared_a || shared_b;
+            link.q = link.q.min(m.q);
+            link.score = link.score.max(m.score);
         }
     }
     let links: Vec<Link> = merged
         .into_values()
+        .map(|mut l| {
+            // matches come in order, so a match seen twice here is seen twice in a row
+            l.spectra.dedup();
+            l.csms = l.spectra.len() as u32;
+            l
+        })
         .filter(|l| l.csms >= style.min_csms)
         .filter(|l| !style.hidden.contains(&l.a.0) && !style.hidden.contains(&l.b.0))
         .collect();
@@ -986,9 +1145,9 @@ pub fn build(results: &Results, style: &CircosStyle) -> CircosData {
     let mut coverage: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
     if style.coverage {
         let shown: std::collections::HashSet<&str> = proteins.iter().map(|p| p.accession.as_str()).collect();
-        for m in results.matches.iter().filter(|m| m.kind == Kind::Linear && m.target && m.q <= style.max_q && m.spectrum_q <= style.max_q) {
+        for m in results.matches.iter().filter(|m| m.kind == Kind::Linear && m.accepted(style.max_q)) {
             let sequence = bare(&m.peptide);
-            for (accession, start) in places(results, &sequence, m.protein_lists.first(), true) {
+            for (accession, start) in places(results, &sequence, m.protein_lists.first()) {
                 if shown.contains(accession.as_str()) {
                     coverage.entry(accession).or_default().push((start + 1, start + sequence.len()));
                 }
@@ -1209,7 +1368,7 @@ pub fn svg(data: &CircosData, style: &CircosStyle) -> String {
         let em = legend_size * char_width(&style.legend_text);
         let widest = legend_rows
             .iter()
-            .map(|(_, text)| legend_size * 2.2 + em * text.chars().count() as f64)
+            .map(|(_, text, _)| legend_size * 2.2 + em * text.chars().count() as f64)
             .fold(em * legend_summary.chars().count() as f64, f64::max);
         let height = legend_size * 1.1 + legend_line * legend_rows.len() as f64;
         let margin = s * 0.03;
@@ -1370,18 +1529,18 @@ pub fn svg(data: &CircosData, style: &CircosStyle) -> String {
         r = ra - pad * 2.0;
     }
     if style.sites && !shown_links.is_empty() {
-        let mut per_site: HashMap<(&str, usize), u32> = HashMap::new();
+        // each spectrum once per residue
+        let mut per_site: HashMap<(&str, usize), HashSet<u32>> = HashMap::new();
         for l in &shown_links {
             for (acc, pos) in [&l.a, &l.b] {
-                *per_site.entry((acc.as_str(), *pos)).or_default() += l.csms;
+                per_site.entry((acc.as_str(), *pos)).or_default().extend(l.spectra.iter().copied());
             }
         }
-        let most = per_site.values().copied().max().unwrap_or(1).max(1) as f64;
+        let sites: BTreeMap<(&str, usize), usize> = per_site.into_iter().map(|(site, spectra)| (site, spectra.len())).collect();
+        let most = sites.values().copied().max().unwrap_or(1).max(1) as f64;
         let colors: HashMap<&str, &str> = proteins.iter().map(|(p, _, c)| (p.accession.as_str(), c.as_str())).collect();
         let (ra, rb) = (r - track, r);
         let width = (per * 0.9).max(0.25);
-        let mut sites: Vec<_> = per_site.into_iter().collect();
-        sites.sort();
         for ((acc, pos), csms) in sites {
             let a = at(acc, pos).unwrap_or_default();
             let h = (ra + (rb - ra) * (csms as f64 / most).sqrt()).max(ra + pad * 0.5);
@@ -1424,17 +1583,27 @@ pub fn svg(data: &CircosData, style: &CircosStyle) -> String {
     for &(l, highlight) in &drawn {
         let (Some(a), Some(b)) = (at(&l.a.0, l.a.1), at(&l.b.0, l.b.1)) else { continue };
         let (x0, y0) = xy(a, rl);
-        let (x1, y1) = xy(b, rl);
-        // the control point on the bisector of the shorter arc; close ends bend less
-        let mut d = (b - a).rem_euclid(360.0);
-        let mut mid = a + d / 2.0;
-        if d > 180.0 {
-            d = 360.0 - d;
-            mid += 180.0;
-        }
-        let bend = style.bezier_radius.clamp(0.0, 1.0);
-        let rc = rl * (bend + (1.0 - bend) * (1.0 - d / 180.0).powi(2));
-        let (qx, qy) = xy(mid, rc);
+        let path = if l.same_residue() {
+            // two copies of a protein linked at one residue: a loop into the circle
+            let depth = rl * 0.07;
+            let spread = (depth * 0.6 / rl).to_degrees();
+            let (c0x, c0y) = xy(a - spread, rl - depth * 1.33);
+            let (c1x, c1y) = xy(a + spread, rl - depth * 1.33);
+            format!("M{x0:.2},{y0:.2} C{c0x:.2},{c0y:.2} {c1x:.2},{c1y:.2} {x0:.2},{y0:.2}")
+        } else {
+            let (x1, y1) = xy(b, rl);
+            // the control point on the bisector of the shorter arc; close ends bend less
+            let mut d = (b - a).rem_euclid(360.0);
+            let mut mid = a + d / 2.0;
+            if d > 180.0 {
+                d = 360.0 - d;
+                mid += 180.0;
+            }
+            let bend = style.bezier_radius.clamp(0.0, 1.0);
+            let rc = rl * (bend + (1.0 - bend) * (1.0 - d / 180.0).powi(2));
+            let (qx, qy) = xy(mid, rc);
+            format!("M{x0:.2},{y0:.2} Q{qx:.2},{qy:.2} {x1:.2},{y1:.2}")
+        };
         let mut width = if style.width_by_csms { base_width * (1.0 + (l.csms as f64).log2() * 0.6) } else { base_width };
         let (color, faint) = match highlight {
             Some(i) => {
@@ -1444,10 +1613,7 @@ pub fn svg(data: &CircosData, style: &CircosStyle) -> String {
             None if dim => (style.dim_color.clone(), format!(r#" stroke-opacity="{:.2}""#, opacity * 0.6)),
             None => (color_of(l), String::new()),
         };
-        let _ = write!(
-            out,
-            r#"<path d="M{x0:.2},{y0:.2} Q{qx:.2},{qy:.2} {x1:.2},{y1:.2}" stroke="{color}" stroke-width="{width:.2}"{faint}/>"#
-        );
+        let _ = write!(out, r#"<path d="{path}" stroke="{color}" stroke-width="{width:.2}"{faint}{}/>"#, dashes(l.shared, width));
     }
     out.push_str("</g>");
 
@@ -1455,15 +1621,28 @@ pub fn svg(data: &CircosData, style: &CircosStyle) -> String {
     if let Some([x0, y0, _, _]) = legend_box {
         let _ = write!(out, r#"<g {} fill="{ink}">"#, style.legend_text.attrs(&font));
         let mut y = y0 + legend_size * 0.85;
-        for (color, text) in &legend_rows {
-            let _ = write!(
-                out,
-                r#"<line x1="{x0:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{color}" stroke-width="{:.1}" stroke-linecap="round"/>"#,
-                y - legend_size * 0.35,
-                x0 + legend_size * 1.6,
-                y - legend_size * 0.35,
-                pt(1.6)
-            );
+        for (color, text, stroke) in &legend_rows {
+            let color = if color.is_empty() { ink } else { color.as_str() };
+            let (middle, width) = (y - legend_size * 0.35, pt(1.6));
+            if *stroke == Stroke::Loop {
+                // the loop of a residue linked to itself, as at the top of the circle
+                let (x, top, h) = (x0 + legend_size * 0.8, middle - legend_size * 0.45, legend_size * 0.75);
+                let _ = write!(
+                    out,
+                    r#"<path d="M{x:.1},{top:.1} C{:.1},{:.1} {:.1},{:.1} {x:.1},{top:.1}" fill="none" stroke="{color}" stroke-width="{width:.1}"/>"#,
+                    x - h * 0.6,
+                    top + h * 1.33,
+                    x + h * 0.6,
+                    top + h * 1.33
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    r#"<line x1="{x0:.1}" y1="{middle:.1}" x2="{:.1}" y2="{middle:.1}" stroke="{color}" stroke-width="{width:.1}" stroke-linecap="round"{}/>"#,
+                    x0 + legend_size * 1.6,
+                    dashes(*stroke == Stroke::Dashed, width)
+                );
+            }
             let _ = write!(out, r#"<text x="{:.1}" y="{y:.1}">{}</text>"#, x0 + legend_size * 2.2, esc(text));
             y += legend_line;
         }
@@ -1474,59 +1653,87 @@ pub fn svg(data: &CircosData, style: &CircosStyle) -> String {
     out
 }
 
-/// The legend: a colour and a text per row (the highlights, then the other
-/// crosslinks), and the summary line under them
+/// How a legend row draws its sample
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stroke {
+    Solid,
+    /// Links of peptides found in several proteins
+    Dashed,
+    /// A residue linked to itself
+    Loop,
+}
+
+/// A shared link's dashes, from its width (round caps lengthen each dash
+/// by the width, so the gaps leave room for them)
+fn dashes(shared: bool, width: f64) -> String {
+    if shared {
+        format!(r#" stroke-dasharray="{:.2} {:.2}""#, (width * 2.0).max(1.5), width * 2.0 + 2.0)
+    } else {
+        String::new()
+    }
+}
+
+/// The legend: a colour, text and sample per row (the highlights, the other
+/// crosslinks, then the shapes: a residue linked to itself, shared
+/// peptides; an empty colour is the ink), and the summary line under them:
+/// the crosslinks drawn and their CSMs, each spectrum once
 fn legend_rows(
     data: &CircosData,
     style: &CircosStyle,
     all: &[&Link],
     (score_lo, score_hi): (f64, f64),
     most_csms: u32,
-) -> (Vec<(String, String)>, String) {
-    let mut rows: Vec<(String, String)> = Vec::new();
+) -> (Vec<(String, String, Stroke)>, String) {
+    let mut rows: Vec<(String, String, Stroke)> = Vec::new();
     let marks: Vec<Option<usize>> = all.iter().map(|l| highlight_of(style, l)).collect();
     for (i, h) in style.highlights.iter().enumerate() {
         let count = marks.iter().filter(|m| **m == Some(i)).count();
         if count > 0 {
-            rows.push((h.color.clone(), format!("{} ({count})", h.text(data, style))));
+            rows.push((h.color.clone(), format!("{} ({count})", h.text(data, style)), Stroke::Solid));
         }
     }
     let links: Vec<&Link> = all.iter().zip(&marks).filter(|(_, m)| m.is_none()).map(|(l, _)| *l).collect();
     if style.dim_others && marks.iter().any(Option::is_some) {
         if !links.is_empty() {
-            rows.push((style.dim_color.clone(), format!("other crosslinks ({})", links.len())));
+            rows.push((style.dim_color.clone(), format!("other crosslinks ({})", links.len()), Stroke::Solid));
         }
-        let csms: u32 = all.iter().map(|l| l.csms).sum();
-        return (rows, format!("{} crosslinks, {csms} CSMs, q ≤ {}", all.len(), style.max_q));
-    }
-    match style.color_by {
-        _ if links.is_empty() => {}
-        ColorBy::Class => {
-            for (class, color, name) in [
-                (Class::InterProtein, &style.inter_color, "between proteins"),
-                (Class::IntraProtein, &style.intra_color, "within a protein"),
-                (Class::Loop, &style.loop_color, "loop-links"),
-                (Class::Multivalent, &style.multi_color, "multivalent"),
-            ] {
-                let count = links.iter().filter(|l| l.class == class).count();
-                if count > 0 {
-                    rows.push((color.clone(), format!("{name} ({count})")));
+    } else {
+        match style.color_by {
+            _ if links.is_empty() => {}
+            ColorBy::Class => {
+                for (class, color, name) in [
+                    (Class::InterProtein, &style.inter_color, "between proteins"),
+                    (Class::IntraProtein, &style.intra_color, "within a protein"),
+                    (Class::Loop, &style.loop_color, "loop-links"),
+                    (Class::Multivalent, &style.multi_color, "multivalent"),
+                ] {
+                    let count = links.iter().filter(|l| l.class == class).count();
+                    if count > 0 {
+                        rows.push((color.clone(), format!("{name} ({count})"), Stroke::Solid));
+                    }
                 }
             }
-        }
-        ColorBy::Single | ColorBy::Protein => {}
-        gradient => {
-            let (lo, hi) = match gradient {
-                ColorBy::Score => (format!("{score_lo:.1}"), format!("{score_hi:.1}")),
-                ColorBy::QValue => (format!("{}", style.max_q), "0".into()),
-                _ => ("1".into(), most_csms.to_string()),
-            };
-            rows.push((style.low_color.clone(), format!("{}: {lo}", gradient.label())));
-            rows.push((style.high_color.clone(), format!("{}: {hi}", gradient.label())));
+            ColorBy::Single | ColorBy::Protein => {}
+            gradient => {
+                let (lo, hi) = match gradient {
+                    ColorBy::Score => (format!("{score_lo:.1}"), format!("{score_hi:.1}")),
+                    ColorBy::QValue => (format!("{}", style.max_q), "0".into()),
+                    _ => ("1".into(), most_csms.to_string()),
+                };
+                rows.push((style.low_color.clone(), format!("{}: {lo}", gradient.label()), Stroke::Solid));
+                rows.push((style.high_color.clone(), format!("{}: {hi}", gradient.label()), Stroke::Solid));
+            }
         }
     }
-    let csms: u32 = all.iter().map(|l| l.csms).sum();
-    (rows, format!("{} crosslinks, {csms} CSMs, q ≤ {}", all.len(), style.max_q))
+    let same = all.iter().filter(|l| l.same_residue()).count();
+    if same > 0 {
+        rows.push((String::new(), format!("two copies, same residue ({same})"), Stroke::Loop));
+    }
+    let shared = all.iter().filter(|l| l.shared).count();
+    if shared > 0 {
+        rows.push((String::new(), format!("peptide in several proteins ({shared})"), Stroke::Dashed));
+    }
+    (rows, format!("{} crosslinks, {} CSMs, q ≤ {}", all.len(), spectra_of(all.iter().copied()), style.max_q))
 }
 
 /// A character's average width in a style, in ems (to lay text out)
@@ -1642,25 +1849,28 @@ pub fn write_circos_files(data: &CircosData, style: &CircosStyle, dir: &Path) ->
             thickness = ((thickness as f64) * style.highlight_width.clamp(0.2, 10.0)).round().max(1.0) as u32;
             z = ",z=10";
         }
+        // shapes Circos does not draw: XNova's dashes and loops
+        let shapes = format!("{}{}", if l.shared { ",shared=1" } else { "" }, if l.same_residue() { ",same_residue=1" } else { "" });
         let _ = writeln!(
             links,
-            "{a} {} {} {b} {} {} color={color},thickness={thickness}{z},csms={},q={},score={:.2}",
+            "{a} {} {} {b} {} {} color={color},thickness={thickness}{z},csms={},q={},score={:.2}{shapes}",
             l.a.1, l.a.1, l.b.1, l.b.1, l.csms, l.q, l.score
         );
     }
     put("links.txt", links)?;
 
-    let mut sites: BTreeMap<(String, usize), u32> = BTreeMap::new();
+    // each spectrum once per residue
+    let mut sites: BTreeMap<(String, usize), HashSet<u32>> = BTreeMap::new();
     for l in &data.links {
         for (acc, pos) in [&l.a, &l.b] {
             if let Some(id) = ids.get(acc.as_str()) {
-                *sites.entry((id.clone(), *pos)).or_default() += l.csms;
+                sites.entry((id.clone(), *pos)).or_default().extend(l.spectra.iter().copied());
             }
         }
     }
     let mut text = String::from("# crosslinked residues: protein start end CSMs\n");
-    for ((id, pos), csms) in &sites {
-        let _ = writeln!(text, "{id} {} {pos} {csms}", pos - 1);
+    for ((id, pos), spectra) in &sites {
+        let _ = writeln!(text, "{id} {} {pos} {}", pos - 1, spectra.len());
     }
     put("sites.txt", text)?;
 
@@ -1879,7 +2089,9 @@ background* = {background}
          then run, in this folder:\n\n    circos -conf circos.conf\n\n\
          It writes circos.png and circos.svg. Every file is plain text, so the configuration can be edited freely:\n\
          karyotype.txt (one 'chromosome' per protein, in residues), links.txt (one crosslink per line, with its CSMs,\n\
-         q-value and score), sites.txt (CSMs per crosslinked residue), reactive.txt (the linker's reactive residues),\n\
+         q-value and score; shared=1: a peptide found in several proteins, placed where the other evidence points,\n\
+         dashed by XNova; same_residue=1: two copies of a protein linked at one residue, a loop in XNova's plot that\n\
+         Circos does not draw), sites.txt (CSMs per crosslinked residue), reactive.txt (the linker's reactive residues),\n\
          coverage.txt (the linear search's sequence coverage), regions.txt and region_labels.txt (annotations).\n"
             .to_string(),
     )?;
@@ -1907,19 +2119,48 @@ pub fn crosslink_table(data: &CircosData, style: &CircosStyle) -> String {
     out
 }
 
+/// The plot in a line, for the log: its crosslinks (pairs of residues) by
+/// kind, as the legend counts them, and its CSMs, each spectrum once
+pub fn summary(data: &CircosData, style: &CircosStyle) -> String {
+    let count = |class: Class| data.links.iter().filter(|l| l.class == class).count();
+    let mut text = format!(
+        "{} crosslinks (pairs of residues) at q ≤ {}: {} inter-protein, {} intra-protein",
+        data.links.len(),
+        style.max_q,
+        count(Class::InterProtein),
+        count(Class::IntraProtein)
+    );
+    let same = data.links.iter().filter(|l| l.same_residue()).count();
+    if same > 0 {
+        let _ = write!(text, " ({same} of one residue to itself)");
+    }
+    let _ = write!(text, ", {} loop-links", count(Class::Loop));
+    let multi = count(Class::Multivalent);
+    if multi > 0 {
+        let _ = write!(text, ", {multi} multivalent");
+    }
+    let _ = write!(text, "; {} CSMs; {} proteins", spectra_of(&data.links), data.proteins.len());
+    let shared = data.links.iter().filter(|l| l.shared).count();
+    if shared > 0 {
+        let _ = write!(text, "; {shared} dashed (a peptide of several proteins)");
+    }
+    text
+}
+
 /// Write a search's plot with `style` into the results folder's
 /// [`FOLDER`]: `crosslinks_circos.svg`, `.pdf` and `.png` (300 dpi), the
 /// style (`circos_style.json`, to load and change in sage-gui), the Circos
 /// input files (`circos_input/`) and the table-viewer table. A search
-/// without crosslinks gets none. Returns the files written.
-pub fn write_figures(folder: &Path, style: &CircosStyle) -> Result<Vec<PathBuf>, String> {
+/// without crosslinks gets none. Returns the files written and the plot's
+/// [`summary`].
+pub fn write_figures(folder: &Path, style: &CircosStyle) -> Result<(Vec<PathBuf>, Option<String>), String> {
     let results = Results::load(folder)?;
     if !results.matches.iter().any(|m| m.kind != Kind::Linear) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let data = build(&results, style);
     if data.links.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let dir = folder.join(FOLDER);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -1937,7 +2178,7 @@ pub fn write_figures(folder: &Path, style: &CircosStyle) -> Result<Vec<PathBuf>,
     std::fs::write(&path, crosslink_table(&data, style)).map_err(|e| format!("{}: {e}", path.display()))?;
     written.push(path);
     written.extend(write_circos_files(&data, style, &dir.join("circos_input"))?);
-    Ok(written)
+    Ok((written, Some(summary(&data, style))))
 }
 
 #[cfg(test)]
@@ -1949,7 +2190,157 @@ mod test {
     }
 
     fn link(a: (&str, usize), b: (&str, usize), class: Class, csms: u32) -> Link {
-        Link { a: (a.0.into(), a.1), b: (b.0.into(), b.1), class, csms, q: 0.001, score: 20.0 + csms as f64 }
+        // spectra of its own: different links, different spectra
+        let first = (a.1 * 1000 + b.1) as u32 * 100;
+        Link {
+            a: (a.0.into(), a.1),
+            b: (b.0.into(), b.1),
+            class,
+            csms,
+            spectra: (first..first + csms).collect(),
+            shared: false,
+            q: 0.001,
+            score: 20.0 + csms as f64,
+        }
+    }
+
+    /// A results folder of `fasta` and the rows of `crosslinks.sage.tsv`
+    fn folder(name: &str, fasta_text: &str, rows: &[String]) -> (std::path::PathBuf, Results) {
+        let dir = std::env::temp_dir().join(format!("xnova-circos-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fasta = dir.join("p.fasta");
+        std::fs::write(&fasta, fasta_text).unwrap();
+        let config = serde_json::json!({
+            "version": "test",
+            "database": {"fasta": fasta.display().to_string(), "decoy_tag": "rev_"},
+            "crosslink": {"reagent": "dss", "residues": "K"},
+            "mzml_paths": [dir.join("run.mzML").display().to_string()]
+        });
+        std::fs::write(dir.join("results.json"), config.to_string()).unwrap();
+        let header = "psm_id\tfilename\tscannr\trank\tlabel\tclass\tlink_type\tpeptide_a\tpeptide_b\tlink_a\tlink_b\tproteins_a\tproteins_b\tintra_protein\texpmass\tcalcmass\tcharge\thyperscore\tspectrum_q\tcrosslink_q\ttopology\tspecies";
+        std::fs::write(dir.join("crosslinks.sage.tsv"), format!("{header}\n{}\n", rows.join("\n"))).unwrap();
+        let results = Results::load(&dir).unwrap();
+        (dir, results)
+    }
+
+    /// A small crosslink results folder: a peptide of a protein and its
+    /// isoform, one of two proteins (the other's evidence decides), a
+    /// residue linked to itself, a multivalent species over two pairs seen
+    /// as crosslinks too, a decoy and a match at 3%
+    fn results_folder(name: &str) -> (std::path::PathBuf, Results) {
+        let fasta = ">sp|P11111|ONE_HUMAN One OS=Homo sapiens GN=ONE\nMSAEFMHKLLRGGSSR\n\
+             >sp|P11111-2|ONE_HUMAN Isoform 2 of One OS=Homo sapiens GN=ONE\nMSPPPAEFMHKLLRGG\n\
+             >sp|P22222|TWO_HUMAN Two GN=TWO\nMKTDYHFPNEWKLIRGLEKVSTAAMQRSS\n\
+             >sp|P33333|THR_HUMAN Three GN=THR\nMMWPKDEARAAAA\n\
+             >sp|P44444|FOU_HUMAN Four GN=FOU\nMWPKDEARILKEMNPRGG\n";
+        let (one, two, three_four) = ("sp|P11111-2|ONE_HUMAN;sp|P11111|ONE_HUMAN", "sp|P22222|TWO_HUMAN", "sp|P33333|THR_HUMAN;sp|P44444|FOU_HUMAN");
+        let rows = [
+            // ONE K8 – TWO K12, twice (one with M oxidised); the peptide is in ONE and its isoform
+            format!("1\trun.mzML\tscan=1\t1\t1\tTT\tcrosslink\tAEFMHKLLR\tTDYHFPNEWKLIR\t6\t10\t{one}\t{two}\tfalse\t2500\t2500\t3\t40\t0\t0.001\t\t"),
+            format!("2\trun.mzML\tscan=2\t1\t1\tTT\tcrosslink\tAEFM[+15.9949]HKLLR\tTDYHFPNEWKLIR\t6\t10\t{one}\t{two}\tfalse\t2500\t2500\t3\t30\t0.002\t0.001\t\t"),
+            // TWO K19 to itself: two copies of TWO
+            format!("3\trun.mzML\tscan=3\t1\t1\tTT\tcrosslink\tGLEKVSTAAMQR\tGLEKVSTAAMQR\t4\t4\t{two}\t{two}\ttrue\t2500\t2500\t3\t35\t0\t0.002\t\t"),
+            // a peptide of THR and FOU; FOU's own peptide (scan 5) puts it in FOU
+            format!("4\trun.mzML\tscan=4\t1\t1\tTT\tcrosslink\tWPKDEAR\tTDYHFPNEWKLIR\t3\t10\t{three_four}\t{two}\tfalse\t2500\t2500\t3\t33\t0\t0.003\t\t"),
+            format!("5\trun.mzML\tscan=5\t1\t1\tTT\tcrosslink\tILKEMNPR\tTDYHFPNEWKLIR\t3\t10\tsp|P44444|FOU_HUMAN\t{two}\tfalse\t2500\t2500\t3\t31\t0\t0.003\t\t"),
+            // a species over ONE K8 – TWO K12 and TWO K12 – FOU K4
+            format!("6\trun.mzML\tscan=6\t1\t1\tTT\tmultivalent\tAEFMHKLLR\tTDYHFPNEWKLIR\t6\t10\t{one}\t{two}\tfalse\t4000\t4000\t4\t45\t0\t0.004\ta1b1c\t[1] AEFMHKLLR [2] TDYHFPNEWKLIR [3] WPKDEAR | 1:K6-2:K10; 2:K10-3:K3"),
+            // left out: a decoy pair, a match at 3%
+            format!("7\trun.mzML\tscan=7\t1\t-1\tTD\tcrosslink\tAEFMHKLLR\tRILKWENPFHYDT\t6\t4\t{one}\trev_{two}\tfalse\t2500\t2500\t3\t20\t0.5\t0.5\t\t"),
+            format!("8\trun.mzML\tscan=8\t1\t1\tTT\tcrosslink\tILKEMNPR\tGLEKVSTAAMQR\t3\t4\tsp|P44444|FOU_HUMAN\t{two}\tfalse\t2500\t2500\t3\t18\t0.03\t0.001\t\t"),
+        ];
+        folder(name, fasta, &rows)
+    }
+
+    /// Two peptides Sage found in one protein stay in one protein, as the
+    /// reports count them, even where one alone would go elsewhere
+    #[test]
+    fn intra_protein_pairs_stay_in_one_protein() {
+        // VVKAAR is in FIV and SIX (SIX listed first, as much evidence); NNKLR in FIV only
+        let fasta = ">sp|P55555|FIV_HUMAN Five GN=FIV\nMVVKAARNNKLRGG\n\
+             >sp|P66666|SIX_HUMAN Six GN=SIX\nMMVVKAARTTKPRGG\n\
+             >sp|P22222|TWO_HUMAN Two GN=TWO\nMKTDYHFPNEWKLIRGG\n";
+        let (six_fiv, fiv, six, two) = ("sp|P66666|SIX_HUMAN;sp|P55555|FIV_HUMAN", "sp|P55555|FIV_HUMAN", "sp|P66666|SIX_HUMAN", "sp|P22222|TWO_HUMAN");
+        let rows = [
+            format!("1\trun.mzML\tscan=1\t1\t1\tTT\tcrosslink\tVVKAAR\tNNKLR\t3\t3\t{six_fiv}\t{fiv}\ttrue\t2500\t2500\t3\t40\t0\t0.001\t\t"),
+            format!("2\trun.mzML\tscan=2\t1\t1\tTT\tcrosslink\tTTKPR\tTDYHFPNEWKLIR\t3\t10\t{six}\t{two}\tfalse\t2500\t2500\t3\t40\t0\t0.001\t\t"),
+        ];
+        let (dir, results) = folder("intra", fasta, &rows);
+        let data = build(&results, &CircosStyle::default());
+        let fiv_link = data.links.iter().find(|l| l.a.0 == fiv && l.b.0 == fiv).unwrap_or_else(|| panic!("{:?}", data.links));
+        // FIV K4 – FIV K10, solid: FIV is the one protein with both
+        assert_eq!((fiv_link.a.1, fiv_link.b.1, fiv_link.class, fiv_link.shared), (4, 10, Class::IntraProtein, false));
+        assert_eq!(data.links.iter().filter(|l| l.class == Class::InterProtein).count(), 1, "SIX – TWO only: {:?}", data.links);
+        let line = summary(&data, &CircosStyle::default());
+        assert_eq!(line, "2 crosslinks (pairs of residues) at q ≤ 0.01: 1 inter-protein, 1 intra-protein, 0 loop-links; 2 CSMs; 3 proteins");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One link per pair of residues, each spectrum once; a residue linked to
+    /// itself kept; a shared peptide placed once, where the evidence points
+    #[test]
+    fn builds_one_link_per_residue_pair() {
+        let (dir, results) = results_folder("build");
+        let data = build(&results, &CircosStyle::default());
+        let find = |a: (&str, usize), b: (&str, usize)| {
+            data.links.iter().find(|l| l.a == (a.0.to_string(), a.1) && l.b == (b.0.to_string(), b.1)).unwrap_or_else(|| panic!("{a:?} {b:?}: {:?}", data.links))
+        };
+        let (one, two, four) = ("sp|P11111|ONE_HUMAN", "sp|P22222|TWO_HUMAN", "sp|P44444|FOU_HUMAN");
+        assert_eq!(data.links.len(), 4, "{:?}", data.links);
+        // the canonical entry, not the isoform Sage lists first, and solid (isoforms of one
+        // entry are one protein); with the species' link merged in
+        let pair = find((one, 8), (two, 12));
+        assert_eq!((pair.class, pair.csms, pair.spectra.as_slice(), pair.shared), (Class::InterProtein, 3, &[0, 1, 5][..], false));
+        // two copies of TWO at K19: one link, from the residue to itself
+        let itself = find((two, 19), (two, 19));
+        assert!(itself.same_residue() && itself.class == Class::IntraProtein && !itself.shared);
+        // WPKDEAR of THR and FOU goes to FOU, which has a peptide of its own
+        let shared = find((two, 12), (four, 4));
+        assert_eq!((shared.csms, shared.shared), (2, true));
+        assert!(!find((two, 12), (four, 11)).shared);
+        let proteins: Vec<&str> = data.proteins.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(proteins.len(), 3, "{proteins:?}");
+        assert!(!proteins.contains(&"THR"));
+
+        // the caption: 6 spectra (the species' in two links counted once), 7 in the links
+        assert_eq!(data.links.iter().map(|l| l.csms).sum::<u32>(), 7);
+        assert_eq!(spectra_of(&data.links), 6);
+        let drawn = svg(&data, &CircosStyle::default());
+        assert!(drawn.contains("4 crosslinks, 6 CSMs"), "{drawn}");
+        assert!(drawn.contains("two copies, same residue (1)") && drawn.contains("peptide in several proteins (1)"));
+        let paths: Vec<&str> = drawn.split("<path d=\"M").skip(1).map(|p| p.split('"').next().unwrap_or("")).collect();
+        assert_eq!(paths.iter().filter(|d| d.contains(" Q")).count(), 3, "three curves");
+        assert_eq!(paths.iter().filter(|d| d.contains(" C")).count(), 2, "the loop, and its legend sample");
+        assert_eq!(drawn.matches("stroke-dasharray").count(), 2, "the dashed link and the legend's sample");
+        assert!(figure::rasterize(&drawn, 30).is_ok());
+
+        // hidden FOU: the shared peptide goes to THR, FOU's own link goes
+        let hidden = CircosStyle { hidden: vec![four.into()], ..CircosStyle::default() };
+        let data = build(&results, &hidden);
+        assert_eq!(data.links.len(), 3, "{:?}", data.links);
+        assert!(data.links.iter().any(|l| l.b == ("sp|P33333|THR_HUMAN".to_string(), 5)), "{:?}", data.links);
+
+        // loops left out, species not: the pair is drawn as a species' link; at 5% the match at 3% joins
+        let no_pairs = CircosStyle { inter: false, intra: false, ..CircosStyle::default() };
+        let species = build(&results, &no_pairs);
+        assert!(species.links.iter().all(|l| l.class == Class::Multivalent) && species.links.len() == 2, "{:?}", species.links);
+        let medium = build(&results, &CircosStyle { max_q: 0.05, ..CircosStyle::default() });
+        assert_eq!(spectra_of(&medium.links), 7);
+
+        // the Circos files: the shapes marked; the sites with each spectrum once
+        let files = dir.join("circos_input");
+        let data = build(&results, &CircosStyle::default());
+        write_circos_files(&data, &CircosStyle::default(), &files).unwrap();
+        let links = std::fs::read_to_string(files.join("links.txt")).unwrap();
+        assert_eq!((links.matches("shared=1").count(), links.matches("same_residue=1").count()), (1, 1), "{links}");
+        let sites = std::fs::read_to_string(files.join("sites.txt")).unwrap();
+        // TWO K12: scans 1, 2, 4, 5 and 6 (twice in the species), each once
+        assert!(sites.lines().any(|l| l.ends_with(" 11 12 5")), "{sites}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(isoform("sp|P11111-2|ONE_HUMAN") && isoform("P11111-12"));
+        assert!(!isoform("sp|P11111|ONE_HUMAN") && !isoform("my-protein") && !isoform("ENSP00000367263"));
+        assert_eq!((entry("sp|P11111-2|ONE_HUMAN"), entry("sp|P11111|ONE_HUMAN"), entry("my-protein")), ("P11111", "P11111", "my-protein"));
     }
 
     fn data() -> CircosData {
@@ -2032,6 +2423,8 @@ mod test {
         assert_eq!(CircosStyle::from_json(&style.to_json()).unwrap(), style);
         let partial = CircosStyle::from_json(r#"{"gap": 5, "palette": "okabe_ito"}"#).unwrap();
         assert_eq!((partial.gap, partial.palette, partial.max_q), (5.0, Palette::OkabeIto, 0.01));
+        // styles saved with "peptides of several proteins: in each" (gone) still load
+        assert_eq!(CircosStyle::from_json(r#"{"gap": 3, "all_places": true}"#).unwrap().gap, 3.0);
         assert!(CircosStyle::from_json(r#"{"palette": "neon"}"#).is_err());
         // presets keep the selection
         let dark = Preset::Dark.apply(&style);

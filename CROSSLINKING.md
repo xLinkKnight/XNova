@@ -929,6 +929,60 @@ results.json, as the search has them. A part that runs longer than 15 s writes
 `progress:` lines with the matches done, the rate and the time left. sage-gui's
 Progress tab shows the part under way and moves its bar with them.
 
+The FDR's own table, at the start of the crosslink results, counts the matches
+by their CSM q-value alone, in each FDR group, with the decoys where the FDR
+counted them (`crosslink FDR, matches at 1% CSM FDR by group (before the
+crosslink q-value): targets / target-decoy / decoy-decoy`); its targets can be
+more than the files hold, which need the crosslink q-value at 1% as well.
+
+### What each output holds
+
+The end of the log has a table of what each crosslink output holds, by the
+reports' crosslink type, so the files can be compared (`results.json` has the
+same rows, `qc.crosslink_files`). The RNA Pol II DSSO search (21 runs):
+
+```
+Crosslinks in each output, by the reports' crosslink type (inter: two peptides of different proteins, intra: two of one protein, homomeric: one peptide twice; -: not in that format)
+  file                             counts                  total  inter  intra  homomeric   loop  multivalent  decoys
+  -------------------------------------------------------------------------------------------------------------------
+  crosslinks.sage.tsv              matches, any q-value   186682  22149   4362        116  46550          272  113233
+  crosslinks_FDRfiltered.sage.tsv  CSMs at 1%               1255    209    994         38      0           14       -
+  crosslinks_CSMs.csv High         CSMs at 1%               1255    209    994         38      0           14       -
+  crosslinks_CSMs.csv Medium       more CSMs at 5%          1518    167    376          1    968            6       -
+  crosslinks_unique.csv High       crosslinks at 1%          379     55    309          5      0           10       -
+  crosslinks_unique.csv Medium     more crosslinks at 5%     326     50     89          0    182            5       -
+  crosslinks_xiView.csv            CSMs at 1%               1241    209    994         38      -            -       -
+  xiVIEW in sage-gui               matches at 1%            1269    209    994         38      0           28       -
+  crosslinks_proXL.xml             CSMs, default filter     1241    209    994         38      0            -       -
+  crosslinks.mzid                  CSMs passing             1241    209    994         38      0            -  112731
+```
+
+* **The 1% rows agree** wherever a format can hold a kind: the rows of
+  `crosslinks_FDRfiltered.sage.tsv`, the High rows of the reports, the xiVIEW,
+  ProXL and Annotator files and what passes in `crosslinks.mzid` are the same
+  matches (target-target, both q-values at 1%).
+* **`-`:** the format cannot hold that kind. xiVIEW's CSV holds two-peptide
+  crosslinks only (1,241: the 1,255 less the 14 multivalent matches), the
+  mzIdentML and ProXL files no multivalent species. The loop, homomeric,
+  multivalent and decoy columns appear when a file has some.
+* **xiVIEW in sage-gui** (Open in xiVIEW) serves a multivalent species once per
+  link: 14 species of two links are 28 rows.
+* **Decoys** are only in `crosslinks.sage.tsv` (every match) and
+  `crosslinks.mzid` (flagged, none passing).
+* **Medium** rows are the matches and crosslinks between 1% and 5%. Here 968
+  loop-link CSMs: Pol II's loop-links have crosslink q-values just above 1%.
+
+After a search, sage-gui adds what the crosslink plot shows to its log, and
+`sage-gui --circos` prints the same line:
+
+```
+crosslink plot (circos\): 272 crosslinks (pairs of residues) at q ≤ 0.01: 36 inter-protein, 220 intra-protein (16 of one residue to itself), 0 loop-links, 16 multivalent; 1255 CSMs; 11 proteins
+```
+
+The plot counts pairs of residues, so it has fewer crosslinks than the
+unique-crosslink report (one pair seen with different peptides or
+modifications is one); its CSMs are the 1% file's matches.
+
 ## FDR of crosslink searches
 
 `spectrum_q` is per CSM; `crosslink_q` is per unique crosslink (peptide pair +
@@ -948,10 +1002,13 @@ DSSO libraries, 12.3% and 5.3% true FDR, against 4.1% and 2.1% with
 `crosslink_q` <= 0.01 as well, as measured by the maintainer of Sage Plus).
 `crosslinks_FDRfiltered.sage.tsv`, the counts in the log and sage-gui, the
 confidence of the CSM and unique-crosslink reports, the crosslinked-protein
-FASTA files, the crosslink plot and the spectral library require both q-values
-within the level; xiVIEW (the matches of the crosslinks at the level) goes by
-`crosslink_q`. The CSM report (`crosslinks_CSMs.csv`) is per CSM, with both
-q-values in its columns.
+FASTA files, the crosslink plot, the protein network, the spectral library,
+xiVIEW on this computer, `crosslinks_xiView.csv`, `passThreshold` in
+`crosslinks.mzid`, ProXL's default filter and `crosslinks.annotator.csv`
+require both q-values within the level (up to v2.1.7 the xiVIEW ones and
+ProXL's went by `crosslink_q` alone, the Annotator file by `spectrum_q`
+alone). The CSM report (`crosslinks_CSMs.csv`) is per CSM, with both q-values
+in its columns.
 
 * **Pairs are ranked by their weaker peptide:** the smaller of `score_a` and
   `score_b`, then the joint `hyperscore`. A pair is only as good as its weaker
@@ -1117,6 +1174,36 @@ q-values in its columns.
     to 3.3% truly false at 1%.
   - Loop-links and multivalent species are not checked.
 
+### FDR figures
+
+After every crosslink search, sage-gui draws the FDR as crosslink papers show
+it, into the results folder's `fdr` folder: each figure as SVG, PDF and PNG
+(300 dpi), with its numbers as a TSV. **FDR figures** on the Annotated spectra
+tab draws them for results opened there, and
+`sage-gui --fdr <results folder>` without a window.
+
+* **`fdr_scores`:** in each FDR group, the rank-1 matches by the score the FDR
+  ranks them by (a pair's weaker peptide score plus the partner's evidence, a
+  loop-link's or species' hyperscore, plus the diagnostic-ion bonus):
+  histograms of the targets, target-decoy and decoy-decoy matches, on a log
+  count axis, and a dashed line at the lowest target at 1% CSM FDR. One panel
+  per group, since the FDR counts each group apart: inter-protein pairs sit
+  among far more decoys than intra-protein ones and need a higher score.
+  Matches of a guessed charge (`charge_guessed`) are groups of their own.
+* **`fdr_crosslinks`:** the unique target crosslinks accepted (CSM and crosslink
+  q-value) as the FDR goes from 0 to 10%, a line per kind (inter-protein,
+  intra-protein, homomeric, loop-links, multivalent); at 1%, the High rows of
+  `crosslinks_unique.csv`. It shows what a looser FDR would add: in the RNA
+  Pol II search, the loop-links' crosslink q-values lie just above 1%.
+* **`fdr_entrapment`**, for a search with entrapment proteins (`entrapment`):
+  the false share the entrapment proteins estimate (and its lower bound)
+  against the reported CSM FDR, with the line where they agree; at 1% and 5%
+  the log's entrapment table.
+
+The TSVs hold the histograms' bins (`group`, `from`, `to`, and the targets,
+target-decoy and decoy-decoy matches), the crosslinks at each FDR, and the
+entrapment counts and estimates at each FDR.
+
 ## CSM report
 
 `crosslinks_CSMs.csv` lists the accepted crosslink-spectrum matches as a table
@@ -1259,6 +1346,11 @@ non-cleavable linkers.
 Both are empty for loop-links and multivalent species, and when the check was
 off or had too few confident pairs to learn from.
 
+`charge_guessed` is `true` for a precursor without a recorded charge, searched
+at each charge of `precursor_charge`: its matches have FDR groups of their own
+(see [FDR](#fdr-of-crosslink-searches)). It sits after `rt_error`, before the
+`abs_pos_` columns.
+
 `overlap` compares a pair's two sequences, with I and L alike and modifications
 set aside: `identical` for one sequence twice (such pairs have an FDR group of
 their own, see [FDR](#fdr-of-crosslink-searches)), `nested` when one peptide
@@ -1325,8 +1417,11 @@ to `crosslinks.sage.tsv`:
   * A crosslink-spectrum match is two `<SpectrumIdentificationItem>`s sharing
     "crosslink spectrum identification item"; loop-links are included as
     "looplink spectrum identification item" on a peptide with both ends.
-  * All matches and decoys are included (`isDecoy`), `passThreshold` is set at
-    crosslink q ≤ 0.01. Scores: `PSM-level q-value` (MS:1002354), and
+  * All matches and decoys are included (`isDecoy`), so a repository or reader
+    can check the FDR. `passThreshold` is true for the matches accepted at 1%
+    FDR (target-target, both the CSM and the crosslink q-value ≤ 0.01: the rows
+    of `crosslinks_FDRfiltered.sage.tsv`), never for a decoy; `<Threshold>`
+    names both q-values. Scores: `PSM-level q-value` (MS:1002354), and
     `Sage:crosslink q-value`, `Sage:hyperscore`, `Sage:delta next` as user
     parameters (PSI-MS has no Sage score terms).
   * Cleavable linkers carry "crosslinker cleavage characteristics" for their
@@ -1345,15 +1440,19 @@ to `crosslinks.sage.tsv`:
   in the CSV layout its importer reads (`PepSeq1`, `PepPos1`, `LinkPos1`,
   `Protein1`, `Decoy1`, ... `PeakListFileName`, `ScanId`). Upload it with the
   FASTA (and, to see annotated spectra, the mzML files: `ScanId` is the mzML
-  spectrum id). All matches are included; decoys are flagged in `Decoy1`/`Decoy2`
-  and `PassThreshold` is `True` at crosslink q ≤ 0.01. Modifications follow their
-  residue as a mass, e.g. `M(15.9949)`. Loop-links are left out: the CSV format
-  cannot describe them (the log says how many).
+  spectrum id). It holds the two-peptide matches accepted at 1% FDR:
+  target-target, both the CSM and the crosslink q-value ≤ 0.01, the crosslinks
+  of `crosslinks_FDRfiltered.sage.tsv` (the log says how many). No decoys and
+  one match per spectrum, so every row has `PassThreshold` `True` and
+  `Decoy1`/`Decoy2` `False`. Modifications follow their residue as a mass, e.g.
+  `M(15.9949)`. Loop-links are left out: the CSV format cannot describe them
+  (the log says how many; `crosslinks.mzid` has them).
 * **`crosslinks_proXL.xml`** for [ProXL](https://proxl-ms.org/), valid against the
   ProXL XML schema. It holds rank-1 target-target crosslinks and loop-links grouped
   into reported peptides, with Sage's `crosslink q-value`, `PSM q-value`,
   `hyperscore` and `delta next` as filterable annotations (default filter:
-  crosslink q-value ≤ 0.01), the linker (mass, cleaved stub masses, reactive
+  crosslink q-value and PSM q-value ≤ 0.01, the matches of
+  `crosslinks_FDRfiltered.sage.tsv`), the linker (mass, cleaved stub masses, reactive
   ends), static and variable modifications, and the matched protein sequences.
   Upload it with the same FASTA and mzML files. It is not written when there are
   no target matches (ProXL rejects an empty file). The linker is named after the
@@ -1403,11 +1502,18 @@ uploaded and no database or Python is needed.
   tables, exports and the annotated spectra (xiSPEC), including **View Spectra
   Only**. UniProt features and PDB structures are downloaded when those views
   use them; the rest works offline.
-* **FDR: XNova's.** xiVIEW gets the target crosslinks within XNova's crosslink
-  FDR (crosslink q-value; 1% by default, 5% or 10% chosen next to the button),
-  all shown as passing ("Stored validation"). Decoys are not sent, so xiVIEW's
-  own decoy-based "In-browser FDR" is not used. Scores: `XNova:hyperscore`
-  (the default) and `XNova:q-value`.
+* **FDR: XNova's.** xiVIEW gets the crosslink matches XNova's reports accept at
+  the FDR chosen next to the button (1% by default, 5% or 10%): target-target,
+  the best match of each spectrum, with both the CSM q-value and the crosslink
+  q-value within it. At 1% these are the rows of
+  `crosslinks_FDRfiltered.sage.tsv` (a multivalent species as one match per
+  link, below). All are shown as passing ("Stored validation"). Decoys are not
+  sent, so xiVIEW's own decoy-based "In-browser FDR" is not used. Scores:
+  `XNova:hyperscore` (the default) and `XNova:q-value` (the crosslink
+  q-value).
+* xiVIEW counts crosslinks by residue pair: the peptide forms of one link
+  (missed cleavages, modifications) are one crosslink there, so it shows fewer
+  crosslinks than the unique-crosslink report holds at the same level.
 * Loop-links are shown on their peptide (in the spectrum viewer, the link as a
   bracket).
 * **Multivalent crosslinks:**
@@ -1605,10 +1711,13 @@ when the same peptidoforms are put on other spectra.
 
 For the separate Annotator program, `"write_annotator": true` (or
 `--write-annotator`; "write .annotator.csv files" in `sage-gui`) writes the
-matches at 1% spectrum FDR (targets, rank 1):
+matches at 1% FDR (targets, rank 1):
 
-* `results.annotator.csv`: linear PSMs (also from `"linear_search": true`)
-* `crosslinks.annotator.csv`: target-target crosslink-spectrum matches
+* `results.annotator.csv`: linear PSMs at 1% spectrum FDR (also from
+  `"linear_search": true`)
+* `crosslinks.annotator.csv`: target-target crosslink-spectrum matches with
+  both the CSM and the crosslink q-value at 1%, the rows of
+  `crosslinks_FDRfiltered.sage.tsv` (up to v2.1.7: the CSM q-value alone)
 
 Both are Annotator's "basic CSV" PSM format, `scan_index,sequence,raw_file,z,mode`:
 
@@ -1662,12 +1771,35 @@ Annotated spectra tab.
 
 * **Which crosslinks:** target CSMs of rank 1 in `crosslinks.sage.tsv` whose
   spectrum q-value and crosslink q-value are both at most the threshold (0.01
-  by default). The CSMs of the same two residues make one link; **CSMs ≥**
-  leaves out links seen fewer times. Links between proteins, within a protein
+  by default): no decoys, and at 1% the matches of
+  `crosslinks_FDRfiltered.sage.tsv`. Links between proteins, within a protein
   (two peptides of one protein), loop-links and the links of multivalent
-  species can each be shown or left out. A peptide found in several proteins
-  (or in several places of one) is placed in the first protein Sage lists for
-  it, or in each with **peptides of several proteins: in each**.
+  species can each be shown or left out.
+* **One link per pair of residues:** every CSM of the same two residues makes
+  one link, whichever kinds of match saw them. Its colour is the first of
+  two peptides, loop-link, multivalent, so a pair seen both as a crosslink and
+  in a multivalent species is drawn once, as the crosslink. **CSMs ≥** leaves
+  out links seen fewer times. The CSM counts (each link's, the sites track's,
+  the legend's) count each spectrum once: a multivalent species with two links
+  is one CSM in the legend.
+* **Two copies of a protein linked at one residue** (identical peptides at the
+  same site, a homodimer's interface) are a small loop into the circle at that
+  residue, in the link's colour, with a row of their own in the legend (**two
+  copies, same residue**).
+* **Shared peptides:** a peptide found in several proteins (or in several
+  places of one) is drawn once, where the search's other evidence points: the
+  protein with the most of the accepted peptides (crosslinked or linear)
+  found in it and in no other protein, then the most found in it at all; when
+  that is even, the canonical entry before an isoform (`P14618` before
+  `P14618-2`), then Sage's order. A protein left out of the plot is used
+  last, so its shared peptides move to another protein that holds them. Two
+  peptides Sage found in one protein (`intra_protein`), and loop-links, are
+  drawn in one protein holding both, so the plot's links between and within
+  proteins are the reports' inter- and intra-protein crosslinks. The link is
+  **dashed** when the peptide is in more than one entry (isoforms of one entry
+  count as one protein; for two peptides of one protein, when more than one
+  entry holds both) or twice in one protein, and stays solid if one of its
+  CSMs has peptides of one protein only.
 * **Proteins** are the arcs of the circle, scaled to their length, the protein
   with the most links first, clockwise from the start angle. Reorder them
   (⏶ ⏷), label them (the gene name by default), colour them, or leave them out.
@@ -1733,7 +1865,9 @@ of the results, in the default template's style (below) or the built-in one:
 `sage-gui --circos <results folder> [style.json | template name]` writes the
 same without opening a window. The Circos input files follow Circos's
 documented formats but have not yet been run through Circos itself; please
-report any problem.
+report any problem. Circos draws neither dashes nor loops: in `links.txt`,
+`shared=1` marks a link of shared peptides and `same_residue=1` a residue
+linked to itself (a link of zero length, which Circos leaves out).
 
 ### Templates
 
@@ -1780,8 +1914,9 @@ known. The figure is the same in the window and in the files written.
   species counts as one. Crosslinks within a protein (homomeric or not) and
   loop-links are a loop on its node. A protein crosslinked only within itself
   is a node without edges (or left out). A peptide found in several proteins
-  counts in the first Sage listed, unless **shared peptides in every protein**
-  is ticked.
+  counts once, in the protein the other evidence points to (as in the
+  crosslink plot). CSMs count each spectrum once, also when a multivalent
+  species puts it in several links of a node or an edge.
 * **Nodes:** sized by crosslinks (residue pairs, within it too), CSMs or
   partners, or all the same; labelled by gene (UniProt's, else the FASTA
   header's `GN=`), entry name or accession, or a label of your own; beside,

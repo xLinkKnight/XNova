@@ -4,6 +4,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **FDR figures, as crosslink papers show them.** sage-gui draws them after every crosslink search into the results folder's `fdr` folder (SVG, PDF and PNG at 300 dpi, the numbers as TSV); **FDR figures** on the Annotated spectra tab draws them for opened results, and `sage-gui --fdr <results folder>` without a window.
+  - **`fdr_scores`:** in each FDR group, histograms of the targets, target-decoy and decoy-decoy matches by the score the FDR ranks them by, on a log count axis, with the lowest target at 1% CSM FDR. One panel per group, since XNova counts each group apart (inter-protein, intra-protein, homomeric, loop-links, multivalent; guessed charges apart).
+  - **`fdr_crosslinks`:** the unique target crosslinks accepted (both q-values) as the FDR goes from 0 to 10%, a line per kind; at 1%, the High rows of `crosslinks_unique.csv`.
+  - **`fdr_entrapment`,** with entrapment proteins: the false share they estimate, and its lower bound, against the reported CSM FDR.
+- **`charge_guessed` in `crosslinks.sage.tsv`:** `true` for a precursor without a recorded charge, whose matches have FDR groups of their own. A new column after `rt_error`, before `abs_pos_a`: scripts that read the file by column position need to know.
+- **What each crosslink output holds, at the end of the log:** a table with a row per file and its counts by the reports' crosslink type (inter, intra, homomeric, loop, multivalent) and decoys, so the files can be compared. Rows: `crosslinks.sage.tsv` (every match), `crosslinks_FDRfiltered.sage.tsv`, the High and Medium rows of `crosslinks_CSMs.csv` and `crosslinks_unique.csv`, `crosslinks_xiView.csv`, what Open in xiVIEW serves, `crosslinks_proXL.xml` at its default filter, what passes in `crosslinks.mzid` (and the decoys it holds) and `crosslinks.annotator.csv`. `-` marks a kind a format cannot hold. `results.json` has the rows as `qc.crosslink_files`. Recounted from the files on two searches, every row agreed.
+- **sage-gui's log says what the crosslink plot shows** after a search: its crosslinks (pairs of residues) by kind, its CSMs, proteins and dashed links. `sage-gui --circos` prints the same line.
+
+### Changed
+- **README:** a section on the FDR figures; the crosslink plot's loops and dashes; what xiVIEW, the xiVIEW and PRIDE files and ProXL's default filter hold.
+- **The log's FDR table says what it counts:** matches at 1% CSM FDR by group, before the crosslink q-value, so its targets can be more than the files hold.
+- **The crosslink plot (Circos) and the protein network draw each crosslink once and count each spectrum once.** On four searches the legend's CSMs now equal the matches of `crosslinks_FDRfiltered.sage.tsv`.
+  - **One link per pair of residues,** whichever kinds of match saw it, drawn as the first of two peptides, loop-link, multivalent. RNA Pol II drew 2 pairs twice, a crosslink and a multivalent species' link on top of each other.
+  - **CSMs counted once:** the legend's total, each link's, the sites track's and the network's nodes and edges count spectra. A multivalent species with two links counted twice.
+  - **Two copies of a protein linked at one residue are drawn:** a small loop into the circle at that residue, with a row in the legend. They were left out without a word: 718 of 4,079 CSMs (53 links) in a ribosome-library replicate, 791 of 4,523 at 20,334 proteins.
+  - **Shared peptides:** a peptide found in several proteins is drawn once, in the protein the search's other evidence points to: its accepted peptides (crosslinked or linear) found only there, then all found there; a canonical entry before its isoforms, then Sage's order. Two peptides Sage found in one protein (`intra_protein`), and loop-links, go to one protein holding both, so the plot's links between proteins are the reports' inter-protein crosslinks. A link is dashed when its peptides are in different entries or twice in one. Shared peptides went to the first protein Sage listed, often an isoform (`P14618-2` sorts before `P14618`), each peptide of a pair on its own. PhoX HeLa: 702 -> 626 proteins in the plot, 85 -> 0 links between proteins (the reports: 0 inter-protein crosslinks), 114 of 1,482 links dashed.
+- **ProXL's default filter and `crosslinks.annotator.csv` use both q-values.** ProXL's default filter adds PSM q-value <= 0.01 to crosslink q-value <= 0.01. The Annotator file holds the rows of `crosslinks_FDRfiltered.sage.tsv`; it took the CSM q-value alone (PhoX HeLa: 3,415 rows instead of 3,367, 48 with a crosslink q-value above 1%).
+
+### Removed
+- **"peptides of several proteins: in each"** (crosslink plot) and **"shared peptides in every protein"** (protein network), which drew a shared peptide in every protein holding it: 13,382 curves for PhoX HeLa's 1,481 crosslinks. Styles and templates saved with them still load.
+
+### Fixed
+- **xiVIEW gets the crosslinks the reports accept, and no decoys.** Every xiVIEW path now uses the reports' rule: target-target, the best match of each spectrum, both the CSM and the crosslink q-value within the level.
+  - **Open in xiVIEW** (sage-gui, `sage-gui --xiview`) served the target matches whose crosslink q-value was within the chosen FDR, whatever their own q-value. On four searches that was 1-69% more matches than `crosslinks_FDRfiltered.sage.tsv`, and up to 10 crosslinks found in no 1% report. At 1% it now serves exactly that file's rows (a multivalent species as one match per link, as before).
+  - **`crosslinks_xiView.csv`** held every two-peptide match: decoys flagged, `PassThreshold` at crosslink q <= 0.01, so 7-22 decoy matches per search passed. It now holds only the accepted matches: no decoys, one match per spectrum, every row passing.
+  - **`crosslinks.mzid`** keeps its decoys (flagged `isDecoy`, for repositories), but only the accepted matches pass (`passThreshold`), never a decoy; its `<Threshold>` names both q-values.
+
 ## [v2.1.7] - 2026-12-02
 
 ### Added

@@ -13,8 +13,11 @@
 //!   "crosslink spectrum identification item" (MS:1002511) value; a loop-link is
 //!   one item marked "looplink spectrum identification item" (MS:1003329) on a
 //!   peptide carrying both ends.
-//! * Decoys are included (`isDecoy`) and `passThreshold` is set at crosslink
-//!   q ≤ 0.01, so viewers can show the FDR.
+//! * Decoys are included (`isDecoy`), so a repository or reader can check
+//!   the FDR. `passThreshold` is true for the matches XNova's reports accept
+//!   at 1% ([`CrosslinkMatch::accepted`]: target-target, rank 1, both the CSM
+//!   and the crosslink q-value ≤ 0.01), the rows of
+//!   `crosslinks_FDRfiltered.sage.tsv`: never for a decoy.
 
 use super::crosslink_export::{
     decimal, decimal32, mz, target_sequence, xml_escape, ExportContext,
@@ -451,7 +454,7 @@ pub fn mzid_xml(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> Option<Strin
             m.charge,
             decimal32(mz(m.expmass, m.charge)),
             decimal32(mz(m.calcmass, m.charge)),
-            m.crosslink_q <= Q_CUTOFF
+            m.accepted(Q_CUTOFF)
         );
         let scores = format!(
             "{}{}{}{}",
@@ -589,7 +592,13 @@ pub fn mzid_xml(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> Option<Strin
     x.push_str("</ModificationParams>");
     x += &tolerance("FragmentTolerance", ctx.fragment_tol);
     x += &tolerance("ParentTolerance", ctx.precursor_tol);
-    let _ = write!(x, "<Threshold>{}</Threshold>", user("Sage:crosslink q-value", &decimal32(Q_CUTOFF)));
+    // both q-values (CrosslinkMatch::accepted)
+    let _ = write!(
+        x,
+        "<Threshold>{}{}</Threshold>",
+        user("Sage:PSM-level q-value", &decimal32(Q_CUTOFF)),
+        user("Sage:crosslink q-value", &decimal32(Q_CUTOFF))
+    );
     x.push_str("</SpectrumIdentificationProtocol></AnalysisProtocolCollection>\n");
 
     // input files and the identifications
@@ -757,10 +766,13 @@ mod test {
             csm(a, Some(decoy), (5, 3), PairClass::TD, 1, 0.2),
             csm(loop_pep, None, (2, 6), PairClass::TT, 1, 0.004),
             csm(b, Some(a), (2, 5), PairClass::TT, 2, 0.5),
+            // the first crosslink again: its crosslink at 1%, the match itself at 3%
+            CrosslinkMatch { spectrum_q: 0.03, ..csm(a, Some(b), (5, 2), PairClass::TT, 1, 0.001) },
         ];
-        // two spectra: the first holds rank 1 and 2 of one precursor
+        // four spectra: the first holds rank 1 and 2 of one precursor
         matches[1].spec_id = "controllerType=0 controllerNumber=1 scan=4400".into();
         matches[2].spec_id = "controllerType=0 controllerNumber=1 scan=4500".into();
+        matches[4].spec_id = "controllerType=0 controllerNumber=1 scan=4600".into();
         let files = vec![SpectrumFile::from_name("run 01.mzML.gz")];
         let ctx = context(&db, &settings, &files, &proteins, &statics, &variables);
         let x = mzid_xml(&ctx, &matches).unwrap();
@@ -789,6 +801,11 @@ mod test {
         // decoys flagged, positions from the FASTA, flanking residues
         assert!(x.contains(r#"start="1" end="14" pre="-" post="C" isDecoy="false""#), "{x}");
         assert!(x.contains(r#"isDecoy="true""#) && x.contains(r#"accession="rev_sp|P22222|TWO_HUMAN""#));
+        // passing: the matches accepted at 1% (both q-values), as crosslinks_FDRfiltered.sage.tsv;
+        // never the decoy pair, the rank 2 match or the match at 3%
+        assert_eq!(x.matches(r#"passThreshold="true""#).count(), 3, "the crosslink's two items and the loop-link's");
+        assert_eq!(x.matches(r#"passThreshold="false""#).count(), 6);
+        assert!(x.contains(r#"<Threshold><userParam name="Sage:PSM-level q-value" value="0.01"/><userParam name="Sage:crosslink q-value" value="0.01"/></Threshold>"#), "{x}");
         // spectra: the uncompressed name, percent-encoded as a URI
         assert!(x.contains(r#"location="run%2001.mzML" name="run 01.mzML""#));
         assert!(x.contains(r#"spectrumID="controllerType=0 controllerNumber=1 scan=4321""#));

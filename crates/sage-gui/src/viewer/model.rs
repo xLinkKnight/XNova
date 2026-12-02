@@ -104,6 +104,15 @@ impl Match {
     pub fn key(&self) -> SpectrumKey {
         (self.file.clone(), self.scan.clone())
     }
+
+    /// Accepted at FDR `level` as XNova's reports count it (sage-core's
+    /// `CrosslinkMatch::accepted`): a target (crosslinks: target-target) with
+    /// both its own q-value and its peptide's or crosslink's at or below
+    /// `level`. For crosslinks at 1%: the rows of
+    /// `crosslinks_FDRfiltered.sage.tsv` (matches below rank 1 have q = 1)
+    pub fn accepted(&self, level: f32) -> bool {
+        self.target && self.spectrum_q <= level && self.q <= level
+    }
 }
 
 /// (spectrum file name, Sage spectrum id)

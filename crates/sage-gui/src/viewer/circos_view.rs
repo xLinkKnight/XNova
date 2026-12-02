@@ -184,7 +184,13 @@ fn highlights_ui(ui: &mut Ui, s: &mut CircosStyle, add: &mut Adding, data: &Circ
                 let mut links: Vec<&circos::Link> = data.links.iter().collect();
                 links.sort_by(|a, b| b.csms.cmp(&a.csms).then(a.a.cmp(&b.a)));
                 let text = |l: &circos::Link| {
-                    format!("{} · {} CSM{}", Pick::Link { a: l.a.clone(), b: l.b.clone() }.describe(data, s), l.csms, if l.csms == 1 { "" } else { "s" })
+                    format!(
+                        "{} · {} CSM{}{}",
+                        Pick::Link { a: l.a.clone(), b: l.b.clone() }.describe(data, s),
+                        l.csms,
+                        if l.csms == 1 { "" } else { "s" },
+                        if l.shared { " · shared peptide" } else { "" }
+                    )
                 };
                 let chosen = add
                     .link
@@ -425,12 +431,21 @@ impl CircosView {
                 ui.checkbox(&mut s.loops, "loop-links");
                 ui.checkbox(&mut s.multivalent, "multivalent");
             });
-            ui.checkbox(&mut s.all_places, "peptides of several proteins: in each").on_hover_text(
-                "A peptide found in several proteins (or places in one) is linked in each of them; \
-                 otherwise only in the first protein Sage lists for it.",
+            ui.label(
+                RichText::new(format!(
+                    "{} crosslinks · {} CSMs · {} proteins",
+                    data.links.len(),
+                    circos::spectra_of(&data.links),
+                    data.proteins.len()
+                ))
+                .weak(),
+            )
+            .on_hover_text(
+                "One crosslink per pair of residues, whichever kinds of match saw it; each spectrum counted once. \
+                 A peptide found in several proteins (or places in one) is drawn once, in the protein the \
+                 search's other peptides point to; dashed when the proteins are different entries (isoforms \
+                 of one entry count as one).",
             );
-            let csms: u32 = data.links.iter().map(|l| l.csms).sum();
-            ui.label(RichText::new(format!("{} crosslinks · {csms} CSMs · {} proteins", data.links.len(), data.proteins.len())).weak());
         });
 
         section(ui, "Proteins", true, |ui| {
@@ -947,7 +962,7 @@ impl CircosView {
                 .clicked()
             {
                 self.message = Some(match circos::write_figures(Path::new(folder), &self.style) {
-                    Ok(files) => (false, format!("Wrote {} files to {}", files.len(), Path::new(folder).join(circos::FOLDER).display())),
+                    Ok((files, _)) => (false, format!("Wrote {} files to {}", files.len(), Path::new(folder).join(circos::FOLDER).display())),
                     Err(e) => (true, format!("Could not write the plots: {e}")),
                 });
             }

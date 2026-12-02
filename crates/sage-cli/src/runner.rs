@@ -28,6 +28,7 @@ use report_builder::{
 
 mod annotator_export;
 mod crosslink_export;
+mod crosslink_files;
 mod crosslink_mzid;
 mod crosslink_report;
 mod crosslink_runner;

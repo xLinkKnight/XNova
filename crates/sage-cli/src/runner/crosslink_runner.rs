@@ -108,7 +108,9 @@ fn log_fdr_groups(matches: &[CrosslinkMatch]) {
     if rows.is_empty() {
         return;
     }
-    info!("crosslink FDR, matches at 1% by group: targets / target-decoy / decoy-decoy");
+    // by the CSM q-value alone (the decoys are where the FDR counted them); the
+    // files hold those whose crosslink q-value is at 1% too
+    info!("crosslink FDR, matches at 1% CSM FDR by group (before the crosslink q-value): targets / target-decoy / decoy-decoy");
     let t = crate::progress::thousands;
     for (name, [tt, td, dd]) in rows {
         info!("  {name:<34} {:>7} / {:>5} / {:>5}", t(tt), t(td), t(dd));
@@ -925,11 +927,12 @@ impl Runner {
 
             let part = parts.start("crosslinks_xiView.csv for xiVIEW", pairs.len(), "matches", true);
             ctx.progress = part.counter();
-            let (csv, loops) = xiview_csv(&ctx, &pairs)?;
+            let (csv, rows, loops) = xiview_csv(&ctx, &pairs)?;
             let path = self.make_path("crosslinks_xiView.csv");
             sage_cloudpath::write_bytes_sync(&path, csv)?;
+            info!("wrote crosslinks_xiView.csv ({rows} two-peptide crosslink-spectrum matches of {FDR_FILTERED}: target-target, both at 1% FDR)");
             if loops > 0 {
-                info!("{} loop-link matches are not in crosslinks_xiView.csv: xiVIEW's CSV format cannot describe them", loops);
+                info!("{loops} loop-link matches at 1% FDR are not in crosslinks_xiView.csv: xiVIEW's CSV format cannot describe them (crosslinks.mzid has them)");
             }
             written.push(path);
             part.done();
@@ -1005,6 +1008,16 @@ impl Runner {
         // polymer check and diagnostic ions (the linear search, if any, did them already)
         if self.parameters.qc.is_none() {
             self.finish_qc(None, &filenames)?;
+        }
+        // what each crosslink output holds, by kind: the table at the end of the log
+        let written: std::collections::HashSet<String> = self
+            .parameters
+            .output_paths
+            .iter()
+            .filter_map(|u| u.path_segments()?.last().map(String::from))
+            .collect();
+        if let Some(qc) = self.parameters.qc.as_mut() {
+            qc.crosslink_files = super::crosslink_files::rows(&matches, &written);
         }
         // entrapment of the crosslinks, next to the linear search's
         let crosslink_entrapment = self.entrapment_crosslinks(&matches);
@@ -1107,6 +1120,7 @@ impl Runner {
             "partner_bonus",
             "rt_predicted",
             "rt_error",
+            "charge_guessed",
         ]
         .into_iter()
         .map(String::from)
@@ -1202,6 +1216,8 @@ impl Runner {
                 m.partner_bonus.to_string(),
                 number_or_empty(m.rt_predicted),
                 number_or_empty(m.rt_error),
+                // searched at a charge of its own choosing: an FDR group of its own
+                m.charge_guessed.to_string(),
             ];
             record.extend(absolute_positions(ctx, m, letters.len()));
             if silac {

@@ -3,6 +3,7 @@
 
 pub mod circos;
 mod circos_view;
+pub mod fdr;
 pub mod figure;
 pub mod highlight;
 pub mod loader;
@@ -538,6 +539,26 @@ impl Viewer {
                 .clicked()
             {
                 self.network.open = true;
+            }
+            if ui
+                .add_enabled(has_crosslinks, egui::Button::new("FDR figures"))
+                .on_hover_text(format!(
+                    "Target-decoy figures, as crosslink papers show them, into the results folder's {}\\ folder: \
+                     the FDR scores of each FDR group (targets, target-decoy and decoy-decoy matches, and the \
+                     1% CSM FDR), the unique crosslinks against the FDR, and, with entrapment proteins, the \
+                     false share they estimate. SVG, PDF and PNG, with their numbers as TSV. Written after \
+                     every crosslink search too.",
+                    fdr::FOLDER
+                ))
+                .on_disabled_hover_text("Needs a crosslink search (crosslinks.sage.tsv).")
+                .clicked()
+            {
+                let folder = std::path::PathBuf::from(&self.folder);
+                self.message = Some(match fdr::write_figures(&folder) {
+                    Ok((files, Some(_))) => (false, format!("wrote {} files to {}", files.len(), folder.join(fdr::FOLDER).display())),
+                    Ok((_, None)) => (true, "no crosslink matches to draw".into()),
+                    Err(e) => (true, format!("FDR figures not written: {e}")),
+                });
             }
         });
         ui.add_space(4.0);

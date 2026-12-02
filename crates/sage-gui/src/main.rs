@@ -89,6 +89,26 @@ fn main() -> eframe::Result {
             }
         }
     }
+    // the target-decoy figures of a crosslink results folder, into its fdr folder
+    if std::env::args().nth(1).as_deref() == Some("--fdr") {
+        let folder = std::env::args().nth(2).unwrap_or_else(|| ".".into());
+        match viewer::fdr::write_figures(Path::new(&folder)) {
+            Ok((files, note)) => {
+                for f in files {
+                    println!("{}", f.display());
+                }
+                match note {
+                    Some(note) => println!("{note}"),
+                    None => eprintln!("{folder}: no crosslink matches (crosslinks.sage.tsv)"),
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if std::env::args().nth(1).as_deref() == Some("--circos") {
         let folder = std::env::args().nth(2).unwrap_or_else(|| ".".into());
         let library = library::Library::load();
@@ -119,9 +139,12 @@ fn main() -> eframe::Result {
             None => library.circos_style(),
         };
         match viewer::circos::write_figures(Path::new(&folder), &style) {
-            Ok(files) => {
+            Ok((files, summary)) => {
                 for f in files {
                     println!("{}", f.display());
+                }
+                if let Some(summary) = summary {
+                    println!("crosslink plot: {summary}");
                 }
                 return Ok(());
             }
@@ -209,7 +232,8 @@ struct SageGui {
     /// Steps, metrics and errors of the current or last search
     tracker: Option<progress::Tracker>,
     /// The mobiligrams of the last search, being written in the background
-    figures: Option<std::sync::mpsc::Receiver<(Vec<PathBuf>, Vec<String>)>>,
+    /// (files written, warnings, notes for the log)
+    figures: Option<std::sync::mpsc::Receiver<(Vec<PathBuf>, Vec<String>, Vec<String>)>>,
     /// CPU / RAM / GPU / vRAM utilisation, shown on the Progress tab
     usage: usage::Monitor,
     dark: bool,
@@ -247,7 +271,7 @@ struct SageGui {
     viewer: viewer::Viewer,
     /// The local xiVIEW server, started on first use
     xiview: Option<std::sync::Arc<xiview::server::Server>>,
-    /// XNova's crosslink FDR at which xiVIEW gets the crosslinks
+    /// XNova's FDR at which xiVIEW gets the crosslinks (both q-values)
     xiview_fdr: xiview::data::Fdr,
     /// A results folder being loaded for xiVIEW
     xiview_loading: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
@@ -589,8 +613,10 @@ impl SageGui {
                 })
                 .response
                 .on_hover_text(
-                    "xiVIEW gets the target crosslinks within XNova's crosslink FDR (crosslink q-value), \
-                     shown as passing; xiVIEW's own decoy-based FDR is not used.",
+                    "xiVIEW gets the crosslink matches XNova's reports accept at this FDR: target-target, \
+                     the best match of each spectrum, with both the CSM q-value and the crosslink q-value \
+                     within it (at 1%: the rows of crosslinks_FDRfiltered.sage.tsv). No decoys; shown as \
+                     passing, and xiVIEW's own decoy-based FDR is not used.",
                 );
             if self.xiview_loading.is_some() {
                 ui.spinner();
@@ -764,15 +790,23 @@ impl SageGui {
 
     /// Feed new log lines to the tracker, and close it when the job ends
     fn follow_job(&mut self, ctx: &egui::Context) {
-        // the mobiligrams written in the background: listed with the search's outputs
+        // the figures written in the background: listed with the search's
+        // outputs, what they show in the log (saved again with it)
         if let (Some(rx), Some(tracker)) = (&self.figures, &mut self.tracker) {
             match rx.try_recv() {
-                Ok((written, warnings)) => {
+                Ok((written, warnings, notes)) => {
                     for path in written {
                         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                         tracker.outputs.push((path, size));
                     }
                     tracker.warnings.extend(warnings);
+                    if let (Some(job), false) = (&self.job, notes.is_empty()) {
+                        for note in &notes {
+                            job.note(note);
+                        }
+                        self.watch.saved = false;
+                        self.watch.save_quietly = true;
+                    }
                     self.figures = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -826,6 +860,8 @@ impl SageGui {
             if let Some((stamp, text)) = text {
                 let path = out.join(format!("xnova_log_{stamp}.txt"));
                 match std::fs::write(&path, text) {
+                    // saved again with the figures' notes: said once
+                    Ok(()) if self.watch.save_quietly => {}
                     Ok(()) => job.note(&format!("log saved to {}", path.display())),
                     Err(e) => job.note(&format!("log not saved to {}: {e}", path.display())),
                 }
@@ -844,16 +880,30 @@ impl SageGui {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let ctx = ctx.clone();
                 let _ = std::thread::Builder::new().name("figures".into()).spawn(move || {
-                    let (mut written, mut warnings) = (Vec::new(), Vec::new());
+                    let (mut written, mut warnings, mut notes) = (Vec::new(), Vec::new(), Vec::new());
                     match viewer::mobiligram::write_figures(&out) {
                         Ok(paths) => written.extend(paths),
                         Err(e) => warnings.push(format!("mobiligram not written: {e}")),
                     }
                     match viewer::circos::write_figures(&out, &style) {
-                        Ok(paths) => written.extend(paths),
+                        Ok((paths, summary)) => {
+                            written.extend(paths);
+                            // what the plot shows, to compare with the files' table in the log
+                            if let Some(summary) = summary {
+                                notes.push(format!("crosslink plot ({}\\): {summary}", viewer::circos::FOLDER));
+                            }
+                        }
                         Err(e) => warnings.push(format!("crosslink plot not written: {e}")),
                     }
-                    let _ = tx.send((written, warnings));
+                    // the target-decoy figures of a crosslink search
+                    match viewer::fdr::write_figures(&out) {
+                        Ok((paths, note)) => {
+                            written.extend(paths);
+                            notes.extend(note);
+                        }
+                        Err(e) => warnings.push(format!("FDR figures not written: {e}")),
+                    }
+                    let _ = tx.send((written, warnings, notes));
                     ctx.request_repaint();
                 });
                 self.figures = Some(rx);
@@ -1766,9 +1816,10 @@ impl SageGui {
                     ui.spinner();
                     ui.label(
                         RichText::new(format!(
-                            "writing the figures: mobiligrams to {}\\ (timsTOF), the crosslink plot to {}\\ (crosslink searches)…",
+                            "writing the figures: mobiligrams to {}\\ (timsTOF), the crosslink plot to {}\\ and the FDR figures to {}\\ (crosslink searches)…",
                             viewer::mobiligram::FOLDER,
-                            viewer::circos::FOLDER
+                            viewer::circos::FOLDER,
+                            viewer::fdr::FOLDER
                         ))
                         .color(muted),
                     );
@@ -3941,12 +3992,14 @@ struct Watch {
     quiet_noted: bool,
     usage_noted: std::time::Instant,
     saved: bool,
+    /// Saved again after the figures' notes: without a second note
+    save_quietly: bool,
 }
 
 impl Default for Watch {
     fn default() -> Self {
         let now = std::time::Instant::now();
-        Watch { lines: 0, quiet_since: now, quiet_noted: false, usage_noted: now, saved: false }
+        Watch { lines: 0, quiet_since: now, quiet_noted: false, usage_noted: now, saved: false, save_quietly: false }
     }
 }
 

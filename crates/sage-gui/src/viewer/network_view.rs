@@ -348,8 +348,6 @@ impl NetworkView {
             ui.checkbox(&mut s.intra, "crosslinks within a protein (a loop on its node)");
             ui.checkbox(&mut s.loops, "loop-links (a loop on its node)");
             ui.checkbox(&mut s.multivalent, "multivalent species (each of their links)");
-            ui.checkbox(&mut s.all_places, "shared peptides in every protein")
-                .on_hover_text("A peptide found in several proteins links each of them; otherwise only the first Sage listed");
         });
 
         section(ui, "Proteins", false, |ui| {

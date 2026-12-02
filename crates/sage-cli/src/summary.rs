@@ -703,6 +703,11 @@ fn bytes(n: u64) -> String {
 /// A table: the first column left-aligned, the others right-aligned, a rule
 /// under the head and, with `total`, above the last row
 fn table(out: &mut Vec<String>, head: &[String], rows: &[Vec<String>], total: bool) {
+    table_left(out, head, rows, total, 1)
+}
+
+/// [`table`] with its first `left` columns left-aligned (text, not numbers)
+fn table_left(out: &mut Vec<String>, head: &[String], rows: &[Vec<String>], total: bool, left: usize) {
     let mut width: Vec<usize> = head.iter().map(|h| h.chars().count()).collect();
     for row in rows {
         for (w, cell) in width.iter_mut().zip(row) {
@@ -712,10 +717,10 @@ fn table(out: &mut Vec<String>, head: &[String], rows: &[Vec<String>], total: bo
     let line = |cells: &[String]| {
         let mut s = String::from("  ");
         for (i, (cell, w)) in cells.iter().zip(&width).enumerate() {
-            if i == 0 {
-                s.push_str(&format!("{cell:<w$}"));
-            } else {
-                s.push_str(&format!("  {cell:>w$}"));
+            match i {
+                0 => s.push_str(&format!("{cell:<w$}")),
+                i if i < left => s.push_str(&format!("  {cell:<w$}")),
+                _ => s.push_str(&format!("  {cell:>w$}")),
             }
         }
         s.trim_end().to_string()
@@ -739,8 +744,48 @@ fn pct1(row: &Map<String, Value>, key: &str) -> String {
     format!("{:.1}", row.get(key).and_then(Value::as_f64).unwrap_or(0.0))
 }
 
+/// What each crosslink output holds, by kind: a row per file, `-` for a kind
+/// its format cannot hold; the homomeric, loop, multivalent and decoy columns
+/// only when a file has some
+fn crosslink_files(out: &mut Vec<String>, rows: &[Map<String, Value>]) {
+    let some = |key: &str| rows.iter().any(|r| r.get(key).and_then(Value::as_u64).unwrap_or(0) > 0);
+    let mut columns = vec![("total", "total"), ("inter", "inter"), ("intra", "intra")];
+    for (key, name) in [("homomeric", "homomeric"), ("loops", "loop"), ("multivalent", "multivalent"), ("decoys", "decoys")] {
+        if some(key) {
+            columns.push((key, name));
+        }
+    }
+    out.push(
+        "Crosslinks in each output, by the reports' crosslink type (inter: two peptides of different proteins, \
+         intra: two of one protein, homomeric: one peptide twice; -: not in that format)"
+            .into(),
+    );
+    let mut head = vec!["file".to_string(), "counts".to_string()];
+    head.extend(columns.iter().map(|(_, name)| name.to_string()));
+    let body: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            let mut cells = vec![r.get("file").map(text).unwrap_or_default(), r.get("counts").map(text).unwrap_or_default()];
+            for (key, _) in &columns {
+                cells.push(match r.get(*key) {
+                    Some(v @ Value::Number(_)) => num(v),
+                    _ => "-".into(),
+                });
+            }
+            cells
+        })
+        .collect();
+    table_left(out, &head, &body, false, 2);
+}
+
 /// The quality-control tables
 fn checks(out: &mut Vec<String>, mut qc: Map<String, Value>) {
+    if let Some(Value::Array(rows)) = take(&mut qc, "crosslink_files") {
+        let rows: Vec<Map<String, Value>> = rows.into_iter().filter_map(|r| r.as_object().cloned()).collect();
+        if !rows.is_empty() {
+            crosslink_files(out, &rows);
+        }
+    }
     if let Some(Value::Array(rows)) = take(&mut qc, "digestion") {
         let rows: Vec<Map<String, Value>> = rows.into_iter().filter_map(|r| r.as_object().cloned()).collect();
         if !rows.is_empty() {
@@ -996,6 +1041,26 @@ mod test {
         let end = |l: &str| l.len();
         assert_eq!(end(head), end(&lines[i + 3]));
         assert_eq!(end(head), end(&lines[i + 5]));
+    }
+
+    /// What each crosslink output holds: `-` where a format cannot hold a
+    /// kind, the multivalent column left out when no file has any
+    #[test]
+    fn crosslink_outputs_are_a_table_by_kind() {
+        let mut v = polii();
+        v["qc"]["crosslink_files"] = json!([
+            {"file": "crosslinks.sage.tsv", "counts": "matches, any q-value", "total": 120, "inter": 30, "intra": 50, "loops": 10, "multivalent": 0, "decoys": 30},
+            {"file": "crosslinks_FDRfiltered.sage.tsv", "counts": "CSMs at 1%", "total": 60, "inter": 10, "intra": 45, "loops": 5, "multivalent": 0, "decoys": null},
+            {"file": "crosslinks_xiView.csv", "counts": "CSMs at 1%", "total": 55, "inter": 10, "intra": 45, "loops": null, "multivalent": null, "decoys": null},
+        ]);
+        let lines = lines(&v);
+        let i = lines.iter().position(|l| l.starts_with("Crosslinks in each output")).unwrap();
+        let head: Vec<&str> = lines[i + 1].split_whitespace().collect();
+        assert_eq!(head, ["file", "counts", "total", "inter", "intra", "loop", "decoys"]);
+        let xi: Vec<&str> = lines[i + 5].split_whitespace().collect();
+        assert_eq!(xi, ["crosslinks_xiView.csv", "CSMs", "at", "1%", "55", "10", "45", "-", "-"]);
+        // before the digestion table
+        assert!(i < lines.iter().position(|l| l.starts_with("Digestion of the peptides")).unwrap());
     }
 
     #[test]

@@ -318,8 +318,6 @@ pub struct NetworkStyle {
     pub loops: bool,
     /// Each link of a multivalent species, as an edge
     pub multivalent: bool,
-    /// A peptide found in several proteins linked in each of them
-    pub all_places: bool,
 
     // the proteins
     /// Accessions left out (with their edges)
@@ -417,7 +415,6 @@ impl Default for NetworkStyle {
             intra: true,
             loops: true,
             multivalent: true,
-            all_places: false,
             hidden: Vec::new(),
             lone: true,
             label_by: NodeLabel::Gene,
@@ -475,8 +472,8 @@ impl Default for NetworkStyle {
 
 impl NetworkStyle {
     /// What the network's data depends on (the rest only changes the drawing)
-    pub fn selection(&self) -> (f32, u32, bool, bool, bool, bool) {
-        (self.max_q, self.min_csms, self.intra, self.loops, self.multivalent, self.all_places)
+    pub fn selection(&self) -> (f32, u32, bool, bool, bool) {
+        (self.max_q, self.min_csms, self.intra, self.loops, self.multivalent)
     }
 
     /// What the groups and the layout depend on, beside the data and the lookups
@@ -594,7 +591,6 @@ pub fn build(results: &Results, style: &NetworkStyle) -> NetworkData {
         intra: style.intra,
         loops: style.loops,
         multivalent: style.multivalent,
-        all_places: style.all_places,
         coverage: false,
         ..circos::CircosStyle::default()
     };
@@ -606,7 +602,8 @@ pub fn build(results: &Results, style: &NetworkStyle) -> NetworkData {
 }
 
 /// The network of crosslinks between residues; `about` gives a protein's
-/// gene and name
+/// gene and name. CSMs are spectra: one seen in several links of a node or
+/// an edge (a multivalent species) counts once.
 pub fn from_links(links: &[circos::Link], about: impl Fn(&str) -> (String, String)) -> NetworkData {
     let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
     let mut edges: BTreeMap<(String, String), Edge> = BTreeMap::new();
@@ -614,19 +611,23 @@ pub fn from_links(links: &[circos::Link], about: impl Fn(&str) -> (String, Strin
         let (gene, name) = about(accession);
         Node { accession: accession.to_string(), gene, name, entry: entry_of(accession), ..Default::default() }
     };
+    // the spectra of each node's crosslinks to others, of its own, and of each edge
+    let mut spectra: HashMap<(String, String), HashSet<u32>> = HashMap::new();
+    let mut own: HashMap<String, HashSet<u32>> = HashMap::new();
     for l in links {
         let (a, b) = (&l.a.0, &l.b.0);
         if a == b {
             let n = nodes.entry(a.clone()).or_insert_with(|| node(a));
             n.self_links += 1;
-            n.self_csms += l.csms;
+            own.entry(a.clone()).or_default().extend(l.spectra.iter().copied());
             continue;
         }
         let ((a, ra), (b, rb)) = if a <= b { ((a, l.a.1), (b, l.b.1)) } else { ((b, l.b.1), (a, l.a.1)) };
         for p in [a, b] {
             let n = nodes.entry(p.clone()).or_insert_with(|| node(p));
             n.crosslinks += 1;
-            n.csms += l.csms;
+            // a node's spectra under the key (node, "")
+            spectra.entry((p.clone(), String::new())).or_default().extend(l.spectra.iter().copied());
         }
         let e = edges.entry((a.clone(), b.clone())).or_insert_with(|| Edge {
             a: a.clone(),
@@ -636,13 +637,21 @@ pub fn from_links(links: &[circos::Link], about: impl Fn(&str) -> (String, Strin
             ..Default::default()
         });
         e.crosslinks += 1;
-        e.csms += l.csms;
+        spectra.entry((a.clone(), b.clone())).or_default().extend(l.spectra.iter().copied());
         e.q = e.q.min(l.q);
         e.score = e.score.max(l.score);
         if l.class == Class::Multivalent {
             e.multivalent += 1;
         }
         e.sites.push((ra, rb));
+    }
+    let count = |set: Option<&HashSet<u32>>| set.map_or(0, |s| s.len() as u32);
+    for (accession, n) in nodes.iter_mut() {
+        n.csms = count(spectra.get(&(accession.clone(), String::new())));
+        n.self_csms = count(own.get(accession));
+    }
+    for ((a, b), e) in edges.iter_mut() {
+        e.csms = count(spectra.get(&(a.clone(), b.clone())));
     }
     for e in edges.values() {
         for p in [&e.a, &e.b] {
@@ -2163,7 +2172,18 @@ mod test {
     use super::*;
 
     fn link(a: (&str, usize), b: (&str, usize), class: Class, csms: u32) -> circos::Link {
-        circos::Link { a: (a.0.into(), a.1), b: (b.0.into(), b.1), class, csms, q: 0.001, score: 20.0 }
+        // spectra of its own: different links, different spectra
+        let first = (a.1 * 1000 + b.1) as u32 * 100;
+        circos::Link {
+            a: (a.0.into(), a.1),
+            b: (b.0.into(), b.1),
+            class,
+            csms,
+            spectra: (first..first + csms).collect(),
+            shared: false,
+            q: 0.001,
+            score: 20.0,
+        }
     }
 
     /// Two complexes (A, B, C and D, E) joined by one crosslink, with loops
@@ -2219,6 +2239,11 @@ mod test {
         assert_eq!(d.edges.iter().find(|e| e.a == "B" && e.b == "C").unwrap().multivalent, 1);
         let f = d.node("F").unwrap();
         assert_eq!((f.partners, f.self_links), (0, 1));
+        // a spectrum in two links of an edge (a multivalent species) counts once
+        let mut species = vec![link(("A", 10), ("B", 20), Class::Multivalent, 1), link(("A", 12), ("B", 25), Class::Multivalent, 1)];
+        species[1].spectra = species[0].spectra.clone();
+        let d = from_links(&species, |a| (a.to_string(), String::new()));
+        assert_eq!((d.edges[0].crosslinks, d.edges[0].csms, d.node("A").unwrap().csms), (2, 1, 1));
         assert_eq!(entry_of("sp|P04050|RPB1_YEAST"), "RPB1_YEAST");
         assert_eq!(entry_of("P04050"), "P04050");
     }
@@ -2393,6 +2418,8 @@ mod test {
         let back = NetworkStyle::from_json(&moved.to_json()).unwrap();
         assert_eq!(back, moved);
         assert_eq!(NetworkStyle::from_json(r#"{"width": 5}"#).unwrap().height, 6.0);
+        // styles saved with "shared peptides in every protein" (gone) still load
+        assert_eq!(NetworkStyle::from_json(r#"{"width": 5, "all_places": true}"#).unwrap().width, 5.0);
         // no proteins at all
         let empty = svg_of_nothing();
         assert!(empty.contains("No crosslinked proteins"));

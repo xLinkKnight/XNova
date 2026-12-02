@@ -42,6 +42,9 @@ pub struct QcReport {
     /// False discoveries at the reported FDRs, from entrapment proteins
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub entrapment: Vec<sage_core::entrapment::EntrapmentEstimate>,
+    /// What each crosslink output holds, by kind of crosslink
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub crosslink_files: Vec<super::crosslink_files::CrosslinkFileRow>,
 }
 
 /// How often one diagnostic ion was seen in one file's MS2 spectra

@@ -7,6 +7,8 @@
 //! * Crosslinks are donor / acceptor peptide pairs (`MS:1002509` /
 //!   `MS:1002510` on the link residues, the linker mass on the donor), as in
 //!   XNova's `crosslinks.mzid`; loop-links one peptide with both sites.
+//! * Only the matches XNova's reports accept at the chosen FDR are served
+//!   ([`Fdr`]): no decoys, and one match per spectrum.
 //! * A multivalent species (xiVIEW knows pairs only) is one match per link.
 //! * Decoy proteins are `DECOY_<accession>`, a prefix xiVIEW maps back to
 //!   the target protein.
@@ -17,9 +19,11 @@ use std::collections::HashMap;
 use std::path::Path;
 
 const PROTON: f64 = 1.007_276_466_6;
-/// XNova's crosslink FDR at which matches are served to xiVIEW: target
-/// matches (rank 1) with crosslink q-value ≤ this. xiVIEW shows them as
-/// passing ("Stored validation"); its own decoy-based FDR is not used.
+/// XNova's FDR at which matches are served to xiVIEW: the matches its
+/// reports accept there ([`Match::accepted`]: target-target, rank 1, both
+/// the CSM q-value and the crosslink q-value ≤ this), so at 1% exactly the
+/// rows of `crosslinks_FDRfiltered.sage.tsv`. xiVIEW shows them as passing
+/// ("Stored validation"); its own decoy-based FDR is not used.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fdr(pub f32);
 
@@ -112,8 +116,8 @@ impl Upload {
             if m.kind == Kind::Linear || m.rank != 1 {
                 continue;
             }
-            // XNova's FDR: targets within it
-            if !(m.target && m.q <= fdr.0) {
+            // XNova's FDR, as its reports apply it: targets with both q-values within it
+            if !m.accepted(fdr.0) {
                 continue;
             }
             let sd = file_index.get(m.file.as_str()).copied().unwrap_or(0);
@@ -796,7 +800,7 @@ impl Metadata<'_> {
                 "MS:1001256": "fragment mass type mono",
             },
             "analysis_software": self.software(),
-            "threshold": {"XNova:crosslink q-value": self.fdr.0},
+            "threshold": {"XNova:CSM q-value": self.fdr.0, "XNova:crosslink q-value": self.fdr.0},
         }])
     }
 
@@ -1035,13 +1039,17 @@ mod test {
             "1\trun.mzML\tscan=5\t1\t1\tTT\tcrosslink\tGLEKVSTAAM[UNIMOD:35]QR\tTDYHFPNEWKLIR\t4\t10\tsp|P11111|ONE_HUMAN\tsp|P22222|TWO_HUMAN\tfalse\t3000.0\t3000.001\t3\t40.0\t0.0\t0.001",
             "2\trun.mzML\tscan=6\t1\t-1\tTD\tcrosslink\tGLEKVSTAAMQR\tRILKWENPFHYDT\t4\t4\tsp|P11111|ONE_HUMAN\trev_sp|P22222|TWO_HUMAN\tfalse\t3000.0\t3000.0\t3\t10.0\t0.5\t0.5",
             "3\trun.mzML\tscan=7\t1\t1\tTT\tloop\tGLEKVSTAAMQRK\t\t4\t13\tsp|P11111|ONE_HUMAN\t\ttrue\t1500.0\t1500.0\t2\t30.0\t0.0\t0.002",
+            // a weaker match of the first crosslink: its crosslink is at 1%, the match itself at 3%
+            "4\trun.mzML\tscan=8\t1\t1\tTT\tcrosslink\tGLEKVSTAAMQR\tTDYHFPNEWKLIR\t4\t10\tsp|P11111|ONE_HUMAN\tsp|P22222|TWO_HUMAN\tfalse\t3000.0\t3000.001\t3\t20.0\t0.03\t0.001",
         ];
         std::fs::write(dir.join("crosslinks.sage.tsv"), format!("{header}\n{}\n", rows.join("\n"))).unwrap();
         let get = |u: &Upload, e: &str| -> Value { serde_json::from_slice(u.endpoint(e).unwrap()).unwrap() };
 
+        // at 1%: the rows crosslinks_FDRfiltered.sage.tsv would hold (both q-values ≤ 1%)
         let passing = Upload::load(&dir, 1, Fdr::default()).unwrap();
         let matches = get(&passing, "get_xiview_matches");
-        assert_eq!(matches.as_array().unwrap().len(), 2, "the decoy pair is left out: {matches}");
+        assert_eq!(matches.as_array().unwrap().len(), 2, "the decoy pair and the match at 3% are left out: {matches}");
+        assert!(matches.as_array().unwrap().iter().all(|m| m["sp"] != "scan=8"));
         let peptides = get(&passing, "get_xiview_peptides");
         let first = &matches[0];
         let donor = &peptides[first["pi1"].as_u64().unwrap() as usize];
@@ -1073,10 +1081,12 @@ mod test {
         assert_eq!((one["name"].as_str(), one["accession"].as_str()), (Some("ONE"), Some("P11111")));
         assert_eq!(one["description"], "One protein");
 
-        // XNova's FDR: targets only, at any level
+        // at 5% the weaker match joins; never the decoy pair, at any level
+        let medium = Upload::load(&dir, 3, Fdr(0.05)).unwrap();
+        assert_eq!(get(&medium, "get_xiview_matches").as_array().unwrap().len(), 3);
         let all = Upload::load(&dir, 2, Fdr(1.0)).unwrap();
         let matches = get(&all, "get_xiview_matches");
-        assert_eq!(matches.as_array().unwrap().len(), 2, "never the decoy pair: {matches}");
+        assert_eq!(matches.as_array().unwrap().len(), 3, "never the decoy pair: {matches}");
         assert!(matches.as_array().unwrap().iter().all(|m| m["p"] == true));
         // the served match leads back to XNova's, and knows how xiSPEC writes its peptides
         let (m, s) = all.served(matches[0]["id"].as_str().unwrap()).unwrap();
@@ -1088,6 +1098,7 @@ mod test {
         // metadata
         let sip = get(&all, "get_xiview_spectrum_identification_protocols");
         assert_eq!((sip[0]["frag_tol"].as_f64(), sip[0]["frag_tol_unit"].as_str()), (Some(20.0), Some("ppm")));
+        assert_eq!(sip[0]["threshold"], json!({"XNova:CSM q-value": 1.0, "XNova:crosslink q-value": 1.0}));
         let enzymes = get(&all, "get_xiview_enzymes");
         assert_eq!(enzymes[0]["site_regexp"], "(?<=[KR])(?!P)");
         let mods = get(&all, "get_xiview_search_modifications");

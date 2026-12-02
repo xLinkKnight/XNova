@@ -13,7 +13,7 @@
 
 use super::Runner;
 use sage_cloudpath::Url;
-use sage_core::crosslink::{CrosslinkMatch, CrosslinkSettings, LinkKind, PairClass};
+use sage_core::crosslink::{CrosslinkMatch, CrosslinkSettings, LinkKind};
 use sage_core::database::IndexedDatabase;
 use sage_core::peptide::Peptide;
 use sage_core::scoring::Feature;
@@ -263,7 +263,9 @@ impl Runner {
         self.write_annotator("results.annotator.csv", rows)
     }
 
-    /// `crosslinks.annotator.csv`: target-target crosslink matches at 1% spectrum FDR
+    /// `crosslinks.annotator.csv`: the crosslink matches accepted at 1% FDR
+    /// (target-target, both the CSM and the crosslink q-value), the rows of
+    /// `crosslinks_FDRfiltered.sage.tsv`
     pub(super) fn write_annotator_crosslinks(
         &self,
         matches: &[CrosslinkMatch],
@@ -271,7 +273,7 @@ impl Runner {
     ) -> anyhow::Result<Url> {
         let rows = matches
             .iter()
-            .filter(|m| m.class == PairClass::TT && m.spectrum_q <= Q_CUTOFF)
+            .filter(|m| m.accepted(Q_CUTOFF))
             .map(|m| {
                 let sequence = crosslink_proforma(&self.database, settings, m);
                 (m.file_id, m.spec_id.clone(), sequence, m.charge)
@@ -284,7 +286,7 @@ impl Runner {
 #[cfg(test)]
 mod test {
     use super::super::crosslink_export::test::{csm, find, fixture};
-    use sage_core::crosslink::Reagent;
+    use sage_core::crosslink::{PairClass, Reagent};
     use sage_core::modification::Modification;
     use super::*;
 

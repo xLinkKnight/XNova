@@ -17,8 +17,10 @@ use sage_core::peptide::Peptide;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 
-/// Matches at or below this crosslink q-value pass (xiVIEW `PassThreshold`,
-/// ProXL default filter)
+/// The FDR of the viewer files, 1% as in `crosslinks_FDRfiltered.sage.tsv`:
+/// the matches accepted there ([`CrosslinkMatch::accepted`]: target-target,
+/// both q-values at or below it) are the rows of xiVIEW's CSV, pass in
+/// `crosslinks.mzid` and in ProXL's default filter (both q-values below it)
 pub const Q_CUTOFF: f32 = 0.01;
 
 /// Spectrum file formats, as far as the viewers care
@@ -234,9 +236,13 @@ pub(super) fn mz(mass: f32, charge: u8) -> f32 {
     mass / charge.max(1) as f32 + PROTON
 }
 
-/// `crosslinks_xiView.csv`. Loop-links are left out: xiVIEW's CSV cannot
-/// describe them. Returns the file and the number of loop-links skipped.
-pub fn xiview_csv(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> anyhow::Result<(Vec<u8>, usize)> {
+/// `crosslinks_xiView.csv`: the two-peptide matches XNova's reports accept
+/// at 1% FDR ([`Q_CUTOFF`], [`CrosslinkMatch::accepted`]), the crosslinks of
+/// `crosslinks_FDRfiltered.sage.tsv`. No decoys and one match per spectrum
+/// (below rank 1 the q-values are 1), so every row passes. Loop-links are
+/// left out: xiVIEW's CSV cannot describe them. Returns the file, its rows
+/// and the number of accepted loop-links left out.
+pub fn xiview_csv(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> anyhow::Result<(Vec<u8>, usize, usize)> {
     let mut wtr = csv::WriterBuilder::new().from_writer(vec![]);
     wtr.write_record([
         "PepSeq1", "PepPos1", "LinkPos1", "Protein1", "Decoy1",
@@ -254,9 +260,12 @@ pub fn xiview_csv(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> anyhow::Re
         .join(";");
     let tolerance = tolerance_text(ctx.fragment_tol);
     let linker = ctx.settings.linker_mass();
-    let mut loops = 0;
+    let (mut rows, mut loops) = (0, 0);
     for m in matches {
         ctx.progress.add(1);
+        if !m.accepted(Q_CUTOFF) {
+            continue;
+        }
         let Some(beta) = m.beta.filter(|_| m.kind == LinkKind::Inter) else {
             loops += 1;
             continue;
@@ -295,7 +304,8 @@ pub fn xiview_csv(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> anyhow::Re
             mz(m.expmass, m.charge).to_string(),
             mz(m.calcmass, m.charge).to_string(),
             linker.to_string(),
-            (if m.crosslink_q <= Q_CUTOFF { "True" } else { "False" }).to_string(),
+            // accepted: every row passes
+            "True".to_string(),
             m.rank.to_string(),
             peak_list,
             scan_id,
@@ -304,9 +314,10 @@ pub fn xiview_csv(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> anyhow::Re
             m.crosslink_q.to_string(),
             m.spectrum_q.to_string(),
         ])?;
+        rows += 1;
     }
     wtr.flush()?;
-    Ok((wtr.into_inner()?, loops))
+    Ok((wtr.into_inner()?, rows, loops))
 }
 
 // ---------------------------------------------------------------------------
@@ -501,7 +512,8 @@ pub fn proxl_xml(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> Option<Stri
     // search program and its annotation types
     let filterable = [
         ("crosslink q-value", "q-value of the crosslinked peptide pair (Sage target-decoy FDR)", "below", Some(Q_CUTOFF)),
-        ("PSM q-value", "q-value of the crosslink-spectrum match", "below", None),
+        // both by default: the matches of crosslinks_FDRfiltered.sage.tsv
+        ("PSM q-value", "q-value of the crosslink-spectrum match", "below", Some(Q_CUTOFF)),
         ("hyperscore", "Sage hyperscore over both peptides", "above", None),
         ("delta next", "hyperscore difference to the next best candidate", "above", None),
     ];
@@ -802,7 +814,7 @@ pub(super) mod test {
             csm(a, Some(b), (5, 2), PairClass::TT, 1, 0.001),
             csm(a, Some(decoy), (5, 3), PairClass::TD, 1, 0.2),
             csm(loop_pep, None, (2, 6), PairClass::TT, 1, 0.004),
-            // rank 2 matches are kept for xiVIEW, not for ProXL
+            // a rank 2 match: in neither file
             csm(b, Some(a), (2, 5), PairClass::TT, 2, 0.5),
         ];
         let files = vec![SpectrumFile::from_name("run01.mzML.gz")];
@@ -822,27 +834,35 @@ pub(super) mod test {
             starts: Default::default(),
         };
 
-        // xiVIEW: crosslinks only, decoys flagged, positions in the protein
-        let (csv, loops) = xiview_csv(&ctx, &matches).unwrap();
+        // xiVIEW: the crosslinks accepted at 1% (both q-values), positions in the protein;
+        // left out: the decoy pair, the rank 2 match, the loop-link and a match whose
+        // crosslink is at 1% but the match itself at 3%
+        let weaker = CrosslinkMatch {
+            spectrum_q: 0.03,
+            spec_id: "controllerType=0 controllerNumber=1 scan=4400".into(),
+            ..csm(a, Some(b), (5, 2), PairClass::TT, 1, 0.001)
+        };
+        let with_weaker: Vec<CrosslinkMatch> = matches.iter().cloned().chain([weaker]).collect();
+        let (csv, written, loops) = xiview_csv(&ctx, &with_weaker).unwrap();
         let text = String::from_utf8(csv.clone()).unwrap();
         let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split(',').collect()).collect();
-        assert_eq!(loops, 1);
-        assert_eq!(rows.len(), 4, "{text}");
+        assert_eq!((written, loops), (1, 1), "{text}");
+        assert_eq!(rows.len(), 2, "{text}");
         assert_eq!(rows[0][..4], ["PepSeq1", "PepPos1", "LinkPos1", "Protein1"]);
         // MAGLEK... starts at residue 1 of P11111, CDKEFR at residue 5 of P22222
         assert_eq!(rows[1][..6], ["MAGLEKVSTAAM(15.9949)QR", "1", "6", "sp|P11111|ONE_HUMAN", "False", "C(57.0215)DKEFR"]);
         assert_eq!(rows[1][6..10], ["5", "3", "sp|P22222|TWO_HUMAN", "False"]);
-        assert_eq!(rows[1][15], "True");
-        // the decoy keeps its target's position under the decoy protein name
-        assert_eq!(rows[2][5..10], ["C(57.0215)FEKDR", "5", "4", "rev_sp|P22222|TWO_HUMAN", "True"]);
-        assert_eq!(rows[2][15], "False");
-        assert_eq!(rows[3][16], "2");
+        assert_eq!((rows[1][15], rows[1][16]), ("True", "1"));
+        assert!(!text.contains("rev_") && !text.contains("scan=4400"), "{text}");
         assert!(text.contains("controllerType=0 controllerNumber=1 scan=4321"));
+        // a decoy keeps its target's position under the decoy protein name (crosslinks.mzid)
+        assert_eq!(*ctx.starts_of(decoy), vec![("rev_sp|P22222|TWO_HUMAN".to_string(), Some(5))]);
         // the uncompressed name: what xiVIEW and ProXL read
         assert!(text.contains(",run01.mzML,") && !text.contains(".gz"));
 
-        // ProXL: rank-1 target matches only
+        // ProXL: rank-1 target matches only; by default filtered on both q-values
         let xml = proxl_xml(&ctx, &matches).unwrap();
+        assert_eq!(xml.matches(r#"default_filter="true" default_filter_value="0.01""#).count(), 2, "{xml}");
         assert_eq!(xml.matches("<reported_peptide ").count(), 2, "{xml}");
         assert_eq!(xml.matches("<psm ").count(), 2);
         assert!(xml.contains(r#"type="crosslink""#) && xml.contains(r#"type="looplink""#));
@@ -955,7 +975,7 @@ pub(super) mod test {
             progress: Default::default(),
             starts: Default::default(),
         };
-        let (csv, _) = xiview_csv(&ctx, std::slice::from_ref(&m)).unwrap();
+        let (csv, _, _) = xiview_csv(&ctx, std::slice::from_ref(&m)).unwrap();
         assert!(String::from_utf8(csv).unwrap().contains(",run02.mgf,index=41,"));
         let xml = proxl_xml(&ctx, &[m]).unwrap();
         assert!(!xml.contains("scan_file_name") && !xml.contains("scan_number"));
