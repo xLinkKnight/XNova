@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v2.1.7] - 2026-12-02
 
 ### Added
 - **A retention-time check of every two-peptide match** (`retention_time`, on by default; sage-gui: Crosslinking tab, "Retention time check").
@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - The HEK293T BS3 entrapment search lost 5 crosslinks, its entrapment share going from 0.53% to 0.40%; two PhoX searches lost 1-4 each, their share of twins unchanged.
   - **Not a score term:** in the rank score the retention time made the target-decoy estimate optimistic (false pairs near the threshold fit it twice as often as decoys do), up to twice the true FDR at 1% in one library search (XNova-NN-rescoring-assessment).
   - **Scripts** that read `crosslinks.sage.tsv` by column position need to know.
+
+### Changed
+- **README benchmark** redone with XNova 2.1.7 (the same 17 searches). The three replicates keep 675 unique crosslinks at each tool's 1% FDR, 1.7% truly false, the lowest of the seven tools (2.1.6: 679, 2.2%); 645 after a score cutoff to a true 1%, as before. The library mixed 1:5 with HEK peptides is 0.7%, 0.4%, 2.0% and 1.9% false at 171, 671, 5,171 and 20,334 proteins (1.4%, 0.8%, 2.6%, 1.9%), and after SEC 1.3%, 1.1%, 2.8% and 2.2% (2.4%, 1.9%, 3.4%, 2.4%), with 3 correct crosslinks fewer over the eleven searches.
 
 ## [v2.1.6] - 2026-12-01
 
