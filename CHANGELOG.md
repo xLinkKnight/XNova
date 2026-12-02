@@ -8,9 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **A retention-time check of every two-peptide match** (`retention_time`, on by default; sage-gui: Crosslinking tab, "Retention time check").
-  - **What:** after the FDR, XNova learns how a crosslinked pair's retention time follows from the residues of its two peptides (a ridge regression per run, from the pairs accepted at 1%, cross-validated so no pair is predicted by a model it trained), and gives every pair its predicted retention time and its error in robust standard deviations: the new `rt_predicted` and `rt_error` columns of `crosslinks.sage.tsv`, after `partner_bonus`.
+  - **What:** after the FDR, XNova learns how a crosslinked pair's retention time follows from the residues of its two peptides, and gives every pair its predicted retention time and its error in robust standard deviations: the new `rt_predicted` and `rt_error` columns of `crosslinks.sage.tsv`, after `partner_bonus`.
+    - **The model:** a ridge regression per run, from the pairs accepted at 1%, cross-validated so no pair is predicted by a model it trained.
+    - **Then a curve:** a monotone curve of the retention time on that prediction, because the longest pairs elute earlier than their residues add up to (a pair of two long peptides of the ribosome library came at 81 min where the sum said 101). Each pair pulls the curve by at most 3 robust standard deviations.
   - **The check:** a match more than 5 off keeps its row with q = 1. The other q-values stay as they were, so it can only take matches out of the lists at 1%, never make their FDR estimate optimistic. The log says what it learned and took out.
-  - **Gain, at 1%:** twelve library searches with a known answer (the ribosome library of Matzinger 2022, the Cas9 library of Beveridge 2020) lost 39 of their 152 false crosslinks (26%) and 17 of 6,887 correct ones; RNA Pol II lost its one twin crosslink; the HEK293T BS3 entrapment and two PhoX searches lost 3-4 crosslinks each, their share of entrapment or twin crosslinks unchanged.
+  - **Gain, at 1%:**
+    - Twelve library searches with a known answer (the ribosome library of Matzinger 2022, the Cas9 library of Beveridge 2020) lost 38 of their 152 false crosslinks (25%), nearly all inter-protein, and 3 of 6,887 correct ones. Without the curve they lost 17 correct ones, most of them intra-protein pairs of two long peptides.
+    - RNA Pol II lost its one twin crosslink.
+    - The HEK293T BS3 entrapment search lost 5 crosslinks, its entrapment share going from 0.53% to 0.40%; two PhoX searches lost 1-4 each, their share of twins unchanged.
   - **Not a score term:** in the rank score the retention time made the target-decoy estimate optimistic (false pairs near the threshold fit it twice as often as decoys do), up to twice the true FDR at 1% in one library search (XNova-NN-rescoring-assessment).
   - **Scripts** that read `crosslinks.sage.tsv` by column position need to know.
 

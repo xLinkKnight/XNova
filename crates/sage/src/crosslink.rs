@@ -3687,10 +3687,9 @@ const OXIDATION: f32 = 15.994915;
 
 /// Matches more than this many robust standard deviations from their pair's
 /// predicted retention time keep their row with q = 1
-/// ([`retention_time_check`]). Correct pairs of the ribosome library and the
-/// Cas9 library sat at a median of 0.7 and a 90th percentile of 2; 5 took
-/// 39 of 152 false crosslinks out of twelve searches' lists at 1% and 17 of
-/// 6,887 correct ones (XNova-NN-rescoring-assessment.md).
+/// ([`retention_time_check`]). In twelve searches of the ribosome and Cas9
+/// libraries, 5 took 38 of 152 false crosslinks out of the lists at 1% and 3
+/// of 6,887 correct ones (XNova-NN-rescoring-assessment.md, 8).
 pub const RT_OUTLIER_SIGMAS: f32 = 5.0;
 
 /// Fewest confident pairs (all runs together) to learn the retention-time
@@ -3704,6 +3703,11 @@ const RT_MIN_RUN_PAIRS: usize = 60;
 /// Ridge weight on the residue counts (not on the intercept): keeps the
 /// model defined when a residue is missing from the confident pairs
 const RT_RIDGE: f64 = 1.0;
+
+/// Each confident pair pulls the retention-time curve ([`RtCurve`]) by at
+/// most this many robust standard deviations of the linear model's errors,
+/// so that one pair far off cannot bend the curve for its neighbours
+const RT_CURVE_CAP: f64 = 3.0;
 
 /// A peptide's residues as the retention-time model counts them: the 20
 /// residues, oxidised methionine apart from methionine; other modifications
@@ -3806,11 +3810,81 @@ fn median(values: &mut [f64]) -> f64 {
     }
 }
 
+/// 1.4826 x the median absolute deviation from the median: the robust
+/// standard deviation of `errors` (at least 0.001)
+fn robust_sd(errors: &[f64]) -> f64 {
+    let mut errors = errors.to_vec();
+    let centre = median(&mut errors);
+    let mut deviations: Vec<f64> = errors.iter().map(|e| (e - centre).abs()).collect();
+    (1.4826 * median(&mut deviations)).max(1e-3)
+}
+
+/// The retention time as a non-decreasing function of the linear model's
+/// prediction (isotonic regression): the residues do not add up linearly
+/// over the whole gradient, and the longest pairs elute earlier than their
+/// sum says. Points of equal prediction are pooled first, then adjacent
+/// blocks whose means decrease; the curve joins the blocks' means with
+/// straight lines and is flat beyond the first and last.
+#[derive(Clone, Debug, Default)]
+struct RtCurve {
+    /// the blocks' mean predictions (increasing) and mean retention times
+    centres: Vec<f64>,
+    values: Vec<f64>,
+}
+
+impl RtCurve {
+    fn fit(mut points: Vec<(f64, f64)>) -> RtCurve {
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // (sum of predictions, sum of retention times, points)
+        let mut blocks: Vec<(f64, f64, f64)> = Vec::with_capacity(points.len());
+        let mut i = 0;
+        while i < points.len() {
+            let (mut j, mut sp, mut sy) = (i, 0.0, 0.0);
+            while j < points.len() && points[j].0 == points[i].0 {
+                sp += points[j].0;
+                sy += points[j].1;
+                j += 1;
+            }
+            blocks.push((sp, sy, (j - i) as f64));
+            while blocks.len() > 1 {
+                let (a, b) = (blocks[blocks.len() - 2], blocks[blocks.len() - 1]);
+                if a.1 / a.2 <= b.1 / b.2 {
+                    break;
+                }
+                blocks.pop();
+                *blocks.last_mut().expect("two blocks") = (a.0 + b.0, a.1 + b.1, a.2 + b.2);
+            }
+            i = j;
+        }
+        RtCurve { centres: blocks.iter().map(|b| b.0 / b.2).collect(), values: blocks.iter().map(|b| b.1 / b.2).collect() }
+    }
+
+    fn at(&self, x: f64) -> f64 {
+        let n = self.centres.len();
+        if n == 0 {
+            return x;
+        }
+        if x <= self.centres[0] {
+            return self.values[0];
+        }
+        if x >= self.centres[n - 1] {
+            return self.values[n - 1];
+        }
+        // the first centre above x: 1 <= j <= n - 1
+        let j = self.centres.partition_point(|&c| c <= x);
+        let (x0, x1, y0, y1) = (self.centres[j - 1], self.centres[j], self.values[j - 1], self.values[j]);
+        y0 + (y1 - y0) / (x1 - x0) * (x - x0)
+    }
+}
+
 /// A retention-time model fitted on some confident pairs
 struct RtFit {
-    /// fitted on all of them
+    /// the linear model fitted on all of them
     full: [f64; RT_COUNTS + 1],
-    /// each of them predicted by the model of the other half
+    /// the curve on the linear prediction, learned from all of them
+    curve: RtCurve,
+    /// each of them predicted by the linear model and the curve of the other
+    /// half
     cross_validated: HashMap<usize, f64>,
     /// robust standard deviation of the cross-validated errors
     sigma: f64,
@@ -3819,24 +3893,50 @@ struct RtFit {
 }
 
 /// Fit on `train` (indices of confident pairs), two halves by a hash of the
-/// spectrum id, each predicted by the model of the other
+/// spectrum id, each predicted by the model of the other: the linear model
+/// of the residues, then the curve ([`RtCurve`]) of the retention time on its
+/// cross-validated predictions, each pair pulling the curve by at most
+/// [`RT_CURVE_CAP`] robust standard deviations of the linear model's errors.
+///
+/// The curve that predicts a half is learned from the other half's points.
+/// Learned from in-sample predictions instead (the linear model and the
+/// curve of one half together), it was too close to small runs: a robust sd
+/// of 0.56 min against 1.12 in one of RNA Pol II's runs, and two of Pol II's
+/// crosslinks set aside (XNova-NN-rescoring-assessment.md, 8).
 fn rt_model(matches: &[CrosslinkMatch], train: &[usize]) -> RtFit {
     let full = rt_fit(matches, train);
     let halves: [Vec<usize>; 2] = [0u64, 1].map(|h| train.iter().copied().filter(|&i| fnv1a(&matches[i].spec_id) & 1 == h).collect());
-    let mut cross_validated = HashMap::with_capacity(train.len());
+    let mut linear = HashMap::with_capacity(train.len());
     for k in 0..2 {
         let other = &halves[1 - k];
         let coef = if other.len() > RT_COUNTS + 1 { rt_fit(matches, other) } else { full };
         for &i in &halves[k] {
-            cross_validated.insert(i, rt_predict(&coef, &matches[i]));
+            linear.insert(i, rt_predict(&coef, &matches[i]));
         }
     }
-    let mut errors: Vec<f64> = train.iter().map(|&i| matches[i].rt as f64 - cross_validated[&i]).collect();
-    let centre = median(&mut errors);
-    let mut deviations: Vec<f64> = errors.iter().map(|e| (e - centre).abs()).collect();
-    let sigma = (1.4826 * median(&mut deviations)).max(1e-3);
+    let errors: Vec<f64> = train.iter().map(|&i| matches[i].rt as f64 - linear[&i]).collect();
+    let cap = RT_CURVE_CAP * robust_sd(&errors);
+    let points = |rows: &[usize]| -> Vec<(f64, f64)> {
+        rows.iter()
+            .map(|&i| {
+                let p = linear[&i];
+                (p, p + (matches[i].rt as f64 - p).clamp(-cap, cap))
+            })
+            .collect()
+    };
+    let curve = RtCurve::fit(points(train));
+    let mut cross_validated = HashMap::with_capacity(train.len());
+    for k in 0..2 {
+        let other = &halves[1 - k];
+        let theirs = if other.is_empty() { curve.clone() } else { RtCurve::fit(points(other)) };
+        for &i in &halves[k] {
+            cross_validated.insert(i, theirs.at(linear[&i]));
+        }
+    }
+    let errors: Vec<f64> = train.iter().map(|&i| matches[i].rt as f64 - cross_validated[&i]).collect();
+    let sigma = robust_sd(&errors);
     let (ys, ps): (Vec<f64>, Vec<f64>) = train.iter().map(|&i| (matches[i].rt as f64, cross_validated[&i])).unzip();
-    RtFit { full, cross_validated, sigma, r: pearson(&ys, &ps) }
+    RtFit { full, curve, cross_validated, sigma, r: pearson(&ys, &ps) }
 }
 
 fn pearson(x: &[f64], y: &[f64]) -> f64 {
@@ -3879,12 +3979,15 @@ pub struct RtCheck {
 /// pair's retention time, after the q-values are assigned.
 ///
 /// * **The model** is a ridge regression of the retention time on the
-///   residues of both peptides ([`rt_composition`]), learned per run from the
-///   target pairs accepted at 1% (both q-values); a run with fewer than
-///   [`RT_MIN_RUN_PAIRS`] uses the model of all runs together. Each
-///   confident pair is predicted by the model of the other half of them
-///   (two halves by spectrum), so none is predicted by a model it trained.
-///   With fewer than [`RT_MIN_PAIRS`] confident pairs nothing is checked.
+///   residues of both peptides ([`rt_composition`]), then a monotone curve of
+///   the retention time on its prediction ([`RtCurve`]: the residues do not
+///   add up linearly, and the longest pairs elute earlier than their sum
+///   says), learned per run from the target pairs accepted at 1% (both
+///   q-values); a run with fewer than [`RT_MIN_RUN_PAIRS`] uses the model of
+///   all runs together. Each confident pair is predicted by the model and
+///   curve of the other half of them (two halves by spectrum), so none is
+///   predicted by a model it trained. With fewer than [`RT_MIN_PAIRS`]
+///   confident pairs nothing is checked.
 /// * **Every two-peptide match**, targets and decoys, gets `rt_predicted` and
 ///   `rt_error` (in robust standard deviations of the run's confident pairs).
 /// * **A match more than [`RT_OUTLIER_SIGMAS`] off** keeps its row with
@@ -3898,9 +4001,10 @@ pub struct RtCheck {
 /// optimistic: false pairs near the threshold fit their predicted retention
 /// time about twice as often as decoys do (they are often half right), so
 /// they lost less to it than the decoys that estimate them. As a check, on
-/// 16 searches with a known answer or shuffled twins, it took 26% of the
-/// false crosslinks out of the libraries' lists at 1% (152 -> 113) for 0.25%
-/// of the correct ones, and Pol II's one twin.
+/// 16 searches with a known answer or shuffled twins, it took 25% of the
+/// false crosslinks out of the libraries' lists at 1% (152 -> 114) for 3 of
+/// 6,887 correct ones, and Pol II's one twin. Without the curve it took 17
+/// correct ones, 14 of them pairs of two long peptides.
 pub fn retention_time_check(matches: &mut [CrosslinkMatch]) -> Option<RtCheck> {
     let pairs: Vec<usize> = (0..matches.len())
         .filter(|&i| matches!((matches[i].kind, matches[i].beta), (LinkKind::Inter, Some(_))) && matches[i].rt.is_finite())
@@ -3935,7 +4039,7 @@ pub fn retention_time_check(matches: &mut [CrosslinkMatch]) -> Option<RtCheck> {
             check.r = (check.r.0.min(model.r), check.r.1.max(model.r));
         }
         for &i in rows {
-            let predicted = model.cross_validated.get(&i).copied().unwrap_or_else(|| rt_predict(&model.full, &matches[i]));
+            let predicted = model.cross_validated.get(&i).copied().unwrap_or_else(|| model.curve.at(rt_predict(&model.full, &matches[i])));
             let m = &mut matches[i];
             m.rt_predicted = predicted as f32;
             m.rt_error = ((m.rt as f64 - predicted) / model.sigma) as f32;
@@ -7193,12 +7297,74 @@ mod test {
         assert!(m[200].rt_error > RT_OUTLIER_SIGMAS && (m[200].spectrum_q, m[200].crosslink_q) == (1.0, 1.0));
         assert!(m[201].rt_error < -RT_OUTLIER_SIGMAS && m[201].spectrum_q == 1.0, "decoys alike");
         assert!(m[..200].iter().all(|x| x.rt_error.abs() <= RT_OUTLIER_SIGMAS && x.accepted(0.01)));
-        assert!((m[0].rt_predicted - rt_of(0, 0)).abs() < 0.5);
+        // within 1 min: the curve that predicts this half was learned on the
+        // predictions of a linear model the outlier helped to fit
+        assert!((m[0].rt_predicted - rt_of(0, 0)).abs() < 1.0, "{}", m[0].rt_predicted);
         assert!(m[202].accepted(0.01) && m[202].rt_error == 0.0, "the loop-link is untouched");
 
         // fewer than RT_MIN_PAIRS confident pairs: nothing is checked
         let mut few: Vec<CrosslinkMatch> = m[..50].iter().cloned().collect();
         assert!(retention_time_check(&mut few).is_none());
+    }
+
+    /// The curve on the linear prediction: points of equal prediction pool
+    /// first, then adjacent blocks whose means decrease; straight lines
+    /// between the blocks' means, flat beyond the ends
+    #[test]
+    fn rt_curve_pools_violators_and_is_flat_beyond_the_ends() {
+        let curve = RtCurve::fit(vec![(4.0, 5.0), (2.0, 3.0), (1.0, 1.0), (3.0, 1.0), (2.0, 1.0)]);
+        // (2, 3) and (2, 1) pool to (2, 2); (3, 1) lies below and pools with it
+        let close = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-12);
+        assert!(close(&curve.centres, &[1.0, 7.0 / 3.0, 4.0]), "{curve:?}");
+        assert!(close(&curve.values, &[1.0, 5.0 / 3.0, 5.0]), "{curve:?}");
+        assert!((curve.at(3.0) - 3.0).abs() < 1e-12);
+        assert_eq!((curve.at(-10.0), curve.at(1.0), curve.at(4.0), curve.at(99.0)), (1.0, 1.0, 5.0, 5.0));
+        assert_eq!(RtCurve::default().at(7.5), 7.5, "no curve: the prediction itself");
+    }
+
+    /// Long pairs elute earlier than their residues add up to: the curve
+    /// learns it, so none of them is set aside, while a match far off still is
+    #[test]
+    fn retention_time_check_follows_a_curved_gradient() {
+        use PairClass::*;
+        // the residues add up (2 min per A, 3 per W), but the gradient flattens
+        let rt_of = |a: u8, w: u8| {
+            let sum = 10.0 + 2.0 * a as f32 + 3.0 * w as f32;
+            if sum <= 40.0 {
+                sum
+            } else {
+                40.0 + 0.25 * (sum - 40.0)
+            }
+        };
+        let pair = |i: u32, a: u8, w: u8, rt: f32| {
+            let mut composition = [0u8; RT_COUNTS];
+            composition[0] = a;
+            composition[18] = w;
+            CrosslinkMatch {
+                spec_id: format!("scan={i}"),
+                composition,
+                rt,
+                spectrum_q: 0.001,
+                crosslink_q: 0.001,
+                ..csm(50.0, TT, LinkKind::Inter, i, Some(i + 10_000))
+            }
+        };
+        let mut m: Vec<CrosslinkMatch> = (0..800u32)
+            .map(|i| {
+                let (a, w) = ((i % 13) as u8, (i % 11) as u8);
+                let noise = ((i * 37 % 11) as f32 - 5.0) * 0.1;
+                pair(i, a, w, rt_of(a, w) + noise)
+            })
+            .collect();
+        // a match 20 min off, below the 1% threshold
+        m.push(CrosslinkMatch { spectrum_q: 0.5, crosslink_q: 0.5, ..pair(900, 6, 5, rt_of(6, 5) + 20.0) });
+        let check = retention_time_check(&mut m).expect("800 confident pairs");
+        assert_eq!((check.pairs, check.outliers), (800, 0), "{check:?}");
+        assert!(m[800].rt_error > RT_OUTLIER_SIGMAS && m[800].spectrum_q == 1.0);
+        assert!(m[..800].iter().all(|x| x.rt_error.abs() <= RT_OUTLIER_SIGMAS && x.accepted(0.01)));
+        // the longest pair, (12, 10): 64 min by its residues, 46 by the gradient
+        let longest = m.iter().find(|x| x.composition[0] == 12 && x.composition[18] == 10).expect("a (12, 10) pair");
+        assert!((longest.rt_predicted - rt_of(12, 10)).abs() < 2.0, "{}", longest.rt_predicted);
     }
 
     /// Only each spectrum's best match takes part in the FDR: the others

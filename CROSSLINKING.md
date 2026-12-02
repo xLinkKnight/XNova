@@ -911,7 +911,7 @@ Before them, with the retention-time check on, a line says what the check
 learned and took out:
 
 ```
-retention time: each pair's predicted from its residues by a model of 4094 confident pairs (1 of 1 runs with a model of their own; robust sd 3.57 min, r 0.963); 22 target matches at 1% more than 5 sd off keep q = 1 (3 unique crosslinks fewer)
+retention time: each pair's predicted from its residues by a model of 4094 confident pairs (1 of 1 runs with a model of their own; robust sd 3.61 min, r 0.967); 15 target matches at 1% more than 5 sd off keep q = 1 (1 unique crosslinks fewer)
 ```
 
 The CSMs are the rows of `crosslinks_FDRfiltered.sage.tsv` (and the High rows
@@ -1078,6 +1078,14 @@ q-values in its columns.
     nothing is checked. Each confident pair is predicted by a model learned from
     the other half of them (halves by spectrum), so none is predicted by a model
     it trained.
+  - **Then a curve:** the residues do not add up linearly over the whole
+    gradient; the longest pairs elute earlier than their sum says (in the
+    ribosome library, a pair of two long peptides at 81 min where the sum
+    said 101). A monotone curve (isotonic regression) of the retention time on
+    the regression's prediction corrects it. The curve that predicts a half is
+    learned from the other half, and each pair pulls it by at most 3 robust
+    standard deviations of the regression's errors, so one pair far off cannot
+    bend it for its neighbours.
   - **Every two-peptide match**, targets and decoys, gets `rt_predicted` and
     `rt_error`: its distance from the prediction in robust standard deviations
     of the run's confident pairs (1.4826 x the median absolute deviation).
@@ -1088,13 +1096,18 @@ q-values in its columns.
     many unique crosslinks went with them.
   - **On data with a known answer**, at 1%:
     - twelve searches of the ribosome library (Matzinger 2022) and the Cas9
-      library (Beveridge 2020): 39 of 152 false crosslinks went (26%), and 17 of
-      6,887 correct ones (0.25%); for example 757 crosslinks at 2.38% true FDR ->
-      748 at 1.34% (SEC fractions, 171 proteins);
+      library (Beveridge 2020): 38 of 152 false crosslinks went (25%), and 3 of
+      6,887 correct ones; for example 757 crosslinks at 2.38% true FDR -> 749 at
+      1.34% (SEC fractions, 171 proteins), none of them correct;
+    - nearly all that went are inter-protein crosslinks, where most false ones
+      are (35 of them), and none of those was correct;
+    - without the curve it took 17 correct crosslinks, 14 of them of two long
+      peptides, most of them intra-protein;
     - RNA Pol II (21 timsTOF runs, shuffled twins): 370 -> 369, and its one twin
       crosslink went;
-    - the HEK293T BS3 entrapment and two PhoX searches (shuffled twins): 3-4
-      fewer, their share of entrapment or twin crosslinks unchanged.
+    - the HEK293T BS3 entrapment: 1,489 -> 1,484, entrapment share 0.53% ->
+      0.40%; two PhoX searches (shuffled twins): 1-4 fewer, share of twins
+      unchanged.
   - **Why only a check:** as a term of the rank score, the retention time also
     separated true from false pairs (the most a cutoff that knows the answer
     keeps at a true 1% rose 5%), but it made the target-decoy estimate
