@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v2.1.8] - 2026-12-02
 
 ### Added
 - **FDR figures, as crosslink papers show them.** sage-gui draws them after every crosslink search into the results folder's `fdr` folder (SVG, PDF and PNG at 300 dpi, the numbers as TSV); **FDR figures** on the Annotated spectra tab draws them for opened results, and `sage-gui --fdr <results folder>` without a window.
