@@ -1060,6 +1060,7 @@ impl Runner {
         reporters: Option<&Reporters>,
         ctx: &super::crosslink_export::ExportContext,
     ) -> anyhow::Result<sage_cloudpath::Url> {
+        use super::crosslink_export::{mz_text, recorded_mz};
         let path = self.make_path(name);
         let db = &self.database;
 
@@ -1089,6 +1090,9 @@ impl Runner {
             "expmass",
             "calcmass",
             "charge",
+            "exp_mz",
+            "calc_mz",
+            "instrument_mz",
             "isotope_error",
             "precursor_ppm",
             "hyperscore",
@@ -1184,6 +1188,11 @@ impl Runner {
                 m.expmass.to_string(),
                 m.calcmass.to_string(),
                 m.charge.to_string(),
+                // the precursor's m/z the match was made against (XNova's own from MS1 when
+                // `precursor` > 0), its calculated m/z, and the m/z the file records
+                mz_text(m.expmass, m.charge),
+                mz_text(m.calcmass, m.charge),
+                recorded_mz(m.instrument_mz),
                 m.isotope_error.to_string(),
                 m.precursor_ppm.to_string(),
                 m.hyperscore.to_string(),
@@ -1285,6 +1294,7 @@ impl Runner {
             "intra_protein",
             "calcmass",
             "charge",
+            "calc_mz",
             "crosslink_q",
             "q_value",
             "score",
@@ -1317,6 +1327,8 @@ impl Runner {
                 m.intra_protein.to_string(),
                 m.calcmass.to_string(),
                 quant.charge.map_or(-1, i32::from).to_string(),
+                // empty when quantified over all charges (charge -1)
+                super::crosslink_export::mz_text(m.calcmass, quant.charge.unwrap_or(0)),
                 m.crosslink_q.to_string(),
                 quant.peak.q_value.to_string(),
                 quant.peak.score.to_string(),

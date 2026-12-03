@@ -1231,8 +1231,13 @@ other candidate stay in `crosslinks.sage.tsv`.
   pair with its `partner_bonus`), `Hyperscore` (the joint score), `Stub
   peaks` and `Topology peaks` (MS-cleavable linkers), `Crosslinker`.
 * **The spectrum:** `Spectrum file`, `Scan`, `RT [min]`, `Ion mobility
-  [1/K0]` (timsTOF), `Charge`, `Precursor m/z`, `Experimental mass [Da]`,
-  `Calculated mass [Da]` (neutral masses) and `Mass error [ppm]`.
+  [1/K0]` (timsTOF), `Charge`, `Precursor m/z` (of the precursor the match
+  was made against: the instrument's, or one XNova found in the MS1 scans or
+  a precursor list gave, `exp_mz` of `crosslinks.sage.tsv`), `Calculated m/z`
+  (the crosslink's at that charge), `Instrument m/z` (what the spectrum's file
+  records for its precursor), `Experimental mass [Da]`, `Calculated mass
+  [Da]` (neutral masses) and `Mass error [ppm]`. See
+  [Output columns](#output-columns) for the m/z values.
 * **Each peptide**, in columns of its own: `A` and `B` for a pair, `A` for a
   loop-link, and `A`, `B`, `C`, ... for the peptides of a multivalent species
   in its order (copies of one peptide each have their own), as many as the
@@ -1257,9 +1262,14 @@ crosslink q-value and the best CSM.
   `CSMs at 5% FDR` (how many spectra show it), then `Crosslink type`,
   `Topology`, `Peptides`, `Sequence` and `Crosslinks` as in the CSM report.
 * `Best score` and `Best hyperscore`, `Charges` (of its CSMs, `;` between
-  them), `Spectrum files` (how many have a CSM of it), `Crosslinker`, and its
-  best CSM: `Best CSM ID` (`psm_id`, also the `CSM ID` of the CSM report),
-  `Best CSM spectrum file` and `Best CSM scan`.
+  them), `Calculated mass [Da]` (one per crosslink: its peptides and links),
+  `Calculated m/z` (at each of `Charges`, in that order), `Spectrum files`
+  (how many have a CSM of it), `Crosslinker`, and its best CSM: `Best CSM ID`
+  (`psm_id`, also the `CSM ID` of the CSM report), `Best CSM spectrum file`,
+  `Best CSM scan`, `Best CSM charge`, `Best CSM precursor m/z`, `Best CSM
+  calculated m/z`, `Best CSM instrument m/z` and `Best CSM mass error [ppm]`
+  (as `Charge`, `Precursor m/z`, `Calculated m/z`, `Instrument m/z` and `Mass
+  error [ppm]` of the CSM report).
 * Each peptide's columns as in the CSM report, without its score: `Peptide`,
   `Modified peptide`, `Link sites`, `Proteins`, `Peptide start` and `Protein
   link sites`.
@@ -1287,6 +1297,27 @@ only, see `min_linked_peaks`). With two crosslink databases, `database_a` /
 instrument's, 1 and up those found in its MS1 scans or listed for it (see
 [Precursors](#precursors)); `expmass`, `charge` and `precursor_ppm` are that
 precursor's.
+
+**m/z values**, after `charge`:
+
+* `exp_mz`: the m/z of that precursor, `expmass` / `charge` + the proton
+  mass. For `precursor` 1 and up it is XNova's corrected value.
+* `calc_mz`: the crosslink's calculated (exact) m/z at `charge`, from
+  `calcmass`.
+* `instrument_mz`: the m/z the spectrum's file records for its precursor (the
+  instrument's, precursor 0), whichever precursor the match was made against.
+  For `precursor` 0 it is `exp_mz`, to the f32 precision the masses are held
+  in (about 0.0001); for 1 and up it shows what XNova changed.
+
+With an `isotope_error` (in Da), the monoisotopic m/z that `precursor_ppm`
+compares with `calc_mz` is `exp_mz` - `isotope_error` / `charge`. The values
+have 5 decimals and are empty when unknown. The CSM and unique-crosslink
+reports give them too (`Precursor m/z`, `Calculated m/z`, `Instrument m/z`),
+and the linear tables: `results.sage.tsv` (and `results.sage.parquet`) has
+`exp_mz` and `calc_mz` after `charge` (the linear search uses the instrument's
+precursor, so `exp_mz` is its m/z), `peptides.sage.tsv` `calc_mz` at each of
+its `charges`, and `crosslinks.lfq.tsv` `calc_mz` at its `charge` (empty when
+the charge is -1).
 
 `rank` orders a spectrum's matches by hyperscore (`report_psms` of them are
 written). Only rank 1 takes part in the FDR.

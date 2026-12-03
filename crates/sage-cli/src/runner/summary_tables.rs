@@ -233,6 +233,7 @@ pub fn peptides_tsv(rows: &[PeptideRow], filenames: &[String]) -> anyhow::Result
         "missed_cleavages",
         "calcmass",
         "charges",
+        "calc_mz",
         "psms",
         "spectrum_q",
         "peptide_q",
@@ -253,6 +254,8 @@ pub fn peptides_tsv(rows: &[PeptideRow], filenames: &[String]) -> anyhow::Result
     wtr.write_record(&headers)?;
     for r in rows {
         let charges = r.charges.iter().map(u8::to_string).collect::<Vec<_>>().join(";");
+        // the calculated m/z at each charge, in the order of `charges`
+        let calc_mz = r.charges.iter().map(|&z| super::crosslink_export::mz_text(r.calcmass, z)).collect::<Vec<_>>().join(";");
         let mut record = vec![
             r.peptide.clone(),
             r.sequence.clone(),
@@ -263,6 +266,7 @@ pub fn peptides_tsv(rows: &[PeptideRow], filenames: &[String]) -> anyhow::Result
             r.missed_cleavages.to_string(),
             float(r.calcmass),
             charges,
+            calc_mz,
             r.psms.iter().sum::<usize>().to_string(),
             float(r.spectrum_q),
             float(r.peptide_q),
@@ -406,6 +410,21 @@ mod test {
         assert_eq!(top.ms2_intensity, 200.0);
         assert_eq!(rows[1].peptide, "VSTAAM[+15.9949]QR");
         assert_eq!(rows[1].sequence, "VSTAAMQR");
+
+        // the calculated m/z at each charge, in the order of `charges`
+        let names = ["a.mzML".to_string(), "b.mzML".to_string()];
+        let text = String::from_utf8(peptides_tsv(&rows, &names).unwrap()).unwrap();
+        let mut lines = text.lines().map(|l| l.split('\t').collect::<Vec<_>>());
+        let header = lines.next().unwrap();
+        let col = |name: &str| header.iter().position(|h| *h == name).unwrap();
+        let first = lines.next().unwrap();
+        assert_eq!((first[col("charges")], col("calc_mz")), ("2;3", col("charges") + 1));
+        let mz: Vec<f64> = first[col("calc_mz")].split(';').map(|x| x.parse().unwrap()).collect();
+        assert_eq!(mz.len(), 2);
+        for (z, mz) in [2.0, 3.0].iter().zip(&mz) {
+            let mass = (mz - sage_core::mass::PROTON as f64) * z;
+            assert!((mass - top.calcmass as f64).abs() < 1e-4, "{mz} at {z}+ is {mass} Da, not {}", top.calcmass);
+        }
     }
 
     #[test]

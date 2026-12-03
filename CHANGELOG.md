@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **m/z values in the result files,** which gave each match's charge and neutral masses but not its m/z. Each is the m/z of a neutral mass at the match's charge, (mass + charge x 1.0072764) / charge, with 5 decimals; empty when unknown.
+  - **`crosslinks.sage.tsv` and `crosslinks_FDRfiltered.sage.tsv`,** after `charge`: `exp_mz`, the m/z of the precursor the match was made against (XNova's corrected one when `precursor` is 1 or more: found in the MS1 scans or listed by a precursor list); `calc_mz`, the crosslink's calculated m/z; `instrument_mz`, the m/z the spectrum's file records for its precursor. In a ribosome-library replicate, 2,225 of the 4,079 CSMs at 1% (55%) were made against a corrected precursor: for 907 the instrument had recorded a heavier isotope peak (1 to 6 neutrons up), for 1,222 XNova found another ion in the isolation window. Checked on that run and on RNA Pol II (timsTOF): every value agrees with the masses, the reports, `crosslinks_xiView.csv` and `crosslinks.mzid`.
+  - **`crosslinks_CSMs.csv`:** `Calculated m/z` and `Instrument m/z` after `Precursor m/z`.
+  - **`crosslinks_unique.csv`:** `Calculated mass [Da]` and `Calculated m/z` (at each of `Charges`) after `Charges`; after `Best CSM scan`, the best CSM's charge, precursor m/z, calculated m/z, instrument m/z and mass error.
+  - **Linear tables:** `exp_mz` and `calc_mz` after `charge` in `results.sage.tsv` and `results.sage.parquet`; `calc_mz` at each charge in `peptides.sage.tsv`, and at its charge in `crosslinks.lfq.tsv`.
+  - The new TSV columns are in the middle of the files: scripts that read them by column position need to know.
+
+### Changed
+- **One m/z in every file.** The m/z of `crosslinks.mzid`, `crosslinks_xiView.csv`, `crosslinks_proXL.xml` and `Precursor m/z` of `crosslinks_CSMs.csv` are worked out in f64 as the new columns. They were f32 sums, which could differ in the last digit.
+
 ## [v2.1.8] - 2026-12-02
 
 ### Added

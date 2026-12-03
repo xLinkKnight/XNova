@@ -1338,6 +1338,11 @@ pub struct CrosslinkMatch {
     /// instrument's, 1 and up those found in its MS1 scans or listed for it
     /// (`precursors`)
     pub precursor: u8,
+    /// The m/z the spectrum's file records for its precursor (the
+    /// instrument's, precursor 0), whichever precursor the match was made
+    /// against: for one found in the MS1 scans, `expmass` is that one's. NaN
+    /// when the spectrum has none
+    pub instrument_mz: f32,
     pub rt: f32,
     pub expmass: f32,
     pub calcmass: f32,
@@ -2481,8 +2486,11 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
             pairs_scored += scored;
         }
         let guessed = !matches!(query.precursors.first().and_then(|p| p.charge), Some(_) if !self.scorer.override_precursor_charge);
+        // the precursor m/z the file records, beside the one each match was made against
+        let instrument_mz = query.precursors.first().map_or(f32::NAN, |p| p.mz);
         for m in &mut found {
             m.charge_guessed = guessed;
+            m.instrument_mz = instrument_mz;
         }
         found.sort_by(|a, b| b.hyperscore.total_cmp(&a.hyperscore));
         let keep = self.scorer.report_psms.max(1);

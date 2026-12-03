@@ -11,7 +11,7 @@
 use sage_core::crosslink::{CrosslinkMatch, CrosslinkSettings, LinkKind, PairClass, Reagent};
 use sage_core::database::{IndexedDatabase, PeptideIx};
 use sage_core::ion_series::Kind;
-use sage_core::mass::{Tolerance, PROTON};
+use sage_core::mass::Tolerance;
 use sage_core::modification::{ModId, ModificationSpecificity};
 use sage_core::peptide::Peptide;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -232,8 +232,30 @@ fn tolerance_text(t: Tolerance) -> String {
     }
 }
 
+/// A precursor's m/z at `charge` from its neutral mass, worked out in f64 as
+/// the m/z columns of the TSVs and reports ([`mz_text`]), so every file gives
+/// the same value
 pub(super) fn mz(mass: f32, charge: u8) -> f32 {
-    mass / charge.max(1) as f32 + PROTON
+    sage_core::spectral_library::precursor_mz(mass as f64, charge.max(1)) as f32
+}
+
+/// A precursor's m/z at `charge` from its neutral mass, to the 5 decimals
+/// its f32 mass carries (as the spectral library's `PrecursorMz`); empty
+/// without a charge
+pub(super) fn mz_text(mass: f32, charge: u8) -> String {
+    if charge == 0 || !mass.is_finite() {
+        return String::new();
+    }
+    format!("{:.5}", sage_core::spectral_library::precursor_mz(mass as f64, charge))
+}
+
+/// An m/z as the spectrum's file recorded it; empty when unknown
+pub(super) fn recorded_mz(mz: f32) -> String {
+    if mz.is_finite() && mz > 0.0 {
+        format!("{mz:.5}")
+    } else {
+        String::new()
+    }
 }
 
 /// `crosslinks_xiView.csv`: the two-peptide matches XNova's reports accept
@@ -764,6 +786,8 @@ pub(super) mod test {
             overlap: Default::default(),
             charge: 4,
             precursor: 0,
+            // the instrument's precursor: (2500 + 4 x 1.0072764) / 4
+            instrument_mz: 626.00728,
             rt: 12.5,
             expmass: 2500.0,
             calcmass: 2500.001,
@@ -797,6 +821,19 @@ pub(super) mod test {
             species: None,
             fragments: None,
         }
+    }
+
+    /// m/z from a neutral mass and a charge, in f64, the same in every file;
+    /// empty without a charge or a recorded m/z
+    #[test]
+    fn mz_from_mass_and_charge() {
+        // (2500 + 4 x 1.0072764) / 4
+        assert_eq!(mz_text(2500.0, 4), "626.00728");
+        assert!((mz(2500.0, 4) as f64 - 626.0072764).abs() < 1e-4);
+        assert_eq!(mz_text(4000.0, 1), "4001.00728");
+        assert_eq!((mz_text(2500.0, 0), mz_text(f32::NAN, 2)), (String::new(), String::new()));
+        assert_eq!(recorded_mz(626.25812), "626.25812");
+        assert_eq!((recorded_mz(f32::NAN), recorded_mz(0.0)), (String::new(), String::new()));
     }
 
     /// Writes both exports; with `SAGE_EXPORT_DIR` set they are also saved there

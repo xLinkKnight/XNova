@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
-use parquet::data_type::{BoolType, ByteArray, FloatType, Int64Type};
+use parquet::data_type::{BoolType, ByteArray, DoubleType, FloatType, Int64Type};
 use parquet::file::writer::SerializedColumnWriter;
 use parquet::{
     basic::ZstdLevel,
@@ -42,6 +42,8 @@ pub fn build_schema() -> Result<Type, parquet::errors::ParquetError> {
             required float expmass;
             required float calcmass;
             required int32 charge;
+            required double exp_mz;
+            required double calc_mz;
             required int32 peptide_len;
             required int32 missed_cleavages;
             required boolean semi_enzymatic;
@@ -114,6 +116,15 @@ fn write_reporter_ions(
 
     column.close()?;
     Ok(())
+}
+
+/// A precursor's m/z at `charge` from its neutral mass; NaN without a charge
+fn mz(mass: f32, charge: u8) -> f64 {
+    if charge == 0 {
+        f64::NAN
+    } else {
+        sage_core::spectral_library::precursor_mz(mass as f64, charge)
+    }
 }
 
 fn write_null_column(
@@ -209,6 +220,9 @@ pub fn serialize_features(
         write_col!(expmass, FloatType);
         write_col!(calcmass, FloatType);
         write_col!(charge, Int32Type);
+        // the precursor's m/z and the peptide's calculated m/z, as the TSV's
+        write_col!(|f: &Feature| mz(f.expmass, f.charge), DoubleType);
+        write_col!(|f: &Feature| mz(f.calcmass, f.charge), DoubleType);
         write_col!(peptide_len, Int32Type);
         write_col!(missed_cleavages, Int32Type);
         write_col!(
@@ -572,4 +586,53 @@ pub fn serialize_lfq<H: BuildHasher>(
 
     rg.close()?;
     writer.into_inner()
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    use parquet::record::RowAccessor;
+
+    /// `exp_mz` and `calc_mz` follow `charge`: the m/z of the masses at the
+    /// match's charge, NaN without one
+    #[test]
+    fn features_carry_their_mz() {
+        let builder: sage_core::database::Builder = serde_json::from_value(serde_json::json!({
+            "fasta": "test.fasta",
+            "enzyme": {"min_len": 4, "max_len": 30},
+            "peptide_min_mass": 300.0,
+        }))
+        .unwrap();
+        let fasta = sage_core::fasta::Fasta::parse(">sp|P11111|ONE_HUMAN\nMAGLEKVSTAAMQRCDKEFR\n".into(), "rev_", true);
+        let db = builder.make_parameters().unwrap().build(fasta);
+        assert!(!db.peptides.is_empty());
+        let feature = Feature {
+            peptide_idx: sage_core::database::PeptideIx(0),
+            expmass: 2500.0,
+            calcmass: 2500.001,
+            charge: 4,
+            label: 1,
+            ..Default::default()
+        };
+        let no_charge = Feature { charge: 0, ..feature.clone() };
+        let bytes = serialize_features(&[feature, no_charge], &[], &["run.mzML".to_string()], &db).unwrap();
+
+        let path = std::env::temp_dir().join(format!("sage-parquet-mz-{}.parquet", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let reader = SerializedFileReader::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let names: Vec<String> =
+            reader.metadata().file_metadata().schema_descr().root_schema().get_fields().iter().map(|f| f.name().to_string()).collect();
+        let at = names.iter().position(|n| n == "charge").unwrap();
+        assert_eq!(&names[at + 1..at + 3], ["exp_mz", "calc_mz"]);
+        let rows: Vec<_> = reader.get_row_iter(None).unwrap().map(|r| r.unwrap()).collect();
+        let _ = std::fs::remove_file(&path);
+
+        // (2500 + 4 x 1.0072764) / 4, and the f32 calculated mass alike
+        let proton = sage_core::mass::PROTON as f64;
+        assert!((rows[0].get_double(at + 1).unwrap() - 626.0072764).abs() < 1e-6);
+        let calc = (2500.001f32 as f64 + 4.0 * proton) / 4.0;
+        assert_eq!(rows[0].get_double(at + 2).unwrap(), calc);
+        assert!(rows[1].get_double(at + 1).unwrap().is_nan() && rows[1].get_double(at + 2).unwrap().is_nan());
+    }
 }

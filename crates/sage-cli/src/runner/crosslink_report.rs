@@ -15,7 +15,7 @@
 //! in its proteins (`ONE_HUMAN:K12-TWO_HUMAN:K3`), from the protein sequences
 //! of the FASTA.
 
-use super::crosslink_export::{mz, ExportContext};
+use super::crosslink_export::{mz_text, recorded_mz, ExportContext};
 use sage_core::crosslink::{link_key, rank_score, CrosslinkMatch, LinkKind, Overlap};
 use sage_core::database::PeptideIx;
 
@@ -249,6 +249,8 @@ pub fn csm_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames: &[
         "Ion mobility [1/K0]",
         "Charge",
         "Precursor m/z",
+        "Calculated m/z",
+        "Instrument m/z",
         "Experimental mass [Da]",
         "Calculated mass [Da]",
         "Mass error [ppm]",
@@ -289,7 +291,12 @@ pub fn csm_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames: &[
             fixed(m.rt as f64, 3),
             if m.ims > 0.0 { fixed(m.ims as f64, 4) } else { String::new() },
             m.charge.to_string(),
-            fixed(mz(m.expmass, m.charge) as f64, 5),
+            // the m/z of the precursor the match was made against (XNova's own from
+            // the MS1 scans when `precursor` > 0), its calculated m/z, and the m/z
+            // the spectrum's file records
+            mz_text(m.expmass, m.charge),
+            mz_text(m.calcmass, m.charge),
+            recorded_mz(m.instrument_mz),
             fixed(m.expmass as f64, 4),
             fixed(m.calcmass as f64, 4),
             fixed(m.precursor_ppm as f64, 2),
@@ -348,11 +355,18 @@ pub fn unique_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames:
         "Best score",
         "Best hyperscore",
         "Charges",
+        "Calculated mass [Da]",
+        "Calculated m/z",
         "Spectrum files",
         "Crosslinker",
         "Best CSM ID",
         "Best CSM spectrum file",
         "Best CSM scan",
+        "Best CSM charge",
+        "Best CSM precursor m/z",
+        "Best CSM calculated m/z",
+        "Best CSM instrument m/z",
+        "Best CSM mass error [ppm]",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -385,11 +399,20 @@ pub fn unique_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames:
             fixed(rank_score(best), 2),
             fixed(best.hyperscore, 2),
             charges.iter().map(|z| z.to_string()).collect::<Vec<_>>().join(";"),
+            // one calculated mass per crosslink (its peptides and links), at each
+            // of its charges in the order of `Charges`
+            fixed(best.calcmass as f64, 4),
+            charges.iter().map(|&z| mz_text(best.calcmass, z)).collect::<Vec<_>>().join(";"),
             files.len().to_string(),
             linker.clone(),
             best.psm_id.to_string(),
             file,
             best.spec_id.clone(),
+            best.charge.to_string(),
+            mz_text(best.expmass, best.charge),
+            mz_text(best.calcmass, best.charge),
+            recorded_mz(best.instrument_mz),
+            fixed(best.precursor_ppm as f64, 2),
         ]);
         record.extend(peptide_columns(ctx, best, blocks, false));
         wtr.write_record(&record)?;
@@ -594,5 +617,78 @@ mod test {
         assert_eq!((looped["Confidence"].as_str(), looped["Crosslink type"].as_str()), ("Medium", "Loop-link"));
         assert_eq!((looped["CSMs at 1% FDR"].as_str(), looped["CSMs at 5% FDR"].as_str()), ("0", "1"));
         assert_eq!(unique_crosslinks(&matches).len(), 2);
+    }
+
+    /// Both reports give the m/z of the precursor a match was made against,
+    /// the calculated m/z and the m/z the spectrum's file records
+    #[test]
+    fn reports_give_the_precursor_calculated_and_instrument_mz() {
+        let (db, statics, variables, proteins) = fixture();
+        let settings = CrosslinkSettings::default();
+        let files = vec![SpectrumFile::from_name("run01.raw")];
+        let ctx = ExportContext {
+            db: &db,
+            settings: &settings,
+            files: &files,
+            proteins: &proteins,
+            fasta_name: "test.fasta",
+            fragment_tol: Tolerance::Ppm(-10.0, 10.0),
+            ion_kinds: &[Kind::B, Kind::Y],
+            static_mods: &statics,
+            variable_mods: &variables,
+            precursor_tol: Tolerance::Ppm(-10.0, 10.0),
+            version: "test",
+            progress: Default::default(),
+            starts: Default::default(),
+        };
+        let a = find(&db, "MAGLEKVSTAAM[+15.9949]QR", false);
+        let b = find(&db, "C[+57.021465]DKEFR", false);
+        let names = ["run01.raw".to_string()];
+        // 2500 Da at 4+, a precursor XNova found in the MS1 scans: the instrument
+        // recorded the second isotope peak, a quarter of a neutron higher
+        let mut best = csm(a, Some(b), (5, 2), PairClass::TT, 1, 0.002);
+        best.psm_id = 11;
+        best.hyperscore = 50.0;
+        best.precursor = 1;
+        best.instrument_mz = 626.25812;
+        // the same crosslink at 3+, the instrument's precursor
+        let mut other = best.clone();
+        other.psm_id = 12;
+        other.spectrum_q = 0.004;
+        other.hyperscore = 40.0;
+        other.charge = 3;
+        other.precursor = 0;
+        other.instrument_mz = 834.34061;
+        let matches = vec![other, best];
+
+        let (bytes, ..) = csm_report(&ctx, &matches, &names).unwrap();
+        let rows = read(bytes);
+        let row = rows.iter().find(|r| r["CSM ID"] == "11").unwrap();
+        // (2500 + 4 x 1.0072764) / 4 and (2500.001 + 4 x 1.0072764) / 4
+        assert_eq!(
+            [&row["Charge"], &row["Precursor m/z"], &row["Calculated m/z"], &row["Instrument m/z"]],
+            ["4", "626.00728", "626.00752", "626.25812"]
+        );
+        assert_eq!((row["Experimental mass [Da]"].as_str(), row["Calculated mass [Da]"].as_str()), ("2500.0000", "2500.0010"));
+        let row = rows.iter().find(|r| r["CSM ID"] == "12").unwrap();
+        assert_eq!([&row["Precursor m/z"], &row["Calculated m/z"]], ["834.34061", "834.34094"]);
+
+        let (bytes, ..) = unique_report(&ctx, &matches, &names).unwrap();
+        let rows = read(bytes);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row["Charges"], "3;4");
+        assert_eq!((row["Calculated mass [Da]"].as_str(), row["Calculated m/z"].as_str()), ("2500.0010", "834.34094;626.00752"));
+        assert_eq!(row["Best CSM ID"], "11");
+        assert_eq!(
+            [
+                &row["Best CSM charge"],
+                &row["Best CSM precursor m/z"],
+                &row["Best CSM calculated m/z"],
+                &row["Best CSM instrument m/z"],
+                &row["Best CSM mass error [ppm]"],
+            ],
+            ["4", "626.00728", "626.00752", "626.25812", "0.40"]
+        );
     }
 }

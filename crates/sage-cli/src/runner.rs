@@ -1552,6 +1552,9 @@ impl Runner {
         record.push_field(ryu::Buffer::new().format(feature.expmass).as_bytes());
         record.push_field(ryu::Buffer::new().format(feature.calcmass).as_bytes());
         record.push_field(itoa::Buffer::new().format(feature.charge).as_bytes());
+        // the precursor's m/z (the instrument's) and the peptide's calculated m/z
+        record.push_field(crosslink_export::mz_text(feature.expmass, feature.charge).as_bytes());
+        record.push_field(crosslink_export::mz_text(feature.calcmass, feature.charge).as_bytes());
         record.push_field(itoa::Buffer::new().format(feature.peptide_len).as_bytes());
         record.push_field(
             itoa::Buffer::new()
@@ -1717,6 +1720,8 @@ impl Runner {
             "expmass",
             "calcmass",
             "charge",
+            "exp_mz",
+            "calc_mz",
             "peptide_len",
             "missed_cleavages",
             "semi_enzymatic",
