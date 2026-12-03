@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v2.1.9] - 2026-12-03
 
 ### Added
 - **m/z values in the result files,** which gave each match's charge and neutral masses but not its m/z. Each is the m/z of a neutral mass at the match's charge, (mass + charge x 1.0072764) / charge, with 5 decimals; empty when unknown.
