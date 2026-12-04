@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v2.1.10] - 2026-12-04
 
 ### Added
 - **Ion mobility in the result files (timsTOF).** They gave each match's 1/K0 (`ion_mobility`, the apex the instrument recorded); now they also give its collision cross section and the width of its precursor's peak along 1/K0, which the instrument does not record (its PASEF isolation window has one width for every precursor of a run: 24 scans on a timsTOF SCP, 25 on a timsTOF Pro).
