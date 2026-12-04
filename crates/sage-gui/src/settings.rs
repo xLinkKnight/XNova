@@ -1183,6 +1183,9 @@ pub struct Settings {
     /// timsTOF 1/K0 on timsrust's linear scale instead of the instrument's
     /// calibration (`bruker_config.ion_mobility_scale`)
     pub linear_mobility: bool,
+    /// Measure each timsTOF precursor's peak along 1/K0: start, end, FWHM
+    /// (`bruker_config.mobility_peaks`, on by default)
+    pub mobility_peaks: bool,
     /// Align runs with a straight line (`retention_time_alignment: linear`)
     /// instead of the nonlinear warp
     pub linear_alignment: bool,
@@ -1281,6 +1284,7 @@ impl Default for Settings {
             include_unlabelled: true,
             crosslink: Crosslink::default(),
             linear_mobility: false,
+            mobility_peaks: true,
             linear_alignment: false,
             entrapment_tag: String::new(),
             localization: false,
@@ -1672,13 +1676,19 @@ impl Settings {
         }
 
         let mut top = self.extra.clone();
-        // the one key of bruker_config the GUI edits; the rest stays as loaded
+        // the keys of bruker_config the GUI edits; the rest stays as loaded
         let bruker = top.entry("bruker_config").or_insert_with(|| json!({}));
         if let Some(bruker) = bruker.as_object_mut() {
             if self.linear_mobility {
                 bruker.insert("ion_mobility_scale".into(), json!("linear"));
             } else {
                 bruker.remove("ion_mobility_scale");
+            }
+            // on is the default: written only when off
+            if self.mobility_peaks {
+                bruker.remove("mobility_peaks");
+            } else {
+                bruker.insert("mobility_peaks".into(), json!(false));
             }
         }
         if top.get("bruker_config").and_then(Value::as_object).is_some_and(|b| b.is_empty()) {
@@ -1963,6 +1973,11 @@ impl Settings {
                 .and_then(|b| b.get("ion_mobility_scale"))
                 .and_then(Value::as_str)
                 == Some("linear"),
+            mobility_peaks: top
+                .get("bruker_config")
+                .and_then(|b| b.get("mobility_peaks"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
             extra: unknown_keys(Some(top), TOP_KEYS),
             extra_database: unknown_keys(db, DATABASE_KEYS),
             extra_enzyme: unknown_keys(enzyme, ENZYME_KEYS),
@@ -2445,6 +2460,15 @@ mod test {
         calibrated.linear_mobility = false;
         assert_eq!(calibrated.to_json(&[])["bruker_config"], json!({"ms2": {}}), "the rest of bruker_config stays");
         assert!(Settings::default().to_json(&[]).get("bruker_config").is_none());
+        // ion mobility peaks: measured by default (not written), off written and read back
+        assert!(back.mobility_peaks && Settings::default().mobility_peaks);
+        let mut no_peaks = Settings::default();
+        no_peaks.mobility_peaks = false;
+        assert_eq!(no_peaks.to_json(&[])["bruker_config"], json!({"mobility_peaks": false}));
+        assert!(!Settings::from_json(&no_peaks.to_json(&[])).unwrap().mobility_peaks);
+        let mut on_again = Settings::from_json(&no_peaks.to_json(&[])).unwrap();
+        on_again.mobility_peaks = true;
+        assert!(on_again.to_json(&[]).get("bruker_config").is_none());
         assert!(back.clip_n_term_met);
         // off is Sage's default: not written
         assert!(Settings::default().to_json(&[]).get("database").and_then(|d| d.get("clip_n_term_met")).is_none());

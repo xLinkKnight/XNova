@@ -150,6 +150,12 @@ impl MobilityCalibration {
         Ok(Self { models, frame_models, dominant, precursors })
     }
 
+    /// One model for every frame, no precursors (tests)
+    #[cfg(test)]
+    pub(crate) fn single(model: MobilityModel) -> Self {
+        Self { models: vec![model], frame_models: HashMap::new(), dominant: 0, precursors: HashMap::new() }
+    }
+
     /// The model of `frame` (its `Frames.Id`); a frame without one uses the
     /// model of most frames
     pub fn frame(&self, frame: usize) -> &MobilityModel {

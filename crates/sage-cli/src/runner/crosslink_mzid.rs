@@ -697,6 +697,7 @@ mod test {
             version: "test",
             progress: Default::default(),
             starts: Default::default(),
+            ion_mobility: true,
         }
     }
 

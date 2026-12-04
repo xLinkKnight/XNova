@@ -3133,6 +3133,11 @@ fn spectra_tab(ui: &mut Ui, s: &mut Settings) {
                 let r = ui.radio_value(&mut s.linear_mobility, false, "calibrated (instrument model)");
                 r | ui.radio_value(&mut s.linear_mobility, true, "linear")
             });
+        row(ui, "timsTOF ion mobility peaks", "Measure each DDA-PASEF precursor's peak along 1/K0: a Gaussian \
+            fitted to its ions in its parent MS1 frame. The results then give its start and end (the centre \
+            -/+ 2 sigma, 95% of its ions) and FWHM next to its 1/K0 and CCS. Peaks with fewer than 20 ion hits \
+            are left empty. It decodes each run's MS1 frames: a few seconds per run.",
+            |ui| ui.checkbox(&mut s.mobility_peaks, "measure start, end and FWHM"));
     });
 }
 

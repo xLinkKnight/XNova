@@ -606,6 +606,13 @@ fn timstof(list: &mut List, mut b: Map<String, Value>) {
     if let Some(v) = take(&mut b, "ion_mobility_scale") {
         list.item("ion mobility", text(&v));
     }
+    if let Some(v) = take(&mut b, "mobility_peaks") {
+        let measured = v.as_bool() != Some(false);
+        list.item(
+            "ion mobility peaks",
+            if measured { "measured (a Gaussian in each precursor's parent MS1 frame)" } else { "not measured" }.to_string(),
+        );
+    }
     if let Some(Value::Object(mut ms2)) = take(&mut b, "ms2") {
         if let Some(v) = take(&mut ms2, "spectrum_processing_params") {
             list.item("MS2 processing", text(&v));

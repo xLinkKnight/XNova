@@ -25,7 +25,20 @@ use sage_core::lfq::{Peak, PrecursorId};
 use sage_core::scoring::Feature;
 use sage_core::tmt::TmtQuant;
 
-pub fn build_schema() -> Result<Type, parquet::errors::ParquetError> {
+/// The ion mobility columns: only for spectra that have ion mobility (timsTOF)
+const MOBILITY_COLUMNS: [&str; 7] = [
+    "ion_mobility",
+    "predicted_mobility",
+    "delta_mobility",
+    "ccs",
+    "ion_mobility_start",
+    "ion_mobility_end",
+    "ion_mobility_fwhm",
+];
+
+/// The schema of `results.sage.parquet`; without `ion_mobility` (Thermo,
+/// Orbitrap data) it has none of the [`MOBILITY_COLUMNS`]
+pub fn build_schema(ion_mobility: bool) -> Result<Type, parquet::errors::ParquetError> {
     let msg = r#"
         message schema {
             required int64 psm_id;
@@ -61,6 +74,10 @@ pub fn build_schema() -> Result<Type, parquet::errors::ParquetError> {
             required float ion_mobility;
             required float predicted_mobility;
             required float delta_mobility;
+            required float ccs;
+            required float ion_mobility_start;
+            required float ion_mobility_end;
+            required float ion_mobility_fwhm;
             required int32 matched_peaks;
             required int32 longest_b;
             required int32 longest_y;
@@ -81,7 +98,12 @@ pub fn build_schema() -> Result<Type, parquet::errors::ParquetError> {
             }
         }
     "#;
-    parquet::schema::parser::parse_message_type(msg)
+    let msg: String = msg
+        .lines()
+        .filter(|line| ion_mobility || !MOBILITY_COLUMNS.iter().any(|c| line.trim() == format!("required float {c};")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    parquet::schema::parser::parse_message_type(&msg)
 }
 
 /// Caller must guarantee that `reporter_ions` is not an empty slice
@@ -127,6 +149,16 @@ fn mz(mass: f32, charge: u8) -> f64 {
     }
 }
 
+/// A precursor's CCS (Å²) from its 1/K0 at the m/z of `mass` and `charge`;
+/// NaN without an ion mobility or a charge
+fn ccs(ims: f32, mass: f32, charge: u8) -> f32 {
+    if ims > 0.0 && charge > 0 {
+        sage_core::spectrum::ccs(ims as f64, mz(mass, charge), charge) as f32
+    } else {
+        f32::NAN
+    }
+}
+
 fn write_null_column(
     mut column: SerializedColumnWriter,
     length: usize,
@@ -144,7 +176,9 @@ pub fn serialize_features(
     filenames: &[String],
     database: &IndexedDatabase,
 ) -> Result<Vec<u8>, parquet::errors::ParquetError> {
-    let schema = build_schema()?;
+    // the ion mobility columns only for spectra that have it (timsTOF)
+    let ion_mobility = features.iter().any(|f| f.ims > 0.0);
+    let schema = build_schema(ion_mobility)?;
 
     let options = WriterProperties::builder()
         .set_compression(parquet::basic::Compression::ZSTD(ZstdLevel::try_new(3)?))
@@ -240,9 +274,16 @@ pub fn serialize_features(
         write_col!(aligned_rt, FloatType);
         write_col!(predicted_rt, FloatType);
         write_col!(delta_rt_model, FloatType);
-        write_col!(ims, FloatType);
-        write_col!(predicted_ims, FloatType);
-        write_col!(delta_ims_model, FloatType);
+        if ion_mobility {
+            write_col!(ims, FloatType);
+            write_col!(predicted_ims, FloatType);
+            write_col!(delta_ims_model, FloatType);
+            // the precursor's CCS (A^2) and its peak along 1/K0, as the TSV's; NaN where unknown
+            write_col!(|f: &Feature| ccs(f.ims, f.expmass, f.charge), FloatType);
+            write_col!(|f: &Feature| f.ims_peak.map_or(f32::NAN, |p| p.start), FloatType);
+            write_col!(|f: &Feature| f.ims_peak.map_or(f32::NAN, |p| p.end), FloatType);
+            write_col!(|f: &Feature| f.ims_peak.map_or(f32::NAN, |p| p.fwhm), FloatType);
+        }
         write_col!(matched_peaks, Int32Type);
         write_col!(longest_b, Int32Type);
         write_col!(longest_y, Int32Type);
@@ -625,6 +666,8 @@ mod test {
             reader.metadata().file_metadata().schema_descr().root_schema().get_fields().iter().map(|f| f.name().to_string()).collect();
         let at = names.iter().position(|n| n == "charge").unwrap();
         assert_eq!(&names[at + 1..at + 3], ["exp_mz", "calc_mz"]);
+        // spectra without ion mobility (an Orbitrap mzML): none of its columns
+        assert!(!names.iter().any(|n| MOBILITY_COLUMNS.contains(&n.as_str())), "{names:?}");
         let rows: Vec<_> = reader.get_row_iter(None).unwrap().map(|r| r.unwrap()).collect();
         let _ = std::fs::remove_file(&path);
 
@@ -634,5 +677,47 @@ mod test {
         let calc = (2500.001f32 as f64 + 4.0 * proton) / 4.0;
         assert_eq!(rows[0].get_double(at + 2).unwrap(), calc);
         assert!(rows[1].get_double(at + 1).unwrap().is_nan() && rows[1].get_double(at + 2).unwrap().is_nan());
+    }
+
+    /// `ccs` and the peak's start, end and FWHM follow `delta_mobility`; NaN
+    /// where unknown
+    #[test]
+    fn features_carry_their_mobility_peak() {
+        let builder: sage_core::database::Builder = serde_json::from_value(serde_json::json!({
+            "fasta": "test.fasta",
+            "enzyme": {"min_len": 4, "max_len": 30},
+            "peptide_min_mass": 300.0,
+        }))
+        .unwrap();
+        let fasta = sage_core::fasta::Fasta::parse(">sp|P11111|ONE_HUMAN\nMAGLEKVSTAAMQRCDKEFR\n".into(), "rev_", true);
+        let db = builder.make_parameters().unwrap().build(fasta);
+        let peak = sage_core::spectrum::MobilityPeak { start: 0.95, end: 1.01, fwhm: 0.035 };
+        let feature = Feature {
+            peptide_idx: sage_core::database::PeptideIx(0),
+            expmass: 2500.0,
+            calcmass: 2500.001,
+            charge: 4,
+            label: 1,
+            ims: 0.98,
+            ims_peak: Some(peak),
+            ..Default::default()
+        };
+        let thermo = Feature { ims: 0.0, ims_peak: None, ..feature.clone() };
+        let bytes = serialize_features(&[feature, thermo], &[], &["run.d".to_string()], &db).unwrap();
+
+        let path = std::env::temp_dir().join(format!("sage-parquet-ims-{}.parquet", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let reader = SerializedFileReader::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let names: Vec<String> =
+            reader.metadata().file_metadata().schema_descr().root_schema().get_fields().iter().map(|f| f.name().to_string()).collect();
+        let at = names.iter().position(|n| n == "delta_mobility").unwrap();
+        assert_eq!(&names[at + 1..at + 5], ["ccs", "ion_mobility_start", "ion_mobility_end", "ion_mobility_fwhm"]);
+        let rows: Vec<_> = reader.get_row_iter(None).unwrap().map(|r| r.unwrap()).collect();
+        let _ = std::fs::remove_file(&path);
+
+        let expected = sage_core::spectrum::ccs(0.98f32 as f64, mz(2500.0, 4), 4) as f32;
+        assert_eq!(rows[0].get_float(at + 1).unwrap(), expected);
+        assert_eq!([rows[0].get_float(at + 2).unwrap(), rows[0].get_float(at + 3).unwrap(), rows[0].get_float(at + 4).unwrap()], [0.95, 1.01, 0.035]);
+        assert!((1..=4).all(|k| rows[1].get_float(at + k).unwrap().is_nan()));
     }
 }

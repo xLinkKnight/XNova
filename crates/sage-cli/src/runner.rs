@@ -1517,7 +1517,9 @@ impl Runner {
         self.finish_qc(Some(&outputs.features), &filenames)?;
         Ok(outputs.ms1)
     }
-    pub fn serialize_feature(&self, feature: &Feature, filenames: &[String]) -> csv::ByteRecord {
+    /// A row of `results.sage.tsv`; `ion_mobility`: the search's spectra
+    /// carry ion mobility, and the row its columns (see [`Self::write_features`])
+    pub fn serialize_feature(&self, feature: &Feature, filenames: &[String], ion_mobility: bool) -> csv::ByteRecord {
         let mut record = csv::ByteRecord::new();
 
         record.push_field(itoa::Buffer::new().format(feature.psm_id).as_bytes());
@@ -1576,13 +1578,20 @@ impl Runner {
         record.push_field(ryu::Buffer::new().format(feature.aligned_rt).as_bytes());
         record.push_field(ryu::Buffer::new().format(feature.predicted_rt).as_bytes());
         record.push_field(ryu::Buffer::new().format(feature.delta_rt_model).as_bytes());
-        record.push_field(ryu::Buffer::new().format(feature.ims).as_bytes());
-        record.push_field(ryu::Buffer::new().format(feature.predicted_ims).as_bytes());
-        record.push_field(
-            ryu::Buffer::new()
-                .format(feature.delta_ims_model)
-                .as_bytes(),
-        );
+        if ion_mobility {
+            record.push_field(ryu::Buffer::new().format(feature.ims).as_bytes());
+            record.push_field(ryu::Buffer::new().format(feature.predicted_ims).as_bytes());
+            record.push_field(
+                ryu::Buffer::new()
+                    .format(feature.delta_ims_model)
+                    .as_bytes(),
+            );
+            // the precursor's CCS, and its peak along 1/K0 (timsTOF DDA-PASEF)
+            record.push_field(crosslink_export::ccs_text(feature.ims, feature.expmass, feature.charge).as_bytes());
+            for value in crosslink_export::mobility_peak_texts(feature.ims_peak) {
+                record.push_field(value.as_bytes());
+            }
+        }
         record.push_field(itoa::Buffer::new().format(feature.matched_peaks).as_bytes());
         record.push_field(itoa::Buffer::new().format(feature.longest_b).as_bytes());
         record.push_field(itoa::Buffer::new().format(feature.longest_y).as_bytes());
@@ -1735,9 +1744,23 @@ impl Runner {
             "aligned_rt",
             "predicted_rt",
             "delta_rt_model",
-            "ion_mobility",
-            "predicted_mobility",
-            "delta_mobility",
+        ];
+        let mut csv_headers = csv_headers;
+        // the ion mobility columns only for spectra that have it (timsTOF):
+        // Thermo and Orbitrap data have none, and get none of its columns
+        let ion_mobility = features.iter().any(|f| f.ims > 0.0);
+        if ion_mobility {
+            csv_headers.extend([
+                "ion_mobility",
+                "predicted_mobility",
+                "delta_mobility",
+                "ccs",
+                "ion_mobility_start",
+                "ion_mobility_end",
+                "ion_mobility_fwhm",
+            ]);
+        }
+        csv_headers.extend([
             "matched_peaks",
             "longest_b",
             "longest_y",
@@ -1752,8 +1775,7 @@ impl Runner {
             "protein_q",
             "protein_group_q",
             "ms2_intensity",
-        ];
-        let mut csv_headers = csv_headers;
+        ]);
         if self.database.silac.is_some() {
             csv_headers.push("silac_channel");
         }
@@ -1769,7 +1791,7 @@ impl Runner {
         wtr.write_byte_record(&headers)?;
         for record in features
             .into_par_iter()
-            .map(|feat| self.serialize_feature(feat, filenames))
+            .map(|feat| self.serialize_feature(feat, filenames, ion_mobility))
             .collect::<Vec<_>>()
         {
             wtr.write_byte_record(&record)?;

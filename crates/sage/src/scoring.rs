@@ -110,6 +110,10 @@ pub struct Feature {
     pub delta_rt_model: f32,
     /// Ion mobility
     pub ims: f32,
+    /// The precursor's peak along 1/K0, where it was measured (timsTOF
+    /// DDA-PASEF)
+    #[serde(skip_serializing)]
+    pub ims_peak: Option<crate::spectrum::MobilityPeak>,
     /// Predicted ion mobility, if enabled
     pub predicted_ims: f32,
     /// Difference between predicted & observed ion mobility
@@ -629,6 +633,7 @@ impl<'db> Scorer<'db> {
                     .unwrap()
                     .inverse_ion_mobility
                     .unwrap_or(0.0),
+                ims_peak: query.precursors.first().and_then(|p| p.mobility_peak),
                 delta_mass,
                 isotope_error,
                 average_ppm: score.ppm_difference,

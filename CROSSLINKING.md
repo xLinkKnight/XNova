@@ -1231,7 +1231,9 @@ other candidate stay in `crosslinks.sage.tsv`.
   pair with its `partner_bonus`), `Hyperscore` (the joint score), `Stub
   peaks` and `Topology peaks` (MS-cleavable linkers), `Crosslinker`.
 * **The spectrum:** `Spectrum file`, `Scan`, `RT [min]`, `Ion mobility
-  [1/K0]` (timsTOF), `Charge`, `Precursor m/z` (of the precursor the match
+  [1/K0]`, `CCS [A^2]`, `Ion mobility start [1/K0]`, `Ion mobility end
+  [1/K0]` and `Ion mobility FWHM [1/K0]` (timsTOF: see
+  [Ion mobility](#ion-mobility)), `Charge`, `Precursor m/z` (of the precursor the match
   was made against: the instrument's, or one XNova found in the MS1 scans or
   a precursor list gave, `exp_mz` of `crosslinks.sage.tsv`), `Calculated m/z`
   (the crosslink's at that charge), `Instrument m/z` (what the spectrum's file
@@ -1263,13 +1265,16 @@ crosslink q-value and the best CSM.
   `Topology`, `Peptides`, `Sequence` and `Crosslinks` as in the CSM report.
 * `Best score` and `Best hyperscore`, `Charges` (of its CSMs, `;` between
   them), `Calculated mass [Da]` (one per crosslink: its peptides and links),
-  `Calculated m/z` (at each of `Charges`, in that order), `Spectrum files`
-  (how many have a CSM of it), `Crosslinker`, and its best CSM: `Best CSM ID`
-  (`psm_id`, also the `CSM ID` of the CSM report), `Best CSM spectrum file`,
-  `Best CSM scan`, `Best CSM charge`, `Best CSM precursor m/z`, `Best CSM
-  calculated m/z`, `Best CSM instrument m/z` and `Best CSM mass error [ppm]`
-  (as `Charge`, `Precursor m/z`, `Calculated m/z`, `Instrument m/z` and `Mass
-  error [ppm]` of the CSM report).
+  `Calculated m/z` (at each of `Charges`, in that order), `Ion mobility
+  [1/K0]` and `CCS [A^2]` (timsTOF: at each of `Charges`, the median of its
+  CSMs at that charge; an empty slot for a charge without one), `Spectrum
+  files` (how many have a CSM of it), `Crosslinker`, and its best CSM: `Best
+  CSM ID` (`psm_id`, also the `CSM ID` of the CSM report), `Best CSM spectrum
+  file`, `Best CSM scan`, `Best CSM charge`, `Best CSM precursor m/z`, `Best
+  CSM calculated m/z`, `Best CSM instrument m/z`, `Best CSM mass error [ppm]`,
+  `Best CSM ion mobility [1/K0]`, `Best CSM CCS [A^2]` and `Best CSM ion
+  mobility start`, `end` and `FWHM [1/K0]` (as the CSM report's columns of
+  those names).
 * Each peptide's columns as in the CSM report, without its score: `Peptide`,
   `Modified peptide`, `Link sites`, `Proteins`, `Peptide start` and `Protein
   link sites`.
@@ -1318,6 +1323,60 @@ and the linear tables: `results.sage.tsv` (and `results.sage.parquet`) has
 precursor, so `exp_mz` is its m/z), `peptides.sage.tsv` `calc_mz` at each of
 its `charges`, and `crosslinks.lfq.tsv` `calc_mz` at its `charge` (empty when
 the charge is -1).
+
+### Ion mobility
+
+**Ion mobility values** (timsTOF), after `ion_mobility`:
+
+* `ion_mobility`: the precursor's 1/K0 (V·s/cm²), the apex the instrument
+  recorded for it (`Precursors.ScanNumber`), on the instrument's calibrated
+  scale (`bruker_config.ion_mobility_scale`).
+* `ccs`: its collision cross section in Å², from `ion_mobility`, `exp_mz` and
+  `charge`: the Mason-Schamp equation with nitrogen as the drift gas at
+  305 K, as Bruker's software converts timsTOF mobilities. 2 decimals.
+* `ion_mobility_start`, `ion_mobility_end` and `ion_mobility_fwhm`: the
+  precursor's peak along 1/K0, a Gaussian fitted to its ions in its parent
+  MS1 frame (the frame the instrument picked it from). `start` and `end` are
+  the Gaussian's centre -/+ 2 sigma (95% of its ions, `start` the lower 1/K0)
+  and `fwhm` its full width at half maximum (2.355 sigma). 5 decimals.
+
+A timsTOF does not record how wide a precursor's peak is: its PASEF isolation
+window has the same width for every precursor of a run (24 scans on a timsTOF
+SCP, 25 on a timsTOF Pro), centred on the recorded apex. So XNova measures it:
+
+* it sums the parent frame's ions within 15 ppm of the precursor's first four
+  isotope peaks (its largest peak when it has no charge) at each scan, within
+  0.05 1/K0 of the apex, after moving the m/z windows (by up to 25 ppm) onto
+  the precursor's own peaks, since the raw m/z scale is a few ppm off;
+* it smooths the profile a little (sigma 0.001 1/K0), climbs from the recorded
+  apex to the top of the peak that holds it, and fits a Gaussian to that peak
+  (down to a tenth of its height, or to the valley before a neighbouring
+  peak), taking the smoothing back out of its width;
+* a peak with fewer than 20 ion hits between its start and end is too thin to
+  measure, and its columns are left empty.
+
+The Gaussian's centre is midway between `start` and `end`; it need not be
+the recorded apex exactly. Neighbouring MS1 frames are not added: the peak of
+one precursor moves from frame to frame, so a sum of several frames is wider
+than any of them. On RNA Pol II (timsTOF SCP, 21 runs), 96% of the CSMs at 1%
+got a peak, with a median FWHM of 0.012 1/K0 (1/K0 / FWHM 72), and the
+recorded apex lay between `start` and `end` for 97.7% of all rows. Measuring takes a few seconds per run (it decodes the MS1
+frames, which hold most of a run's data); `bruker_config.mobility_peaks:
+false` (sage-gui: Tolerances & spectra > timsTOF ion mobility peaks) turns it
+off.
+
+**Only for spectra with ion mobility.** Thermo instruments have no ion
+mobility, so a search of Thermo `.raw` files (or of any spectra without it,
+Orbitrap mzML or MGF) has none of these columns: the crosslink TSVs, both
+reports, `results.sage.tsv` and `results.sage.parquet` leave every ion
+mobility column out, `ion_mobility` and the CSM report's `Ion mobility [1/K0]`
+included. A search with timsTOF data has them, empty in the rows of any other
+runs. timsTOF data read from mzML gets `ccs` but no peak (there are no MS1
+frames to measure, nor for DIA-PASEF runs, which have no DDA precursors). The CSM
+and unique-crosslink reports give them too (1/K0 to 4 decimals), and the
+linear tables: `results.sage.tsv` (and `results.sage.parquet`, NaN where
+unknown) has `ccs`, `ion_mobility_start`, `ion_mobility_end` and
+`ion_mobility_fwhm` after `delta_mobility`.
 
 `rank` orders a spectrum's matches by hyperscore (`report_psms` of them are
 written). Only rank 1 takes part in the FDR.

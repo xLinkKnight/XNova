@@ -1416,6 +1416,9 @@ pub struct CrosslinkMatch {
     pub charge_guessed: bool,
     /// Precursor inverse ion mobility (0 if the instrument doesn't report one)
     pub ims: f32,
+    /// The precursor's peak along 1/K0, where it was measured (timsTOF
+    /// DDA-PASEF)
+    pub ims_peak: Option<crate::spectrum::MobilityPeak>,
     /// q-value of the match itself (CSM level)
     pub spectrum_q: f32,
     /// q-value of its crosslink: the unique peptide pair + sites, scored by
@@ -1681,15 +1684,14 @@ struct Hypothesis {
     params: KernelParams,
 }
 
-/// The precursor's ion mobility on each match
+/// The precursor's ion mobility, and its peak along 1/K0, on each match
 fn with_ims(query: &ProcessedSpectrum, mut found: Vec<CrosslinkMatch>) -> Vec<CrosslinkMatch> {
-    let ims = query
-        .precursors
-        .first()
-        .and_then(|p| p.inverse_ion_mobility)
-        .unwrap_or_default();
+    let precursor = query.precursors.first();
+    let ims = precursor.and_then(|p| p.inverse_ion_mobility).unwrap_or_default();
+    let peak = precursor.and_then(|p| p.mobility_peak);
     for m in &mut found {
         m.ims = ims;
+        m.ims_peak = peak;
     }
     found
 }

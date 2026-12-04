@@ -486,6 +486,8 @@ impl PrecursorFinder {
                 inverse_ion_mobility: precursor.inverse_ion_mobility,
                 isolation_target: precursor.isolation_target,
                 allowed_charges: None,
+                // measured for the recorded ion, not this one
+                mobility_peak: None,
             })
             .collect()
     }

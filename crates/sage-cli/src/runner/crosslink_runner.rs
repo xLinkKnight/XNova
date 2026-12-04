@@ -28,6 +28,11 @@ use std::time::Instant;
 const FDR_CUTOFF: f32 = 0.01;
 /// Target-target CSMs that pass [`FDR_CUTOFF`], same columns as `crosslinks.sage.tsv`
 const FDR_FILTERED: &str = "crosslinks_FDRfiltered.sage.tsv";
+
+/// The ion mobility columns of the crosslink TSVs, after `rt`: only for
+/// spectra with ion mobility ([`ExportContext::ion_mobility`])
+pub(super) const MOBILITY_COLUMNS: [&str; 5] =
+    ["ion_mobility", "ccs", "ion_mobility_start", "ion_mobility_end", "ion_mobility_fwhm"];
 /// The proteins the linear search found, which the crosslink search was
 /// narrowed to (`linear_proteins`), with their FASTA headers
 pub const LINEAR_PROTEINS: &str = "LinearProteins.fasta";
@@ -861,6 +866,8 @@ impl Runner {
                 version: &version,
                 progress: Default::default(),
                 starts: Default::default(),
+                // ion mobility columns only for spectra that have it (timsTOF)
+                ion_mobility: matches.iter().any(|m| m.ims > 0.0),
             };
 
             // Only the accepted results: target-target CSMs at 1% FDR whose
@@ -1060,7 +1067,7 @@ impl Runner {
         reporters: Option<&Reporters>,
         ctx: &super::crosslink_export::ExportContext,
     ) -> anyhow::Result<sage_cloudpath::Url> {
-        use super::crosslink_export::{mz_text, recorded_mz};
+        use super::crosslink_export::{ccs_text, mobility_peak_texts, mz_text, recorded_mz};
         let path = self.make_path(name);
         let db = &self.database;
 
@@ -1106,29 +1113,37 @@ impl Runner {
             "pairs_scored",
             "stub_peaks",
             "rt",
-            "ion_mobility",
-            "spectrum_q",
-            "crosslink_q",
-            "topology",
-            "species",
-            "topology_peaks",
-            "overlap",
-            "precursor",
-            "diagnostic_ions",
-            "diagnostic_bonus",
-            "partners",
-            "partner_margin",
-            "partner_mean",
-            "partner_sd",
-            "stub_intensity",
-            "partner_bonus",
-            "rt_predicted",
-            "rt_error",
-            "charge_guessed",
         ]
         .into_iter()
         .map(String::from)
         .collect::<Vec<_>>();
+        // the ion mobility columns: only for spectra that have it (timsTOF)
+        if ctx.ion_mobility {
+            headers.extend(MOBILITY_COLUMNS.map(String::from));
+        }
+        headers.extend(
+            [
+                "spectrum_q",
+                "crosslink_q",
+                "topology",
+                "species",
+                "topology_peaks",
+                "overlap",
+                "precursor",
+                "diagnostic_ions",
+                "diagnostic_bonus",
+                "partners",
+                "partner_margin",
+                "partner_mean",
+                "partner_sd",
+                "stub_intensity",
+                "partner_bonus",
+                "rt_predicted",
+                "rt_error",
+                "charge_guessed",
+            ]
+            .map(String::from),
+        );
         let linker_ions = ctx.settings.linker_ions();
         // the link residues' positions in their proteins: a and b, and for
         // multivalent species one column per peptide (up to the valency + 1)
@@ -1206,7 +1221,13 @@ impl Runner {
                 m.pairs_scored.to_string(),
                 m.stub_peaks.to_string(),
                 m.rt.to_string(),
-                m.ims.to_string(),
+            ];
+            if ctx.ion_mobility {
+                // 1/K0, CCS, and the precursor's peak along 1/K0 (start, end, FWHM)
+                let [start, end, fwhm] = mobility_peak_texts(m.ims_peak);
+                record.extend([m.ims.to_string(), ccs_text(m.ims, m.expmass, m.charge), start, end, fwhm]);
+            }
+            record.extend([
                 m.spectrum_q.to_string(),
                 m.crosslink_q.to_string(),
                 topology(m),
@@ -1227,7 +1248,7 @@ impl Runner {
                 number_or_empty(m.rt_error),
                 // searched at a charge of its own choosing: an FDR group of its own
                 m.charge_guessed.to_string(),
-            ];
+            ]);
             record.extend(absolute_positions(ctx, m, letters.len()));
             if silac {
                 let peptides: Vec<_> = match &m.species {
@@ -1376,6 +1397,7 @@ mod test {
             version: "test",
             progress: Default::default(),
             starts: Default::default(),
+            ion_mobility: true,
         };
         // MAGLEK... is residue 1 on of ONE, CDKEFR 5 on of TWO, STKPLEK 16 on of TWO
         let a = find(&db, "MAGLEKVSTAAM[+15.9949]QR", false);

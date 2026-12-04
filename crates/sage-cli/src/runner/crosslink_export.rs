@@ -116,6 +116,10 @@ pub struct ExportContext<'a> {
     pub progress: crate::progress::Counter,
     /// Where each peptide is in its proteins, found once per peptide
     pub starts: StartsCache,
+    /// The search's spectra carry ion mobility (timsTOF): the files get their
+    /// ion mobility columns. Without it (Thermo .raw, Orbitrap mzML) every
+    /// crosslink file leaves them out: there is nothing to fill them with
+    pub ion_mobility: bool,
 }
 
 /// [`protein_starts`] of each peptide, kept: a peptide is in many matches,
@@ -255,6 +259,30 @@ pub(super) fn recorded_mz(mz: f32) -> String {
         format!("{mz:.5}")
     } else {
         String::new()
+    }
+}
+
+/// A precursor's collision cross section (Å²) from its 1/K0 (`ims`), at the
+/// m/z of its neutral `mass` and `charge` ([`sage_core::spectrum::ccs`]);
+/// `None` without an ion mobility or a charge
+pub(super) fn ccs(ims: f32, mass: f32, charge: u8) -> Option<f64> {
+    (ims > 0.0 && charge > 0 && mass.is_finite() && mass > 0.0).then(|| {
+        let mz = sage_core::spectral_library::precursor_mz(mass as f64, charge);
+        sage_core::spectrum::ccs(ims as f64, mz, charge)
+    })
+}
+
+/// [`ccs`] to 2 decimals; empty without one
+pub(super) fn ccs_text(ims: f32, mass: f32, charge: u8) -> String {
+    ccs(ims, mass, charge).map(|v| format!("{v:.2}")).unwrap_or_default()
+}
+
+/// A precursor's peak along 1/K0: its start, end and FWHM to 5 decimals;
+/// empty where it was not measured (not timsTOF DDA-PASEF, or too few ions)
+pub(super) fn mobility_peak_texts(peak: Option<sage_core::spectrum::MobilityPeak>) -> [String; 3] {
+    match peak {
+        Some(p) => [format!("{:.5}", p.start), format!("{:.5}", p.end), format!("{:.5}", p.fwhm)],
+        None => Default::default(),
     }
 }
 
@@ -816,6 +844,7 @@ pub(super) mod test {
             rt_error: f32::NAN,
             charge_guessed: false,
             ims: 0.0,
+            ims_peak: None,
             spectrum_q: 0.001,
             crosslink_q: q,
             species: None,
@@ -869,6 +898,7 @@ pub(super) mod test {
             version: "test",
             progress: Default::default(),
             starts: Default::default(),
+            ion_mobility: true,
         };
 
         // xiVIEW: the crosslinks accepted at 1% (both q-values), positions in the protein;
@@ -1011,6 +1041,7 @@ pub(super) mod test {
             version: "test",
             progress: Default::default(),
             starts: Default::default(),
+            ion_mobility: true,
         };
         let (csv, _, _) = xiview_csv(&ctx, std::slice::from_ref(&m)).unwrap();
         assert!(String::from_utf8(csv).unwrap().contains(",run02.mgf,index=41,"));

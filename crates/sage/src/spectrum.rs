@@ -44,6 +44,36 @@ pub struct Precursor {
     /// `z` for charge `z` (see [`crate::precursor_finder::MobilityBands`]).
     /// `None`: any charge
     pub allowed_charges: Option<u32>,
+    /// The precursor's peak along the ion mobility axis, where it was
+    /// measured (timsTOF DDA-PASEF, in its MS1 frames)
+    pub mobility_peak: Option<MobilityPeak>,
+}
+
+/// A precursor's peak along the ion mobility axis, in 1/K0 (V·s/cm²): the
+/// Gaussian fitted to it in its parent MS1 frame (timsTOF DDA-PASEF,
+/// `sage_cloudpath::mobility_peaks`)
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct MobilityPeak {
+    /// the Gaussian's centre less two sigma: 95% of the ions lie between
+    /// `start` and `end`
+    pub start: f32,
+    /// the Gaussian's centre plus two sigma
+    pub end: f32,
+    /// full width at half maximum (2.355 sigma)
+    pub fwhm: f32,
+}
+
+/// The collision cross section (Å²) of an ion of `mz` and `charge` at
+/// `one_over_k0` (V·s/cm²): the Mason-Schamp equation with nitrogen as the
+/// drift gas at 305 K, as Bruker's software converts timsTOF mobilities
+pub fn ccs(one_over_k0: f64, mz: f64, charge: u8) -> f64 {
+    // (3/16) (e / N0) sqrt(2 pi / k_B), in Å² for masses in Da and 1/K0 in V·s/cm²
+    const MASON_SCHAMP: f64 = 18_509.863_216_340_5;
+    const NITROGEN: f64 = 28.013;
+    const TEMPERATURE: f64 = 305.0;
+    let mass = mz * charge as f64;
+    let reduced = mass * NITROGEN / (mass + NITROGEN);
+    MASON_SCHAMP * charge as f64 * one_over_k0 / (reduced * TEMPERATURE).sqrt()
 }
 
 #[derive(Clone, Default, Debug)]
@@ -526,6 +556,23 @@ impl SpectrumProcessor {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// The Mason-Schamp constant from the physical constants (CODATA 2018):
+    /// CCS = (3/16) (z e / N0) sqrt(2 pi / (mu k_B T)) / K0
+    #[test]
+    fn ccs_follows_mason_schamp() {
+        let (e, n0, kb, da) = (1.602_176_634e-19, 2.686_780_111e25, 1.380_649e-23, 1.660_539_066_60e-27);
+        for (ook0, mz, z) in [(1.0, 500.0, 2u8), (0.85, 812.4, 3), (1.32, 1250.7, 4)] {
+            let mass = mz * z as f64;
+            let mu = mass * 28.013 / (mass + 28.013) * da;
+            // 1/K0 in V·s/cm² is 1e4 times 1/K0 in V·s/m²
+            let si = 3.0 / 16.0 * (z as f64 * e / n0) * (2.0 * std::f64::consts::PI / (mu * kb * 305.0)).sqrt() * ook0 * 1e4;
+            let angstrom2 = si * 1e20;
+            assert!((ccs(ook0, mz, z) / angstrom2 - 1.0).abs() < 1e-6, "{} {angstrom2}", ccs(ook0, mz, z));
+        }
+        // a doubly charged peptide of 1 kDa at 1/K0 1.0: about 406 Å²
+        assert!((ccs(1.0, 500.0, 2) - 406.07).abs() < 0.01, "{}", ccs(1.0, 500.0, 2));
+    }
 
     #[test]
     fn test_deisotope() {

@@ -7,6 +7,7 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncWriteExt, BufReader};
 pub use url::Url;
 
 pub mod mgf;
+pub mod mobility_peaks;
 pub mod mzml;
 pub mod tdf;
 pub mod thermoraw;

@@ -1,11 +1,11 @@
 use rayon::prelude::*;
 use sage_core::{
     mass::Tolerance,
-    spectrum::{Precursor, RawSpectrum, Representation},
+    spectrum::{MobilityPeak, Precursor, RawSpectrum, Representation},
 };
 use serde::{Deserialize, Serialize};
 use crate::tims_calibration::{self, MobilityCalibration, MobilityScale};
-use std::{cmp::Ordering, path::Path, sync::Arc};
+use std::{cmp::Ordering, collections::HashMap, path::Path, sync::Arc};
 use timsrust::core::{Converter, ScanIndex};
 use timsrust::tdf::{self, Scan2ImConverter, Tof2MzConverter};
 use timsrust::SpectrumReader;
@@ -117,7 +117,7 @@ impl Default for BrukerMS1CentoidingConfig {
     }
 }
 
-#[derive(Default, Deserialize, Serialize, Debug, Clone, Copy)]
+#[derive(Deserialize, Serialize, Debug, Clone, Copy)]
 pub struct BrukerProcessingConfig {
     // each part may be left out (e.g. only `ion_mobility_scale` given)
     #[serde(default)]
@@ -127,6 +127,51 @@ pub struct BrukerProcessingConfig {
     /// 1/K0 from each frame's TimsCalibration (default), or timsrust's linear scale
     #[serde(default)]
     pub ion_mobility_scale: MobilityScale,
+    /// Measure each DDA-PASEF precursor's peak along 1/K0 in its parent MS1
+    /// frame ([`crate::mobility_peaks`]: the results' start, end and FWHM).
+    /// On by default; it decodes the MS1 frames, a few seconds per run.
+    #[serde(default = "yes")]
+    pub mobility_peaks: bool,
+}
+
+impl Default for BrukerProcessingConfig {
+    fn default() -> Self {
+        Self {
+            ms2: Default::default(),
+            ms1: Default::default(),
+            ion_mobility_scale: Default::default(),
+            mobility_peaks: true,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Each DDA precursor's peak along 1/K0 ([`crate::mobility_peaks`]), by
+/// precursor id; `None` when the run has none (DIA) or they cannot be read
+fn measure_mobility_peaks(path: &Path, calibration: Option<&MobilityCalibration>) -> Option<HashMap<usize, MobilityPeak>> {
+    let start = std::time::Instant::now();
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+    match crate::mobility_peaks::measure(path, calibration, &crate::mobility_peaks::Settings::default()) {
+        Ok(measured) if !measured.is_empty() => {
+            let total = measured.len();
+            let peaks: HashMap<usize, MobilityPeak> =
+                measured.into_iter().filter_map(|(id, m)| Some((id, m.peak?))).collect();
+            log::info!(
+                "{name}: ion mobility peaks of {} of {total} precursors in {:.1} s",
+                peaks.len(),
+                start.elapsed().as_secs_f64()
+            );
+            Some(peaks)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            log::warn!("{name}: ion mobility peaks not measured ({e})");
+            None
+        }
+    }
 }
 
 impl TdfReader {
@@ -143,7 +188,11 @@ impl TdfReader {
             .with_config(config.ms2.into())
             .finalize()?;
         let calibration = tims_calibration::for_path(path_name.as_ref(), config.ion_mobility_scale);
-        let mut spectra = self.read_msn_spectra(file_id, &spectrum_reader, calibration.as_deref())?;
+        let peaks = config
+            .mobility_peaks
+            .then(|| measure_mobility_peaks(path_name.as_ref(), calibration.as_deref()))
+            .flatten();
+        let mut spectra = self.read_msn_spectra(file_id, &spectrum_reader, calibration.as_deref(), peaks.as_ref())?;
         if requires_ms1 {
             let ms1s = self.read_ms1_spectra(&path_name, file_id, config.ms1, calibration.as_deref())?;
             spectra.extend(ms1s);
@@ -241,11 +290,12 @@ impl TdfReader {
         file_id: usize,
         spectrum_reader: &SpectrumReader,
         calibration: Option<&MobilityCalibration>,
+        peaks: Option<&HashMap<usize, MobilityPeak>>,
     ) -> Result<Vec<RawSpectrum>, timsrust::TimsRustError> {
         Ok(spectrum_reader
             .par_iter()
             .filter_map(|spectrum| spectrum.ok())
-            .filter_map(|spectrum| Self::parse_spectrum(file_id, &spectrum, calibration))
+            .filter_map(|spectrum| Self::parse_spectrum(file_id, &spectrum, calibration, peaks))
             .collect())
     }
 
@@ -264,10 +314,12 @@ impl TdfReader {
             as f32
     }
 
+    /// `peaks`: the precursors' peaks along 1/K0, by precursor id
     fn parse_spectrum(
         file_id: usize,
         spectrum: &timsrust::core::Spectrum<timsrust::core::Mz>,
         calibration: Option<&MobilityCalibration>,
+        peaks: Option<&HashMap<usize, MobilityPeak>>,
     ) -> Option<RawSpectrum> {
         let dda_precursor = spectrum.precursor().as_ref()?;
         let window = spectrum.isolation_window();
@@ -291,6 +343,7 @@ impl TdfReader {
             )),
             isolation_target: Some(((f64::from(window.lower()) + f64::from(window.upper())) / 2.0) as f32),
             allowed_charges: None,
+            mobility_peak: peaks.and_then(|p| p.get(&dda_precursor.index()).copied()),
         };
 
         Some(RawSpectrum {
@@ -349,7 +402,7 @@ impl TdfSpectra {
                     .filter(|&i| i < n)
                     .and_then(|i| self.reader.get(i).ok())
                     .filter(|s| s.index() == id)
-                    .and_then(|s| TdfReader::parse_spectrum(self.file_id, &s, self.calibration.as_deref()))
+                    .and_then(|s| TdfReader::parse_spectrum(self.file_id, &s, self.calibration.as_deref(), None))
                     .ok_or(id)
             })
             .collect();
@@ -370,7 +423,7 @@ impl TdfSpectra {
                     .par_iter()
                     .filter_map(|s| s.ok())
                     .filter(|s| missing.contains(&s.index()))
-                    .filter_map(|s| TdfReader::parse_spectrum(self.file_id, &s, self.calibration.as_deref()))
+                    .filter_map(|s| TdfReader::parse_spectrum(self.file_id, &s, self.calibration.as_deref(), None))
                     .collect::<Vec<_>>(),
             );
         }
@@ -636,7 +689,7 @@ mod tests {
             vec![Mz::from(100.0)],
             IsolationWindow::new_from_center(Mz::from(924.0), Mz::from(3.0), 30.0),
         );
-        let raw = TdfReader::parse_spectrum(0, &spectrum, None).unwrap();
+        let raw = TdfReader::parse_spectrum(0, &spectrum, None, None).unwrap();
         assert_eq!(raw.precursors[0].mz, 924.0);
         assert_eq!(raw.precursors[0].charge, None);
         assert!(matches!(
@@ -659,7 +712,7 @@ mod tests {
     #[test]
     fn skips_spectra_without_precursors() {
         let spectrum = Spectrum::new(vec![], 0, None, vec![], IsolationWindow::default());
-        assert!(TdfReader::parse_spectrum(0, &spectrum, None).is_none());
+        assert!(TdfReader::parse_spectrum(0, &spectrum, None, None).is_none());
     }
 
     #[test]
@@ -737,7 +790,7 @@ mod read_timing {
             let t1 = std::time::Instant::now();
             let calibration = tims_calibration::for_path(path_name.as_ref(), config.ion_mobility_scale);
             let t2 = std::time::Instant::now();
-            let spectra = pool.install(|| TdfReader.read_msn_spectra(file_id, &reader, calibration.as_deref())).unwrap();
+            let spectra = pool.install(|| TdfReader.read_msn_spectra(file_id, &reader, calibration.as_deref(), None)).unwrap();
             let t3 = std::time::Instant::now();
             let n = spectra.len();
             let peaks: usize = spectra.iter().map(|s| s.mz.len()).sum();

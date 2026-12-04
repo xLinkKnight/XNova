@@ -15,7 +15,7 @@
 //! in its proteins (`ONE_HUMAN:K12-TWO_HUMAN:K3`), from the protein sequences
 //! of the FASTA.
 
-use super::crosslink_export::{mz_text, recorded_mz, ExportContext};
+use super::crosslink_export::{ccs, mz_text, recorded_mz, ExportContext};
 use sage_core::crosslink::{link_key, rank_score, CrosslinkMatch, LinkKind, Overlap};
 use sage_core::database::PeptideIx;
 
@@ -123,6 +123,60 @@ fn fixed(x: f64, digits: usize) -> String {
     } else {
         String::new()
     }
+}
+
+/// The CSM report's ion mobility columns, after `RT [min]`: only for spectra
+/// with ion mobility (timsTOF, [`ExportContext::ion_mobility`])
+const MOBILITY_HEADERS: [&str; 5] =
+    ["Ion mobility [1/K0]", "CCS [A^2]", "Ion mobility start [1/K0]", "Ion mobility end [1/K0]", "Ion mobility FWHM [1/K0]"];
+
+/// The unique report's best-CSM ion mobility columns (as [`MOBILITY_HEADERS`])
+const BEST_MOBILITY_HEADERS: [&str; 5] = [
+    "Best CSM ion mobility [1/K0]",
+    "Best CSM CCS [A^2]",
+    "Best CSM ion mobility start [1/K0]",
+    "Best CSM ion mobility end [1/K0]",
+    "Best CSM ion mobility FWHM [1/K0]",
+];
+
+/// A match's ion mobility columns: 1/K0, CCS, and its peak's start, end and
+/// FWHM in 1/K0 (each empty where unknown)
+fn mobility_columns(m: &CrosslinkMatch) -> [String; 5] {
+    let peak = |f: fn(&sage_core::spectrum::MobilityPeak) -> f32| m.ims_peak.map(|p| fixed(f(&p) as f64, 4)).unwrap_or_default();
+    [
+        if m.ims > 0.0 { fixed(m.ims as f64, 4) } else { String::new() },
+        ccs(m.ims, m.expmass, m.charge).map(|v| fixed(v, 2)).unwrap_or_default(),
+        peak(|p| p.start),
+        peak(|p| p.end),
+        peak(|p| p.fwhm),
+    ]
+}
+
+/// The median of `value` over the matches at each of `charges`, in their
+/// order and `;`-separated (an empty slot for a charge without one); empty
+/// when no match has one
+fn per_charge(
+    group: &[&CrosslinkMatch],
+    charges: &std::collections::BTreeSet<u8>,
+    digits: usize,
+    value: impl Fn(&CrosslinkMatch) -> Option<f64>,
+) -> String {
+    let cells: Vec<Option<f64>> = charges
+        .iter()
+        .map(|&z| {
+            let mut v: Vec<f64> = group.iter().filter(|m| m.charge == z).filter_map(|m| value(m)).collect();
+            v.sort_by(f64::total_cmp);
+            match v.len() {
+                0 => None,
+                n if n % 2 == 1 => Some(v[n / 2]),
+                n => Some(0.5 * (v[n / 2 - 1] + v[n / 2])),
+            }
+        })
+        .collect();
+    if cells.iter().all(Option::is_none) {
+        return String::new();
+    }
+    cells.iter().map(|c| c.map(|v| fixed(v, digits)).unwrap_or_default()).collect::<Vec<_>>().join(";")
 }
 
 /// Report order: High before Medium, then by CSM q-value, score, hyperscore
@@ -246,18 +300,17 @@ pub fn csm_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames: &[
         "Spectrum file",
         "Scan",
         "RT [min]",
-        "Ion mobility [1/K0]",
-        "Charge",
-        "Precursor m/z",
-        "Calculated m/z",
-        "Instrument m/z",
-        "Experimental mass [Da]",
-        "Calculated mass [Da]",
-        "Mass error [ppm]",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
+    if ctx.ion_mobility {
+        header.extend(MOBILITY_HEADERS.map(String::from));
+    }
+    header.extend(
+        ["Charge", "Precursor m/z", "Calculated m/z", "Instrument m/z", "Experimental mass [Da]", "Calculated mass [Da]", "Mass error [ppm]"]
+            .map(String::from),
+    );
     header.extend(peptide_headers(blocks, true));
     wtr.write_record(&header)?;
 
@@ -289,7 +342,12 @@ pub fn csm_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames: &[
             file,
             m.spec_id.clone(),
             fixed(m.rt as f64, 3),
-            if m.ims > 0.0 { fixed(m.ims as f64, 4) } else { String::new() },
+        ]);
+        // 1/K0, CCS, and the precursor's peak along 1/K0 (timsTOF)
+        if ctx.ion_mobility {
+            record.extend(mobility_columns(m));
+        }
+        record.extend([
             m.charge.to_string(),
             // the m/z of the precursor the match was made against (XNova's own from
             // the MS1 scans when `precursor` > 0), its calculated m/z, and the m/z
@@ -357,20 +415,31 @@ pub fn unique_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames:
         "Charges",
         "Calculated mass [Da]",
         "Calculated m/z",
-        "Spectrum files",
-        "Crosslinker",
-        "Best CSM ID",
-        "Best CSM spectrum file",
-        "Best CSM scan",
-        "Best CSM charge",
-        "Best CSM precursor m/z",
-        "Best CSM calculated m/z",
-        "Best CSM instrument m/z",
-        "Best CSM mass error [ppm]",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
+    if ctx.ion_mobility {
+        header.extend(["Ion mobility [1/K0]", "CCS [A^2]"].map(String::from));
+    }
+    header.extend(
+        [
+            "Spectrum files",
+            "Crosslinker",
+            "Best CSM ID",
+            "Best CSM spectrum file",
+            "Best CSM scan",
+            "Best CSM charge",
+            "Best CSM precursor m/z",
+            "Best CSM calculated m/z",
+            "Best CSM instrument m/z",
+            "Best CSM mass error [ppm]",
+        ]
+        .map(String::from),
+    );
+    if ctx.ion_mobility {
+        header.extend(BEST_MOBILITY_HEADERS.map(String::from));
+    }
     header.extend(peptide_headers(blocks, false));
     wtr.write_record(&header)?;
 
@@ -403,6 +472,15 @@ pub fn unique_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames:
             // of its charges in the order of `Charges`
             fixed(best.calcmass as f64, 4),
             charges.iter().map(|&z| mz_text(best.calcmass, z)).collect::<Vec<_>>().join(";"),
+        ]);
+        if ctx.ion_mobility {
+            // its ion mobility and CCS at each charge: the medians of its CSMs there
+            record.extend([
+                per_charge(&g, &charges, 4, |m| (m.ims > 0.0).then_some(m.ims as f64)),
+                per_charge(&g, &charges, 2, |m| ccs(m.ims, m.expmass, m.charge)),
+            ]);
+        }
+        record.extend([
             files.len().to_string(),
             linker.clone(),
             best.psm_id.to_string(),
@@ -414,6 +492,9 @@ pub fn unique_report(ctx: &ExportContext, matches: &[CrosslinkMatch], filenames:
             recorded_mz(best.instrument_mz),
             fixed(best.precursor_ppm as f64, 2),
         ]);
+        if ctx.ion_mobility {
+            record.extend(mobility_columns(best));
+        }
         record.extend(peptide_columns(ctx, best, blocks, false));
         wtr.write_record(&record)?;
     }
@@ -457,6 +538,7 @@ mod test {
             version: "test",
             progress: Default::default(),
             starts: Default::default(),
+            ion_mobility: true,
         };
         // MAGLEK... starts at residue 1 of P11111 (ONE), CDKEFR at 5 of P22222 (TWO), STKPLEK at 16 of TWO
         let a = find(&db, "MAGLEKVSTAAM[+15.9949]QR", false);
@@ -561,6 +643,7 @@ mod test {
             version: "test",
             progress: Default::default(),
             starts: Default::default(),
+            ion_mobility: true,
         };
         let a = find(&db, "MAGLEKVSTAAM[+15.9949]QR", false);
         let b = find(&db, "C[+57.021465]DKEFR", false);
@@ -620,7 +703,8 @@ mod test {
     }
 
     /// Both reports give the m/z of the precursor a match was made against,
-    /// the calculated m/z and the m/z the spectrum's file records
+    /// the calculated m/z and the m/z the spectrum's file records; Thermo
+    /// data has no ion mobility, and the reports no ion mobility columns
     #[test]
     fn reports_give_the_precursor_calculated_and_instrument_mz() {
         let (db, statics, variables, proteins) = fixture();
@@ -640,6 +724,10 @@ mod test {
             version: "test",
             progress: Default::default(),
             starts: Default::default(),
+            ion_mobility: false,
+        };
+        let no_mobility = |row: &std::collections::HashMap<String, String>| {
+            !row.keys().any(|k| k.contains("mobility") || k.contains("CCS") || k.contains("1/K0"))
         };
         let a = find(&db, "MAGLEKVSTAAM[+15.9949]QR", false);
         let b = find(&db, "C[+57.021465]DKEFR", false);
@@ -663,6 +751,7 @@ mod test {
 
         let (bytes, ..) = csm_report(&ctx, &matches, &names).unwrap();
         let rows = read(bytes);
+        assert!(no_mobility(&rows[0]), "{:?}", rows[0].keys());
         let row = rows.iter().find(|r| r["CSM ID"] == "11").unwrap();
         // (2500 + 4 x 1.0072764) / 4 and (2500.001 + 4 x 1.0072764) / 4
         assert_eq!(
@@ -676,6 +765,7 @@ mod test {
         let (bytes, ..) = unique_report(&ctx, &matches, &names).unwrap();
         let rows = read(bytes);
         assert_eq!(rows.len(), 1);
+        assert!(no_mobility(&rows[0]), "{:?}", rows[0].keys());
         let row = &rows[0];
         assert_eq!(row["Charges"], "3;4");
         assert_eq!((row["Calculated mass [Da]"].as_str(), row["Calculated m/z"].as_str()), ("2500.0010", "834.34094;626.00752"));
@@ -690,5 +780,82 @@ mod test {
             ],
             ["4", "626.00728", "626.00752", "626.25812", "0.40"]
         );
+    }
+
+    /// Both reports give each match's 1/K0, CCS and peak along 1/K0; the
+    /// unique report gives a crosslink's 1/K0 and CCS at each of its charges
+    /// (the medians of its CSMs there) and its best CSM's
+    #[test]
+    fn reports_give_ion_mobility_ccs_and_the_peak() {
+        let (db, statics, variables, proteins) = fixture();
+        let settings = CrosslinkSettings::default();
+        let files = vec![SpectrumFile::from_name("run01.d")];
+        let ctx = ExportContext {
+            db: &db,
+            settings: &settings,
+            files: &files,
+            proteins: &proteins,
+            fasta_name: "test.fasta",
+            fragment_tol: Tolerance::Ppm(-10.0, 10.0),
+            ion_kinds: &[Kind::B, Kind::Y],
+            static_mods: &statics,
+            variable_mods: &variables,
+            precursor_tol: Tolerance::Ppm(-10.0, 10.0),
+            version: "test",
+            progress: Default::default(),
+            starts: Default::default(),
+            ion_mobility: true,
+        };
+        let a = find(&db, "MAGLEKVSTAAM[+15.9949]QR", false);
+        let b = find(&db, "C[+57.021465]DKEFR", false);
+        let names = ["run01.d".to_string()];
+        let peak = sage_core::spectrum::MobilityPeak { start: 0.9505, end: 0.9721, fwhm: 0.0127 };
+        let mut best = csm(a, Some(b), (5, 2), PairClass::TT, 1, 0.002);
+        (best.psm_id, best.hyperscore, best.ims, best.ims_peak) = (11, 50.0, 0.9612, Some(peak));
+        // the same crosslink at 3+ twice (no peak measured), and at 4+ without an ion mobility
+        let mut three = best.clone();
+        (three.psm_id, three.hyperscore, three.charge, three.ims, three.ims_peak) = (12, 40.0, 3, 1.0315, None);
+        let mut three_again = three.clone();
+        (three_again.psm_id, three_again.hyperscore, three_again.ims) = (13, 39.0, 1.0401);
+        let mut no_ims = best.clone();
+        (no_ims.psm_id, no_ims.hyperscore, no_ims.ims, no_ims.ims_peak) = (14, 30.0, 0.0, None);
+        // another crosslink, without any ion mobility (e.g. Orbitrap data)
+        let mut looped = csm(a, None, (5, 7), PairClass::TT, 1, 0.003);
+        (looped.psm_id, looped.hyperscore) = (15, 20.0);
+        let matches = vec![three, best, three_again, no_ims, looped];
+        let ccs = |ims: f32, z: u8| sage_core::spectrum::ccs(ims as f64, sage_core::spectral_library::precursor_mz(2500.0, z), z);
+
+        let (bytes, ..) = csm_report(&ctx, &matches, &names).unwrap();
+        let rows = read(bytes);
+        let row = |id: &str| rows.iter().find(|r| r["CSM ID"] == id).unwrap();
+        let columns = ["Ion mobility [1/K0]", "CCS [A^2]", "Ion mobility start [1/K0]", "Ion mobility end [1/K0]", "Ion mobility FWHM [1/K0]"];
+        let im = |id: &str| columns.iter().map(|c| row(id)[*c].clone()).collect::<Vec<_>>();
+        assert_eq!(im("11"), ["0.9612", &format!("{:.2}", ccs(0.9612, 4)), "0.9505", "0.9721", "0.0127"]);
+        assert_eq!(im("12"), ["1.0315", &format!("{:.2}", ccs(1.0315, 3)), "", "", ""]);
+        assert_eq!(im("14"), ["", "", "", "", ""]);
+        // a CSM of 2500 Da at 4+ (m/z 626.0073) and 0.9612: 774.2 A^2
+        assert!((ccs(0.9612, 4) - 774.22).abs() < 0.01, "{}", ccs(0.9612, 4));
+
+        let (bytes, ..) = unique_report(&ctx, &matches, &names).unwrap();
+        let rows = read(bytes);
+        let pair = rows.iter().find(|r| r["Best CSM ID"] == "11").unwrap();
+        assert_eq!(pair["Charges"], "3;4");
+        // 3+: the median of 1.0315 and 1.0401; 4+: 0.9612 (the CSM without one left out)
+        assert_eq!(pair["Ion mobility [1/K0]"], "1.0358;0.9612");
+        let ccs3 = 0.5 * (ccs(1.0315, 3) + ccs(1.0401, 3));
+        assert_eq!(pair["CCS [A^2]"], format!("{ccs3:.2};{:.2}", ccs(0.9612, 4)));
+        let best_columns = [
+            "Best CSM ion mobility [1/K0]",
+            "Best CSM CCS [A^2]",
+            "Best CSM ion mobility start [1/K0]",
+            "Best CSM ion mobility end [1/K0]",
+            "Best CSM ion mobility FWHM [1/K0]",
+        ];
+        assert_eq!(
+            best_columns.iter().map(|c| pair[*c].clone()).collect::<Vec<_>>(),
+            ["0.9612", &format!("{:.2}", ccs(0.9612, 4)), "0.9505", "0.9721", "0.0127"]
+        );
+        let looped = rows.iter().find(|r| r["Best CSM ID"] == "15").unwrap();
+        assert_eq!([&looped["Ion mobility [1/K0]"], &looped["CCS [A^2]"], &looped["Best CSM CCS [A^2]"]], ["", "", ""]);
     }
 }
