@@ -196,6 +196,10 @@ After every crosslink search, `sage-gui` draws the target-decoy FDR into the res
 
 See [CROSSLINKING.md](CROSSLINKING.md) for every option and output, and its [Limitations](CROSSLINKING.md#limitations) section for what has been validated so far.
 
+### New versions, if you agree
+
+When `sage-gui` starts, at most once a day, it can look for a new XNova version and show it next to the version number at the right end of the toolbar; a click shows the first paragraph of its release notes and opens its release page. It asks only if you agree: the first start of each version asks you to choose between **Check for new versions** and **Don't check for new versions while I use XNova x.y.z** (nothing is sent before you press OK). A "don't" holds for that version, and the next version you install asks again; you can change the choice on the Files tab, under Programs. The check is one HTTPS request, `GET https://api.github.com/repos/xLinkKnight/XNova/releases/latest`, carrying XNova's version number (`User-Agent: XNova/x.y.z (sage-gui)`) and nothing about your searches or files, through a proxy only if the `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` environment variable names one. Nothing is downloaded or installed. The choice and the last check are kept in `%APPDATA%\sage-gui\update-check.json`. `sage.exe` never checks.
+
 ## Benchmark: true FDR against six crosslink search engines
 
 Matzinger et al. built a synthetic crosslink library with a known answer ([Nat. Commun. 13, 3975 (2022)](https://doi.org/10.1038/s41467-022-31701-w), PRIDE [PXD029252](https://www.ebi.ac.uk/pride/archive/projects/PXD029252)):

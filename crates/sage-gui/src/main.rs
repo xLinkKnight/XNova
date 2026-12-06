@@ -15,6 +15,7 @@ mod system;
 mod usage;
 mod theme;
 mod unimod;
+mod update;
 mod viewer;
 mod xiview;
 
@@ -287,6 +288,8 @@ struct SageGui {
     /// The last raw-data viewer message: (error?, text), and its page
     rawview_message: Option<(bool, String)>,
     rawview_page: Option<String>,
+    /// Whether to look for a new XNova version, and what was found (update.rs)
+    updates: update::Updates,
 }
 
 /// Where the GUI remembers its last settings and tool paths between runs
@@ -410,6 +413,7 @@ impl SageGui {
             rawview_loading: None,
             rawview_message: None,
             rawview_page: None,
+            updates: update::Updates::load(),
         };
         if let Some(state) = state_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -1067,6 +1071,9 @@ impl SageGui {
         self.follow_job(ctx);
         self.poll_xiview(ctx);
         self.poll_rawview(ctx);
+        // a new XNova version: asked once at start, after the user's yes
+        self.updates.poll();
+        self.updates.start(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
             if let Some(job) = &self.job {
                 job.cancel();
@@ -1125,6 +1132,18 @@ impl SageGui {
                     // right to left: left of the theme switch
                     ui.add_space(12.0);
                     theme::github_link(ui, REPO_URL);
+                    // ...and a newer version, left of this one's
+                    if let Some(version) = self.updates.newer().map(|(v, _)| v) {
+                        ui.add_space(8.0);
+                        let tip = format!("XNova {version} has been released; you have {}. Click for more.", self.updates.own());
+                        if ui
+                            .add(theme::tone_button(ui, &format!("{version} available"), theme::Tone::Accent))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            self.updates.notice_open = !self.updates.notice_open;
+                        }
+                    }
                 });
             });
             ui.add_space(2.0);
@@ -1348,6 +1367,10 @@ impl SageGui {
                 self.measure_step(ctx, out.content_size - out.inner_rect.size());
             }
         });
+
+        // over everything: the first-start choice, and the notice of a newer version
+        self.updates.dialog(ctx);
+        self.updates.notice(ctx);
     }
 }
 
@@ -1774,6 +1797,7 @@ impl SageGui {
                  developers by default. Untick to run with --disable-telemetry-i-dont-want-to-improve-sage.",
                 |ui| ui.checkbox(&mut self.telemetry, "send anonymous usage statistics to the Sage developers"),
             );
+            row(ui, "New versions", NEW_VERSIONS_TIP, |ui| self.updates.choice_ui(ui));
         });
 
         self.resources(ui);
@@ -3555,6 +3579,12 @@ const RAWVIEW_RESULTS_TIP: &str = "Open this results folder in XNova's raw-data 
     its identifications on the raw data of its timsTOF and Thermo runs, the precursor, isotopes, mobilogram \
     (timsTOF) and annotated MS2 of each match, and every result table with filters.";
 
+const NEW_VERSIONS_TIP: &str = "When sage-gui starts, at most once a day, it can ask GitHub \
+    (api.github.com/repos/xLinkKnight/XNova/releases/latest) for XNova's latest release, and show a \
+    newer one next to the version number at the right end of the toolbar. The request carries XNova's \
+    version number and nothing about your searches or files; nothing is downloaded. \"Don't check\" \
+    holds for this version: the next version you install asks again.";
+
 fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: &mut library::Editor) {
     heading(ui, "Crosslinking (XL-MS)");
     ui.checkbox(&mut s.crosslink.enabled, theme::bold("Search for crosslinked peptides"))
@@ -4402,6 +4432,87 @@ mod screenshots {
                 println!("{}", path.display());
             }
         }
+    }
+
+    /// The new-version choice at a version's first start, and the notice of a
+    /// newer version opened from the toolbar, in the light and dark themes:
+    /// `SAGE_GUI_FIGURES=<folder> cargo test -p sage-gui new_version_previews -- --ignored`
+    #[test]
+    #[ignore]
+    fn new_version_previews() {
+        let out = std::path::PathBuf::from(std::env::var("SAGE_GUI_FIGURES").expect("set SAGE_GUI_FIGURES"));
+        std::fs::create_dir_all(&out).unwrap();
+        let dir = std::env::temp_dir().join("xnova_update_preview");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        for dark in [false, true] {
+            for (name, first_start) in [("dialog", true), ("notice", false)] {
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let file = dir.join("update-check.json");
+                if !first_start {
+                    // a yes, and an answer an hour ago (so nothing is asked) that named a newer release
+                    let saved = update::Saved {
+                        check: Some(true),
+                        last_attempt: Some(now - 3600),
+                        latest: Some(update::Release {
+                            tag: "v2.6.0".into(),
+                            summary: update::summary(
+                                "XNova 2.6.0 checks for new versions when sage-gui starts, at most once a day, \
+                                 if you agree. The search is unchanged: sage.exe gives the same results as 2.5.0.",
+                            ),
+                        }),
+                        ..Default::default()
+                    };
+                    std::fs::write(&file, serde_json::to_string(&saved).unwrap()).unwrap();
+                }
+                let mut app: Option<SageGui> = None;
+                let mut harness = Harness::builder()
+                    .with_size(egui::vec2(1040.0, 780.0))
+                    .with_pixels_per_point(1.5)
+                    .build(move |ctx| {
+                        let Some(app) = app.as_mut() else {
+                            theme::install(ctx, dark);
+                            let mut new = SageGui::new(ctx);
+                            new.s = Settings::default();
+                            new.dark = dark;
+                            theme::set_dark(ctx, dark);
+                            new.fit_step = FIT_STEPS;
+                            // a closed port: nothing could be asked anyway
+                            new.updates = update::Updates::at(Some(file.clone()), "http://127.0.0.1:9/", update::OWN);
+                            new.updates.notice_open = !first_start;
+                            app = Some(new);
+                            return;
+                        };
+                        app.draw(ctx);
+                    });
+                harness.run_steps(6);
+                let theme = if dark { "dark" } else { "light" };
+                let path = out.join(format!("new_version_{name}_{theme}.png"));
+                harness.render().expect("render").save(&path).unwrap();
+                println!("{}", path.display());
+            }
+        }
+
+        // the choice on the Files tab, under Programs (the yes kept above)
+        let file = dir.join("update-check.json");
+        let mut app: Option<SageGui> = None;
+        let mut harness = Harness::builder().with_size(egui::vec2(980.0, 1500.0)).build_ui(move |ui| {
+            let Some(app) = app.as_mut() else {
+                theme::install(ui.ctx(), false);
+                let mut new = SageGui::new(ui.ctx());
+                new.s = Settings::default();
+                new.dark = false;
+                theme::set_dark(ui.ctx(), false);
+                new.updates = update::Updates::at(Some(file.clone()), "http://127.0.0.1:9/", update::OWN);
+                app = Some(new);
+                return;
+            };
+            egui::ScrollArea::vertical().show(ui, |ui| app.files_tab(ui));
+        });
+        harness.run_steps(4);
+        let path = out.join("new_version_files_tab.png");
+        harness.render().expect("render").save(&path).unwrap();
+        println!("{}", path.display());
     }
 
     /// Every tab, light and dark, with a real crosslink results folder
