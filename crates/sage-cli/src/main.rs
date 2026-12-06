@@ -1,4 +1,4 @@
-use clap::{value_parser, Arg, Command, ValueHint};
+use clap::{value_parser, Arg, ArgMatches, Command, ValueHint};
 use rayon::ThreadPoolBuilder;
 use sage_cli::alloc::{Allocator, Switchable};
 use sage_cli::input::Input;
@@ -35,7 +35,12 @@ fn main() -> anyhow::Result<()> {
         .parse_env(env_logger::Env::default().filter_or("SAGE_LOG", "error,sage=info"))
         .init();
 
-    let matches = Command::new("sage")
+    run(cli().get_matches())
+}
+
+/// sage.exe's command line
+fn cli() -> Command {
+    Command::new("sage")
         .version(clap::crate_version!())
         .author("Michael Lazear <michaellazear92@gmail.com>")
         .about("\u{1F52E} Sage \u{1F9D9} - Proteomics searching so fast it feels like magic!")
@@ -119,10 +124,22 @@ fn main() -> anyhow::Result<()> {
                 ),
         )
         .arg(
+            Arg::new("send-usage-statistics")
+                .long("send-usage-statistics")
+                .action(clap::ArgAction::SetTrue)
+                .help(
+                    "Send Sage's developers an anonymous usage report after the search (telemetry.lazear.org): \
+                     the version, database size, numbers of files and spectra, run time, whether LFQ, TMT \
+                     or Parquet output is used, and the operating system, memory and CPU count. Off unless given",
+                ),
+        )
+        .arg(
+            // Sage's opt-out, from when the report was sent by default (up to
+            // XNova 2.5.0): still accepted, and it wins over --send-usage-statistics
             Arg::new("disable-telemetry")
                 .long("disable-telemetry-i-dont-want-to-improve-sage")
-                .action(clap::ArgAction::SetFalse)
-                .help("Disable sending telemetry data"),
+                .action(clap::ArgAction::SetTrue)
+                .hide(true),
         )
         .arg(
             Arg::new("threads")
@@ -182,8 +199,15 @@ fn main() -> anyhow::Result<()> {
              Written by {author-with-newline}Version {version}\n\n\
              {all-args}{after-help}",
         )
-        .get_matches();
+}
 
+/// Whether to send Sage's developers the anonymous usage report: only when
+/// asked for, and never with Sage's old opt-out
+fn send_usage_statistics(matches: &ArgMatches) -> bool {
+    matches.get_flag("send-usage-statistics") && !matches.get_flag("disable-telemetry")
+}
+
+fn run(matches: ArgMatches) -> anyhow::Result<()> {
     let allocator = matches
         .get_one::<String>("allocator")
         .and_then(|name| Allocator::parse(name))
@@ -231,10 +255,7 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| (threads / 2).max(1));
 
     let parquet = matches.get_one::<bool>("parquet").copied().unwrap_or(false);
-    let send_telemetry = matches
-        .get_one::<bool>("disable-telemetry")
-        .copied()
-        .unwrap_or(true);
+    let send_telemetry = send_usage_statistics(&matches);
 
     let estimate = matches.get_flag("estimate");
     let max_memory = matches.get_one::<f64>("max-memory").copied();
@@ -305,4 +326,25 @@ fn gpu_info() {
     }
     #[cfg(not(feature = "gpu"))]
     println!("gpu-support: no (rebuild with `cargo build --release --features gpu`)");
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    /// The usage report for Sage's developers is off unless asked for; Sage's
+    /// old opt-out is still accepted, and it wins
+    #[test]
+    fn usage_statistics_only_when_asked_for() {
+        let send = |args: &[&str]| send_usage_statistics(&cli().try_get_matches_from(args).expect("parsed"));
+        assert!(!send(&["sage", "config.json"]), "off by default");
+        assert!(send(&["sage", "config.json", "--send-usage-statistics"]));
+        assert!(!send(&["sage", "config.json", "--disable-telemetry-i-dont-want-to-improve-sage"]));
+        assert!(!send(&[
+            "sage",
+            "config.json",
+            "--send-usage-statistics",
+            "--disable-telemetry-i-dont-want-to-improve-sage"
+        ]));
+    }
 }

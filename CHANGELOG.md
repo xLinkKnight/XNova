@@ -4,13 +4,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v2.5.1] - 2026-12-06
 
 ### Added
 - **New-version check** (sage-gui), if you agree. When sage-gui starts, at most once a day (a failed attempt counts too), it asks GitHub for XNova's latest release and shows a newer one next to the version number at the right end of the toolbar; a click shows the first paragraph of its release notes, a button that opens its release page in your web browser, and the choice.
   - **Asked first:** the first start of each version shows a dialog with two radio buttons, **Check for new versions** and **Don't check for new versions while I use XNova x.y.z**; nothing is sent before its OK (closed another way, it asks again at the next start). A "don't" holds for the version it was chosen in: the next version asks again, with "don't" preselected. A "check" carries over. The same choice is on the Files tab, under Programs.
   - **The one request:** `GET https://api.github.com/repos/xLinkKnight/XNova/releases/latest` over HTTPS, with `User-Agent: XNova/x.y.z (sage-gui)` and `Accept: application/vnd.github+json` (plus `Host` and `Accept-Encoding: gzip`), a 10 s timeout and no redirects, through a proxy only if `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` names one. Nothing about searches or files is sent; nothing is downloaded or installed. Drafts, pre-releases and tags that are not a version (`v2.6.0`, compared as numbers: 2.1.10 after 2.1.9) are never shown, and the release page's address is built from the version, not taken from the answer.
   - **Kept** in `%APPDATA%\sage-gui\update-check.json` (the choice, the versions it is "don't" for, the last attempt, the latest release seen and why the last attempt failed), apart from `state.json`, which every sage-gui window rewrites when a search starts and when it closes. The check runs on a thread of its own: sage-gui never waits for it, and without a network it says nothing. `sage.exe` never checks.
+
+### Changed
+- **Usage statistics for Sage's developers are off by default.** sage.exe sends its anonymous report only with the new `--send-usage-statistics` flag, which sage-gui passes when **send anonymous usage statistics to the Sage developers** (Files tab, under Programs) is ticked. The report is one JSON POST to `https://telemetry.lazear.org/sage` after each search that succeeds: the version, the database size (peptides and fragments), the numbers of files and MS2 spectra, the run time, whether LFQ, TMT or Parquet output is used, and the operating system, memory and logical CPU count; no file names, sequences, results or other settings. Up to 2.5.0 it was sent unless switched off, and sage-gui saved the box whether it was changed or not, so that setting is not carried over: the box starts unticked, also for earlier users (tick it again to keep sending). `--disable-telemetry-i-dont-want-to-improve-sage` is still accepted (hidden; it wins over `--send-usage-statistics`). The box's tooltip now lists what is sent.
 
 ## [v2.5.0] - 2026-12-06
 

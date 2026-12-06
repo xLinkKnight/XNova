@@ -221,6 +221,8 @@ struct SageGui {
     /// letting sage.exe read them directly
     convert_raw: bool,
     parquet: bool,
+    /// Send Sage's developers an anonymous usage report after each search
+    /// (`--send-usage-statistics`): off unless ticked
     telemetry: bool,
     job: Option<Job>,
     /// Errors and warnings from the last check, shown above the log
@@ -327,9 +329,16 @@ fn verbose_log(state: &serde_json::Value) -> bool {
     state.get("log_level").and_then(|v| v.as_str()) != Some("normal")
 }
 
+/// The usage report for Sage's developers, from the saved state: off unless
+/// ticked. Up to 2.5.0 it was on by default and saved as "telemetry" whether
+/// chosen or not, so that key is not read: it starts unticked for everyone.
+fn usage_statistics(state: &serde_json::Value) -> bool {
+    state.get("usage_statistics").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
 #[cfg(test)]
 mod state_test {
-    use super::verbose_log;
+    use super::{usage_statistics, verbose_log};
     use serde_json::json;
 
     #[test]
@@ -364,6 +373,14 @@ mod state_test {
         assert!(verbose_log(&json!({"log_level": "verbose"})));
         assert!(!verbose_log(&json!({"log_level": "normal"})));
     }
+
+    #[test]
+    fn usage_statistics_are_off_unless_ticked() {
+        assert!(!usage_statistics(&json!({})), "off by default");
+        assert!(!usage_statistics(&json!({"telemetry": true})), "2.5.0's saved default is not carried over");
+        assert!(usage_statistics(&json!({"usage_statistics": true})));
+        assert!(!usage_statistics(&json!({"usage_statistics": false})));
+    }
 }
 
 impl SageGui {
@@ -375,7 +392,7 @@ impl SageGui {
             converter_exe: String::new(),
             convert_raw: false,
             parquet: false,
-            telemetry: true,
+            telemetry: false,
             job: None,
             problems: Vec::new(),
             show_json: false,
@@ -424,7 +441,7 @@ impl SageGui {
             app.converter_exe = text("converter_exe");
             app.convert_raw = state.get("convert_raw").and_then(|v| v.as_bool()).unwrap_or(false);
             app.parquet = state.get("parquet").and_then(|v| v.as_bool()).unwrap_or(false);
-            app.telemetry = state.get("telemetry").and_then(|v| v.as_bool()).unwrap_or(true);
+            app.telemetry = usage_statistics(&state);
             app.dark = state.get("dark").and_then(|v| v.as_bool()).unwrap_or(false);
             if let Some(n) = state.get("threads").and_then(|v| v.as_u64()) {
                 app.threads = (n as usize).clamp(1, system::cpu_threads());
@@ -462,7 +479,7 @@ impl SageGui {
             "converter_exe": self.converter_exe,
             "convert_raw": self.convert_raw,
             "parquet": self.parquet,
-            "telemetry": self.telemetry,
+            "usage_statistics": self.telemetry,
             "dark": self.dark,
             "threads": self.threads,
             "max_ram_gb": self.max_ram_gb,
@@ -839,8 +856,8 @@ impl SageGui {
         if self.parquet && !self.s.crosslink.enabled {
             args.push("--parquet".into());
         }
-        if !self.telemetry {
-            args.push("--disable-telemetry-i-dont-want-to-improve-sage".into());
+        if self.telemetry {
+            args.push("--send-usage-statistics".into());
         }
         // sage.exe stops itself at the limit, with a message (Windows' cap stays as a backstop)
         // the GPU of a non-cleavable crosslink search, if one was chosen
@@ -1793,8 +1810,11 @@ impl SageGui {
             row(
                 ui,
                 "Usage statistics",
-                "Sage sends anonymous usage statistics (run time, number of spectra, settings) to its \
-                 developers by default. Untick to run with --disable-telemetry-i-dont-want-to-improve-sage.",
+                "When ticked, sage.exe sends Sage's developers (telemetry.lazear.org) an anonymous report \
+                 after each search: the version, the database size, the numbers of files and spectra, the \
+                 run time, whether LFQ, TMT or Parquet output is used, and the operating system, memory and \
+                 CPU count. No file names, sequences, results or other settings. Off unless ticked \
+                 (sage.exe --send-usage-statistics).",
                 |ui| ui.checkbox(&mut self.telemetry, "send anonymous usage statistics to the Sage developers"),
             );
             row(ui, "New versions", NEW_VERSIONS_TIP, |ui| self.updates.choice_ui(ui));

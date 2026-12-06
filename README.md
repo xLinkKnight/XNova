@@ -196,9 +196,11 @@ After every crosslink search, `sage-gui` draws the target-decoy FDR into the res
 
 See [CROSSLINKING.md](CROSSLINKING.md) for every option and output, and its [Limitations](CROSSLINKING.md#limitations) section for what has been validated so far.
 
-### New versions, if you agree
+### New versions and usage statistics, if you agree
 
 When `sage-gui` starts, at most once a day, it can look for a new XNova version and show it next to the version number at the right end of the toolbar; a click shows the first paragraph of its release notes and opens its release page. It asks only if you agree: the first start of each version asks you to choose between **Check for new versions** and **Don't check for new versions while I use XNova x.y.z** (nothing is sent before you press OK). A "don't" holds for that version, and the next version you install asks again; you can change the choice on the Files tab, under Programs. The check is one HTTPS request, `GET https://api.github.com/repos/xLinkKnight/XNova/releases/latest`, carrying XNova's version number (`User-Agent: XNova/x.y.z (sage-gui)`) and nothing about your searches or files, through a proxy only if the `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` environment variable names one. Nothing is downloaded or installed. The choice and the last check are kept in `%APPDATA%\sage-gui\update-check.json`. `sage.exe` never checks.
+
+Sage's anonymous usage statistics are off unless you tick **send anonymous usage statistics to the Sage developers** (Files tab, under Programs), or run `sage.exe --send-usage-statistics`. Then, after each search, `sage.exe` sends Sage's developers one report (JSON, to `https://telemetry.lazear.org/sage`): the version, the database size (peptides and fragments), the numbers of files and spectra, the run time, whether LFQ, TMT or Parquet output is used, and the operating system, memory and CPU count. No file names, sequences, results or other settings are sent. Up to XNova 2.5.0 the report was sent unless switched off.
 
 ## Benchmark: true FDR against six crosslink search engines
 
