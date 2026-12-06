@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v2.5.0] - 2026-12-06
 
 ### Added
 - **Raw-data viewer** (sage-gui: **Raw data viewer…** at the top of the window; **Open in raw data viewer** next to Open in xiVIEW; **Show in raw data** on the Annotated spectra tab). A page in your web browser, served by sage-gui on this computer like xiVIEW, laid out like GNPS2's Bruker timsTOF Viewer and coloured like XNova (light and dark). Runs and results folders are opened with the Windows folder picker (or a pasted path) and read where they are: timsTOF runs (`.d`, TDF) and Thermo runs (`.raw`).
