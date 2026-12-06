@@ -601,6 +601,11 @@ impl Results {
             .get(file)
             .is_none_or(|url| !matches!(FileFormat::from(url.as_str()), FileFormat::TDF | FileFormat::ThermoRaw))
     }
+
+    /// How the search processed timsTOF spectra (its `bruker_config`)
+    pub fn bruker_config(&self) -> BrukerProcessingConfig {
+        self.bruker
+    }
 }
 
 /// A spectrum file opened for reading the spectra of matches

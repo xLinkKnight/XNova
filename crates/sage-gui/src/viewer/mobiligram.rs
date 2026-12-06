@@ -147,7 +147,8 @@ pub struct Point {
     pub title: String,
 }
 
-fn class_of(m: &Match) -> Class {
+/// What a match was identified as (its spectrum q-value at 1%)
+pub fn class_of(m: &Match) -> Class {
     let identified = m.target && m.spectrum_q <= Q_CUTOFF;
     match m.kind {
         _ if !identified => Class::Unidentified,

@@ -45,8 +45,23 @@ image = { version = "0.25", default-features = false, features = ["png", "tiff"]
 tiny_http = "0.12"
 # ...opened in the default web browser (the one registered for http)
 webbrowser = "1"
+# Raw-data viewer (a page on the same kind of local server): timsTOF frames
+# decoded with timsrust, as the search reads them, and the run's tables from
+# analysis.tdf (both already built for sage-cloudpath, same versions)
+timsrust = "0.6.7"
+rusqlite = { version = "0.35", features = ["bundled"] }
+rayon = "1.5"
+# ...its result tables (TSV and CSV, quoted fields), and the session token
+# that keeps other web pages out of its API
+csv = "1"
+getrandom = "0.2"
+# ...and its regular-expression filter (already built for sage-cloudpath)
+regex = "1"
 
 [target.'cfg(windows)'.dependencies]
+# the raw-data viewer's folder picker: owned by a topmost window, so it opens
+# in front of the web browser (rfd takes the owner as a raw window handle)
+raw-window-handle = "0.6"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     # the user's date and time formats, for the log (GetDateFormatEx, GetTimeFormatEx)

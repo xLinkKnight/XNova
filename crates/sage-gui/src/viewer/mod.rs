@@ -316,6 +316,14 @@ impl Viewer {
         }
     }
 
+    /// The match picked: its spectrum file and id, whether it is a crosslink
+    /// (not a linear peptide), and whether its file is a timsTOF run
+    pub fn picked(&self) -> Option<(String, String, bool, bool)> {
+        let m = self.results.as_ref()?.matches.get(self.selected?)?;
+        let tims = m.file.to_ascii_lowercase().trim_end_matches(['/', '\\']).ends_with(".d");
+        Some((m.file.clone(), m.scan.clone(), m.kind != Kind::Linear, tims))
+    }
+
     /// Whether the match picked is annotated (tests)
     #[cfg(test)]
     pub(crate) fn pick_annotated(&self) -> bool {

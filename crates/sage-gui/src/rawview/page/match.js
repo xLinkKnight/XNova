@@ -1,0 +1,171 @@
+"use strict";
+// The Match card: one PSM or CSM in its raw data. Its precursor in the
+// parent MS1 frame (with the averagine envelope and the isolation window),
+// the XIC of its isotopes gated to its peak along 1/K0, the mobilogram with
+// the Gaussian XNova fitted (start, end, FWHM), the annotated MS2, and the
+// other spectra of the same peptide(s).
+
+// isotopes in the logo's gradient, fuchsia to amber
+const isoColor = (k) => ["ACCENT", "#fa3e52", "#ff6622", "#fc8a00", "#d9a400", "MUTED"][k % 6];
+
+class MatchView {
+  constructor(opts) {
+    this.opts = opts; // {onShow(panel), onEvidence(file, scan), onSpectrum(precursor)}
+    this.ms1 = new Plot($("m-ms1"), { xLabel: "m/z", yLabel: "intensity" });
+    this.mob = new Plot($("m-mob"), { xLabel: "1/K0 (V·s/cm²)", yLabel: "intensity", formatX: (v) => fmt(v, 4) });
+    this.xic = new Plot($("m-xic"), { xLabel: "RT (min)", yLabel: "intensity", formatX: (v) => fmt(v, 3) });
+    this.ms2 = new Plot($("m-ms2"), { xLabel: "m/z", yLabel: "intensity" });
+    this.panel = null;
+    this.request = null;
+    $("m-model").addEventListener("change", () => this.reload());
+    $("m-ppm").addEventListener("change", () => this.reload());
+    $("m-show").addEventListener("click", () => { if (this.panel) this.opts.onShow(this.panel); });
+    $("m-spectrum").addEventListener("click", () => { if (this.panel && this.panel.precursor) this.opts.onSpectrum(this.panel); });
+  }
+
+  async open(folderId, table, row) {
+    this.request = { folderId, table, row };
+    await this.reload();
+  }
+
+  async reload() {
+    if (!this.request) return;
+    const { folderId, table, row } = this.request;
+    const card = $("match-card");
+    card.classList.add("shown");
+    $("m-title").textContent = "Reading the raw data…";
+    $("m-facts").innerHTML = "";
+    const token = (this.loading = {});
+    try {
+      const panel = await api(`results/${folderId}/panel?${query({ table, row, model: $("m-model").value, ppm: $("m-ppm").value })}`);
+      if (token !== this.loading) return;
+      if (panel.not_tims) {
+        $("m-title").textContent = panel.not_tims + " is not a timsTOF run: the raw-data viewer reads timsTOF (.d) runs only for now.";
+        $("m-facts").append(el("p", { class: "muted", text: "Its annotated spectrum is on XNova's Annotated spectra tab." }));
+        for (const p of [this.ms1, this.mob, this.xic, this.ms2]) p.clear("");
+        return;
+      }
+      if (panel.missing_run) {
+        $("m-title").textContent = panel.missing_run + " was not found where the search read it.";
+        $("m-facts").append(el("p", { class: "muted", text: "Use “Locate runs…” in the Results card to say where the runs are now." }));
+        for (const p of [this.ms1, this.mob, this.xic, this.ms2]) p.clear("");
+        return;
+      }
+      this.panel = panel;
+      this.render(panel);
+    } catch (e) {
+      if (token !== this.loading) return;
+      $("m-title").textContent = e.message;
+      for (const p of [this.ms1, this.mob, this.xic, this.ms2]) p.clear("");
+    }
+  }
+
+  render(p) {
+    const m = p.match;
+    $("m-title").textContent = m.title;
+    const pill = $("m-class");
+    pill.textContent = m.class;
+    pill.style.background = (ID_CLASSES.find((c) => c.label === m.class) || ID_CLASSES[0]).color;
+    const facts = $("m-facts");
+    facts.innerHTML = "";
+    const fact = (label, value, tip) => facts.append(el("div", { title: tip || "" }, el("span", { text: label }), el("b", { text: value })));
+    fact("Run", m.file);
+    fact("Precursor (scan)", m.scan);
+    fact("Charge", m.charge + "+");
+    fact("RT", fmt(m.rt, 3) + " min");
+    fact("m/z (exp. / calc.)", fmt(m.exp_mz, 4) + " / " + fmt(m.calc_mz, 4), "exp_mz: the precursor XNova searched; calc_mz: the match's");
+    fact("Mass error", fmt(m.ppm, 2) + " ppm");
+    if (m.instrument_mz) fact("Instrument m/z", fmt(m.instrument_mz, 4), "the precursor the instrument recorded");
+    if (m.im) fact("1/K0", fmt(m.im, 4) + (m.im_start ? `  (${fmt(m.im_start, 3)}–${fmt(m.im_end, 3)})` : ""), "apex; in brackets the peak's start and end (centre ± 2 sigma)");
+    if (m.im_fwhm) fact("1/K0 FWHM", fmt(m.im_fwhm, 4));
+    if (m.ccs) fact("CCS", fmt(m.ccs, 1) + " Å²");
+    fact("Score", fmt(m.score, 3));
+    fact("Spectrum q", fmt(m.spectrum_q, 4));
+    fact(m.kind === "Linear" ? "Peptide q" : "Crosslink q", fmt(m.q, 4));
+    if (!m.target) fact("Decoy", "yes");
+    if (m.proteins) facts.append(el("div", { class: "wide" }, el("span", { text: "Proteins" }), el("b", { text: m.proteins })));
+
+    // MS1 precursor
+    if (p.ms1.error) this.ms1.clear(p.ms1.error);
+    else {
+      const iso = p.ms1.isotopes;
+      const z = m.charge || 1;
+      const lo = m.exp_mz - 1.6 / Math.max(1, z) - 0.4, hi = iso[iso.length - 1].mz + 0.6;
+      const spans = p.ms1.isolation ? [{ x0: p.ms1.isolation[0], x1: p.ms1.isolation[1], color: "MS2C/0.1" }] : [];
+      this.ms1.set({
+        x: [lo, hi],
+        series: [
+          { kind: "sticks", x: p.ms1.mz, y: p.ms1.intensity, color: "INK", label: "parent frame" },
+          { x: iso.map((i) => i.mz), y: iso.map((i) => i.theory), color: "ACCENT", dots: true, dash: [3, 3], width: 1, label: "averagine (scaled)" },
+        ],
+        marks: [{ x: m.exp_mz, color: "ACCENT", dash: [] }, { x: m.calc_mz, color: "#16a085" }].concat(m.instrument_mz ? [{ x: m.instrument_mz, color: "#999", dash: [2, 2] }] : []),
+        spans,
+      });
+      $("m-ms1-note").textContent = `Frame ${p.ms1.frame} (RT ${fmt(p.ms1.rt, 3)} min), 1/K0 ${fmt(p.ms1.gate[0], 3)}–${fmt(p.ms1.gate[1], 3)}` +
+        (p.ms1.isolation ? `; isolation ${fmt(p.ms1.isolation[0], 2)}–${fmt(p.ms1.isolation[1], 2)} shaded` : "") +
+        ". Blue line: exp. m/z; green dashed: calc. m/z" + (m.instrument_mz ? "; grey: instrument m/z." : ".");
+    }
+
+    // XIC of the isotopes
+    if (p.xic.error) this.xic.clear(p.xic.error);
+    else {
+      const marks = p.xic.marks.map((k) => ({ x: k.rt, color: k.kind === "ms2" ? MS2C : OKC, dash: k.kind === "ms2" ? [] : [4, 3] }));
+      if (p.xic.rt_predicted) marks.push({ x: p.xic.rt_predicted, color: "#999", dash: [2, 3] });
+      const series = p.xic.series.map((y, k) => ({ x: p.xic.rt, y, color: isoColor(k), label: p.xic.labels[k], width: k ? 1 : 1.6 }));
+      this.xic.set({ x: [p.xic.rt[0] ?? 0, p.xic.rt[p.xic.rt.length - 1] ?? 1], series, marks });
+      const ids = p.xic.marks.filter((k) => k.kind === "id").length;
+      $("m-xic-note").textContent = `Isotopes ±${$("m-ppm").value} ppm, 1/K0 ${fmt(p.xic.gate[0], 3)}–${fmt(p.xic.gate[1], 3)}. Orange: MS2 of this precursor` +
+        (ids ? `; green: ${ids} other spectra of the same match in this run` : "") + (p.xic.rt_predicted ? "; grey: predicted RT" : "") + ".";
+    }
+
+    // mobilogram with the fitted peak
+    if (p.mobilogram.error) this.mob.clear(p.mobilogram.error);
+    else {
+      const mo = p.mobilogram;
+      const series = [{ x: mo.im, y: mo.y, color: "INK", label: "parent frame", fill: "INK/0.06" }];
+      const spans = [];
+      if (mo.gauss) {
+        series.push({ x: mo.im, y: mo.gauss.y, color: "ACCENT", dash: [4, 3], label: "fitted Gaussian", width: 1.5 });
+        spans.push({ x0: mo.gauss.start, x1: mo.gauss.end, color: "ACCENT/0.1" });
+      }
+      this.mob.set({ x: [mo.im[0], mo.im[mo.im.length - 1]], series, spans, marks: [{ x: mo.apex, color: "MS2C", dash: [] }] });
+      $("m-mob-note").textContent = mo.gauss
+        ? `Centre ${fmt(mo.gauss.centre, 4)}, FWHM ${fmt(mo.gauss.fwhm, 4)}; start–end shaded (centre ± 2 sigma). Orange: apex.`
+        : "No peak width for this precursor (too few ion events). Orange: apex.";
+    }
+
+    // annotated MS2
+    if (p.ms2.error && !p.ms2.peaks) this.ms2.clear(p.ms2.error);
+    else {
+      const pk = p.ms2.peaks;
+      const x = pk.map((q) => q[0]), y = pk.map((q) => q[1]);
+      const colors = pk.map((q) => (q[3] ? seriesColor(q[3]) : "#b4b4b4"));
+      const labels = pk.map((q) => q[2]);
+      const texts = pk.filter((q) => q[2]).map((q) => ({ x: q[0], y: q[1], text: q[2].split(", ")[0], color: seriesColor(q[3]) }));
+      const top = Math.max(...x, 100);
+      this.ms2.set({
+        x: [0, top * 1.04],
+        series: [{ kind: "sticks", x, y, colors, labels }],
+        texts,
+        marks: p.ms2.precursor_mz ? [{ x: p.ms2.precursor_mz, color: "MS2C", dash: [5, 4] }] : [],
+      });
+      $("m-ms2-note").textContent = p.ms2.error ? p.ms2.error
+        : `${fmtInt(p.ms2.explained_peaks)} of ${fmtInt(pk.length)} peaks explained (${fmt(p.ms2.explained_intensity * 100, 1)}% of the intensity). ${p.ms2.proforma}`;
+    }
+
+    // other spectra of the same match
+    const ev = $("m-evidence");
+    ev.innerHTML = "";
+    const head = el("tr", {}, ["Run", "Scan", "RT (min)", "1/K0", "z", "Score", "Spectrum q", "q"].map((h) => el("th", { text: h })));
+    const tbody = el("tbody");
+    for (const e of p.evidence) {
+      tbody.append(el("tr", { class: e.this ? "this" : "", onclick: () => !e.this && this.opts.onEvidence(e.file, e.scan) },
+        el("td", { text: e.file }), el("td", { text: e.scan }), el("td", { text: fmt(e.rt, 3) }), el("td", { text: fmt(e.im, 4) }),
+        el("td", { text: e.charge }), el("td", { text: fmt(e.score, 3) }), el("td", { text: fmt(e.spectrum_q, 4) }), el("td", { text: fmt(e.q, 4) })));
+    }
+    ev.append(el("thead", {}, head), tbody);
+    $("m-evidence-note").textContent = p.evidence.length
+      ? `${p.evidence.length} target spectra of the same ${m.kind === "Linear" ? "peptide" : "peptides"} in the results (best first); click one to open it.`
+      : "";
+  }
+}

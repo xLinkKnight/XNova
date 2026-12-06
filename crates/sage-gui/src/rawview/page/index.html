@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XNova raw-data viewer</title>
+<link rel="icon" href="logo.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="bar">
+  <div class="bar-in">
+    <img src="logo.png" alt="" class="logo">
+    <div class="bar-title"><b>XNova</b> raw-data viewer</div>
+    <nav id="tabs" class="tabs off">
+      <button data-tab="raw" class="on">Raw data</button>
+      <button data-tab="table">Results table</button>
+    </nav>
+    <button id="theme" class="theme" title="Switch between the light and dark themes">☀ / ☾</button>
+  </div>
+</header>
+
+<div class="wrap">
+  <p class="sub">Browse a timsTOF run (Bruker <code>.d</code>) and an XNova results folder in their raw data: heat maps,
+    spectra, traces, and every identification. XNova reads the files on this computer; nothing leaves it.</p>
+
+  <div class="openers">
+    <div id="open-run" class="drop" tabindex="0" role="button">
+      <strong>Open a .d run</strong>
+      <span class="hint">Opens the Windows folder picker. The run is read where it is.</span>
+    </div>
+    <div id="open-results" class="drop" tabindex="0" role="button">
+      <strong>Open XNova results</strong>
+      <span class="hint">A results folder: its matches on the raw data, and its tables.</span>
+    </div>
+  </div>
+  <div class="pathrow">
+    <input id="path" type="text" spellcheck="false" placeholder="…or paste the path of a .d folder or a results folder">
+    <button id="open-path">Open</button>
+  </div>
+  <div id="recent" class="recent"></div>
+  <div id="status"></div>
+</div>
+
+<div id="app">
+  <section id="raw" class="wrap">
+   <div class="col col-a">
+    <div class="card" id="acq-card">
+      <h2>Acquisition <select id="run-choice" class="off" title="Runs open in this session"></select>
+        <select id="tic-kind" class="h2-right" title="Each MS1 frame's summed intensity (Bruker's TIC), or its most intense ion event">
+          <option value="sum">TIC</option><option value="max">Base peak</option></select></h2>
+      <div class="acq-name" id="acq-title"></div>
+      <div id="filemeta" class="meta"></div>
+      <canvas id="tic" class="plot-tic" title="Click: the nearest MS1 spectrum. Drag: zoom the heat map to that RT range."></canvas>
+    </div>
+
+    <div class="card" id="results-card">
+      <h2>Results</h2>
+      <div class="res-head"><b id="res-title"></b> <span id="res-path" class="muted path"></span></div>
+      <div id="res-runs" class="runs"></div>
+      <div class="hmctl">
+        <button id="res-locate" title="Runs moved since the search? Pick the folder that holds them now.">Locate runs…</button>
+        <label><input type="checkbox" id="ov-show" checked> Show identifications on the heat map</label>
+        <span id="ov-count" class="muted"></span>
+      </div>
+      <div id="ov-classes" class="classes"></div>
+    </div>
+
+    <div class="card" id="spectrum-card">
+      <h2>Spectrum <span id="lvl" class="lvl ms1">MS1</span></h2>
+      <div class="nav">
+        <button id="prev">← Prev</button>
+        <label>index <input type="number" id="idx" min="0"></label> <span id="idxtotal" class="muted"></span>
+        <button id="next">Next →</button>
+        <button id="prev-ms2">Prev MS2</button>
+        <button id="next-ms2">Next MS2</button>
+        <span class="muted keys">← → step, Shift+← → MS2 only</span>
+      </div>
+      <div id="specmeta" class="specmeta"></div>
+      <canvas id="plot" title="Click: trace that m/z (Selection). Drag: zoom. Double-click: zoom out."></canvas>
+    </div>
+   </div>
+   <div class="col col-b">
+    <div class="card" id="heat-card">
+      <h2>Heat map <span id="hm-status" class="h2-status"></span></h2>
+      <div class="hmctl">
+        <label>axes <select id="hm-axes">
+          <option value="rt_mz">RT × m/z</option><option value="rt_im">RT × 1/K0</option><option value="mz_im">m/z × 1/K0</option>
+        </select></label>
+        <label>MS <select id="hm-ms"><option value="1">MS1</option><option value="2">MS2</option><option value="all">all</option></select></label>
+        <label>colour <select id="hm-cmap"></select></label>
+        <label>contrast <select id="hm-contrast">
+          <option value="none">None</option><option value="low">Low</option><option value="medium" selected>Medium</option>
+          <option value="high">High</option><option value="max">Max</option>
+        </select></label>
+        <button id="hm-back" disabled title="The view before the last zoom (or double-click the map)">← Back</button>
+        <button id="hm-reset">Reset zoom</button>
+      </div>
+      <div class="hmctl" id="hm-range" title="The map sums over this axis: only ion events within this range are binned (and only the identifications within it are drawn)">
+        <label for="rng-lo" id="rng-label">1/K0 range</label>
+        <input type="number" id="rng-lo" step="any"> <span class="muted">–</span> <input type="number" id="rng-hi" step="any">
+        <span id="rng-unit" class="muted"></span>
+        <div id="rng-slider" title="Drag either dot (they cannot cross); the pink span is the range binned. Arrow keys move a focused dot."></div>
+        <button id="rng-full">Full range</button>
+        <span id="rng-note" class="muted"></span>
+      </div>
+      <div class="hmctl" id="hm-noise" title="Noise filter: ion events below this many detector counts are left out of the heat map and of the Selection's traces">
+        <label for="noise">noise floor</label>
+        <input type="number" id="noise" min="0" step="1" placeholder="0">
+        <span class="muted">detector counts</span>
+        <div id="noise-slider" title="Drag the dot (log scale): the pink part is what is kept. Arrow keys move it when focused."></div>
+        <button id="noise-off">Off</button>
+        <span id="noise-note" class="muted"></span>
+      </div>
+      <canvas id="heat" title="Drag: zoom (a thin drag zooms one axis). Click: pick that ion and open the nearest spectrum. Double-click: back."></canvas>
+      <div class="readout" id="hm-read"></div>
+    </div>
+
+    <div class="card" id="sel-card">
+      <h2>Selection <span id="sel-status" class="h2-status"></span></h2>
+      <div class="hmctl">
+        <label>m/z <input type="number" id="sel-mz" step="0.0001"></label>
+        <label>± <input type="number" id="sel-tol" value="10" step="1" min="0"></label>
+        <select id="sel-unit"><option value="ppm">ppm</option><option value="mda">mDa</option></select>
+        <label title="Sum only ion events within this 1/K0 range (or drag on the RT × 1/K0 map)">1/K0
+          <input type="number" id="sel-im0" step="0.001" placeholder="from"> – <input type="number" id="sel-im1" step="0.001" placeholder="to"></label>
+        <button id="sel-clear-im">All 1/K0</button>
+      </div>
+      <canvas id="xic" title="Click: the nearest MS1 spectrum. Drag: zoom. Double-click: zoom out."></canvas>
+      <canvas id="heat-im" title="This m/z's ions by RT and 1/K0. Click: that RT's spectrum. Drag: gate the XIC to that 1/K0 range."></canvas>
+      <canvas id="mob" title="This m/z's ions along 1/K0, over the RT range shown"></canvas>
+    </div>
+   </div>
+
+  </section>
+
+  <section id="tablesec" class="wrap wide" hidden>
+    <div class="card" id="table-card">
+      <h2>Results table</h2>
+      <div class="hmctl">
+        <label>table <select id="tbl-file"></select></label>
+        <input id="tbl-search" type="search" placeholder="Search every text column" spellcheck="false">
+        <span id="tbl-presets" class="presets"></span>
+        <button id="tbl-columns" data-pops="1">Columns…</button>
+        <button id="tbl-clear">Clear filters</button>
+        <button id="tbl-export" class="solid" title="The rows that pass, with the columns shown, as TSV">Export TSV</button>
+        <span id="tbl-count" class="count"></span>
+      </div>
+      <div id="tbl-grid" class="tgrid" tabindex="0">
+        <div id="tbl-head" class="thead"></div>
+        <div id="tbl-body" class="tbody"></div>
+      </div>
+      <div class="hmctl hist-row">
+        <select id="tbl-hist-col"></select>
+        <span class="muted">Click a row with a spectrum to see it in its raw data below (↑ ↓ move between rows).</span>
+      </div>
+      <canvas id="tbl-hist" class="off"></canvas>
+    </div>
+  </section>
+
+  <div class="wrap">
+    <div class="card" id="match-card">
+      <h2>Match <span id="m-class" class="pill"></span></h2>
+      <div class="m-head">
+        <div id="m-title" class="m-title"></div>
+        <div class="hmctl">
+          <button id="m-show" class="solid">Show on the heat map</button>
+          <button id="m-spectrum">Open its spectrum</button>
+          <label>ions <select id="m-model">
+            <option value="cid">CID / HCD</option><option value="ethcd">EThcD</option><option value="etd">ETD</option>
+            <option value="ead">EAD</option><option value="all">All ion types</option>
+          </select></label>
+          <label>isotopes ± <input type="number" id="m-ppm" value="15" min="1" max="100" step="1"> ppm</label>
+        </div>
+      </div>
+      <div id="m-facts" class="meta"></div>
+      <div class="mgrid">
+        <div><h3>Precursor in its MS1 frame</h3><canvas id="m-ms1"></canvas><p class="note" id="m-ms1-note"></p></div>
+        <div><h3>Mobilogram</h3><canvas id="m-mob"></canvas><p class="note" id="m-mob-note"></p></div>
+        <div class="full"><h3>XIC of its isotopes</h3><canvas id="m-xic"></canvas><p class="note" id="m-xic-note"></p></div>
+        <div class="full"><h3>MS2, annotated</h3><canvas id="m-ms2"></canvas><p class="note" id="m-ms2-note"></p></div>
+      </div>
+      <h3>Other spectra of the same match</h3>
+      <p class="note" id="m-evidence-note"></p>
+      <div class="evidence"><table id="m-evidence"></table></div>
+    </div>
+  </div>
+</div>
+
+<div class="wrap foot">
+  XNova raw-data viewer, served by sage-gui on this computer (keep XNova open while you use it).
+  Frames are decoded with timsrust as XNova's search decodes them; m/z is timsrust's scale (a few ppm off Bruker's
+  calibration), 1/K0 each frame's own calibration. Layout after GNPS2's Bruker timsTOF Viewer (Wang lab, UC Riverside).
+</div>
+
+<script src="util.js"></script>
+<script src="plots.js"></script>
+<script src="heatmap.js"></script>
+<script src="table.js"></script>
+<script src="match.js"></script>
+<script src="figures.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

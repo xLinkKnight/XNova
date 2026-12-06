@@ -8,6 +8,7 @@ mod display;
 mod library;
 mod logview;
 mod progress;
+mod rawview;
 mod runner;
 mod settings;
 mod system;
@@ -279,6 +280,13 @@ struct SageGui {
     xiview_message: Option<(bool, String)>,
     /// The last xiVIEW page opened, to open again
     xiview_page: Option<String>,
+    /// The raw-data viewer's local server, started on first use
+    rawview: Option<std::sync::Arc<rawview::server::Server>>,
+    /// A results folder being read for the raw-data viewer: its page's address
+    rawview_loading: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// The last raw-data viewer message: (error?, text), and its page
+    rawview_message: Option<(bool, String)>,
+    rawview_page: Option<String>,
 }
 
 /// Where the GUI remembers its last settings and tool paths between runs
@@ -398,6 +406,10 @@ impl SageGui {
             xiview_loading: None,
             xiview_message: None,
             xiview_page: None,
+            rawview: None,
+            rawview_loading: None,
+            rawview_message: None,
+            rawview_page: None,
         };
         if let Some(state) = state_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -586,6 +598,86 @@ impl SageGui {
         if let (Some(url), None) = (&self.xiview_page, &self.xiview_loading) {
             ui.hyperlink_to(RichText::new("open the xiVIEW page").small(), url)
                 .on_hover_text(format!("{url}\nThe page works while sage-gui is open."));
+        }
+    }
+
+    /// Open the raw-data viewer in the default web browser: empty, or with a
+    /// results folder (read in the background, see `poll_rawview`), and one
+    /// of its matches (spectrum file, spectrum id, two-peptide match or not)
+    fn open_rawview(&mut self, folder: Option<&Path>, picked: Option<(String, String, bool)>) {
+        if self.rawview_loading.is_some() {
+            return;
+        }
+        if self.rawview.is_none() {
+            match rawview::server::Server::start() {
+                Ok(server) => self.rawview = Some(std::sync::Arc::new(server)),
+                Err(e) => {
+                    self.rawview_message = Some((true, e));
+                    return;
+                }
+            }
+        }
+        let Some(server) = self.rawview.clone() else { return };
+        let theme = if self.dark { "dark" } else { "light" }.to_string();
+        let Some(folder) = folder.map(Path::to_path_buf) else {
+            let url = server.url(&[("theme", theme)]);
+            self.show_rawview(url);
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = server.open_results(&folder).map(|id| {
+                let mut extra = vec![("theme", theme), ("results", id.to_string())];
+                if let Some((file, scan, crosslinks)) = picked {
+                    if let Some((table, row)) = server.find_row(id, &file, &scan, crosslinks) {
+                        extra.push(("table", table));
+                        extra.push(("row", row.to_string()));
+                    }
+                }
+                server.url(&extra)
+            });
+            let _ = tx.send(result);
+        });
+        self.rawview_loading = Some(rx);
+        self.rawview_message = Some((false, "Raw-data viewer: reading the results…".into()));
+    }
+
+    /// A results folder read for the raw-data viewer: open its page
+    fn poll_rawview(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.rawview_loading else { return };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.rawview_loading = None;
+                match result {
+                    Ok(url) => self.show_rawview(url),
+                    Err(e) => self.rawview_message = Some((true, format!("Raw-data viewer: {e}"))),
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(200)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.rawview_loading = None,
+        }
+    }
+
+    fn show_rawview(&mut self, url: String) {
+        self.rawview_message = Some(match open_url(&url) {
+            Ok(()) => (false, "Raw-data viewer opened in your web browser (keep XNova open while you use it)".into()),
+            Err(e) => (true, format!("Raw-data viewer: your web browser did not open ({e}): open the page with the link")),
+        });
+        self.rawview_page = Some(url);
+    }
+
+    /// The last raw-data viewer message and a link to its page
+    fn rawview_status(&self, ui: &mut Ui) {
+        if self.rawview_loading.is_some() {
+            ui.spinner();
+        }
+        if let Some((error, text)) = &self.rawview_message {
+            let color = if *error { theme::status_of(ui).bad } else { theme::muted(ui) };
+            ui.label(RichText::new(text).color(color).small());
+        }
+        if let (Some(url), None) = (&self.rawview_page, &self.rawview_loading) {
+            ui.hyperlink_to(RichText::new("open the raw-data viewer").small(), url)
+                .on_hover_text("The page works while XNova is open.");
         }
     }
 
@@ -974,6 +1066,7 @@ impl SageGui {
         self.handle_dropped_files(ctx);
         self.follow_job(ctx);
         self.poll_xiview(ctx);
+        self.poll_rawview(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
             if let Some(job) = &self.job {
                 job.cancel();
@@ -1021,6 +1114,10 @@ impl SageGui {
                 }
                 ui.toggle_value(&mut self.show_json, "Show JSON")
                     .on_hover_text("Show the configuration file that will be passed to sage.exe.");
+                ui.add_space(8.0);
+                if ui.add(theme::tone_button(ui, "Raw data viewer…", theme::Tone::Accent)).on_hover_text(RAWVIEW_TIP).clicked() {
+                    self.open_rawview(None, None);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::theme_switch(ui, &mut self.dark) {
                         theme::set_dark(ctx, self.dark);
@@ -1111,8 +1208,19 @@ impl SageGui {
                 if self.xiview_loading.is_some() {
                     ui.spinner();
                 }
+                if ui
+                    .add_enabled(
+                        !running && self.rawview_loading.is_none() && Path::new(&out).join("results.json").is_file(),
+                        egui::Button::new("Open in raw data viewer"),
+                    )
+                    .on_hover_text(RAWVIEW_RESULTS_TIP)
+                    .clicked()
+                {
+                    self.open_rawview(Some(Path::new(&out)), None);
+                }
                 if self.tab != Tab::Viewer {
                     self.xiview_status(ui);
+                    self.rawview_status(ui);
                 }
                 if let Some(job) = &self.job {
                     use theme::StepMark;
@@ -1207,6 +1315,29 @@ impl SageGui {
                         };
                         if Path::new(&folder).join("crosslinks.sage.tsv").is_file() {
                             self.xiview_controls(ui, Path::new(&folder));
+                            ui.add_space(4.0);
+                        }
+                        // the match picked, in its raw data (timsTOF runs)
+                        let picked = self.viewer.picked();
+                        if Path::new(&folder).join("results.json").is_file() {
+                            ui.horizontal(|ui| {
+                                let tims = picked.as_ref().is_some_and(|p| p.3);
+                                if ui
+                                    .add_enabled(tims && self.rawview_loading.is_none(), egui::Button::new("Show in raw data"))
+                                    .on_hover_text(
+                                        "Show the match picked below in XNova's raw-data viewer (in your web browser): \
+                                         its precursor in its MS1 frame, the XIC of its isotopes, its mobilogram \
+                                         and its annotated MS2, on the run's heat maps.",
+                                    )
+                                    .on_disabled_hover_text("Pick a match of a timsTOF (.d) run below.")
+                                    .clicked()
+                                {
+                                    if let Some((file, scan, crosslinks, _)) = picked.clone() {
+                                        self.open_rawview(Some(Path::new(&folder)), Some((file, scan, crosslinks)));
+                                    }
+                                }
+                                self.rawview_status(ui);
+                            });
                             ui.add_space(4.0);
                         }
                         self.viewer.ui(ui, &self.s.output_directory, &mut self.library)
@@ -1661,6 +1792,8 @@ impl SageGui {
         let mut annotate: Option<PathBuf> = None;
         let mut xiview_open: Option<PathBuf> = None;
         let xiview_ready = self.xiview_loading.is_none();
+        let mut rawview_open: Option<PathBuf> = None;
+        let rawview_ready = self.rawview_loading.is_none();
         let running = t.state == progress::State::Running;
         // keep clear of the scroll bar on the right
         ui.set_max_width(ui.available_width() - 20.0);
@@ -1838,6 +1971,14 @@ impl SageGui {
                 {
                     xiview_open = Some(PathBuf::from(&out));
                 }
+                if Path::new(&out).join("results.json").is_file()
+                    && ui
+                        .add_enabled(rawview_ready, egui::Button::new("Open in raw data viewer"))
+                        .on_hover_text(RAWVIEW_RESULTS_TIP)
+                        .clicked()
+                {
+                    rawview_open = Some(PathBuf::from(&out));
+                }
             });
         }
 
@@ -1857,6 +1998,9 @@ impl SageGui {
         }
         if let Some(out) = xiview_open {
             self.open_xiview(&out);
+        }
+        if let Some(out) = rawview_open {
+            self.open_rawview(Some(&out), None);
         }
     }
 
@@ -3400,6 +3544,15 @@ fn open_url(url: &str) -> Result<(), String> {
 
 const VIEW_TIP: &str = "Show the matches of this results folder on the \"Annotated spectra\" tab: \
     each spectrum annotated with Annotator's engine (built in), linear and crosslinked.";
+
+const RAWVIEW_TIP: &str = "Open XNova's raw-data viewer in your web browser: a timsTOF run's heat maps \
+    (RT × m/z, RT × 1/K0, m/z × 1/K0), spectra, XICs and mobilograms; a results folder's identifications \
+    on its raw data, each match's precursor, isotopes and annotated MS2; and every result table with \
+    filters. Served by XNova on this computer (keep XNova open while you use it).";
+
+const RAWVIEW_RESULTS_TIP: &str = "Open this results folder in XNova's raw-data viewer (in your web browser): \
+    its identifications on the raw data of its timsTOF runs, the precursor, isotopes, mobilogram and \
+    annotated MS2 of each match, and every result table with filters.";
 
 fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: &mut library::Editor) {
     heading(ui, "Crosslinking (XL-MS)");

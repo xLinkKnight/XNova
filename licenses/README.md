@@ -12,5 +12,8 @@ Methods and formats XNova reimplements without including their code:
 
 * [EasyPQP](https://github.com/grosenberger/easypqp) (BSD-3-Clause, George Rosenberger and contributors): the method and columns of the spectral libraries (`spectral_library`).
 * [xiDIA-library](https://github.com/Rappsilber-Laboratory/xiDIA-library) (Apache-2.0, Rappsilber Laboratory): the form of the crosslink spectral libraries (`xlibrary.*`) for Spectronaut.
+* [GNPS2 Bruker timsTOF Viewer](https://apps.gnps2.org/bruker_tims_viewer) (Wang Bioinformatics Lab, UC Riverside; its code is not published): the layout of the raw-data viewer and how its heat maps are binned and coloured (one cell per screen pixel, the brightest ion event in it; log intensity, a percentile contrast floor, the lowest values fading in from the background). Rebuilt with XNova's own code and colours.
+* [AlphaTims](https://github.com/MannLabs/alphatims) (Apache-2.0, Mann lab; Willems et al., Mol. Cell. Proteomics 2021): in the raw-data viewer, every trace as a projection of one selection of RT, 1/K0, precursor, m/z and intensity (XIC, mobilogram, RT x 1/K0 map).
+* The raw-data viewer's colour maps are ten samples each of matplotlib's viridis, inferno, magma and plasma (CC0, Nathaniel Smith and Stéfan van der Walt), cividis (Jamie Nuñez, Christopher Anderton and Ryan Renslow, PLOS ONE 2018) and Google's Turbo (Apache-2.0, Anton Mikhailov), and the classic hot, jet and greys ramps.
 
 Unimod's data and license are in `crates/sage-gui/assets/unimod/`; xiVIEW's are in the `xiview` folder of each release.
