@@ -317,11 +317,13 @@ impl Viewer {
     }
 
     /// The match picked: its spectrum file and id, whether it is a crosslink
-    /// (not a linear peptide), and whether its file is a timsTOF run
+    /// (not a linear peptide), and whether the raw-data viewer reads its file
+    /// (a timsTOF `.d` run or a Thermo `.raw` file)
     pub fn picked(&self) -> Option<(String, String, bool, bool)> {
         let m = self.results.as_ref()?.matches.get(self.selected?)?;
-        let tims = m.file.to_ascii_lowercase().trim_end_matches(['/', '\\']).ends_with(".d");
-        Some((m.file.clone(), m.scan.clone(), m.kind != Kind::Linear, tims))
+        let name = m.file.to_ascii_lowercase();
+        let raw = name.trim_end_matches(['/', '\\']).ends_with(".d") || name.ends_with(".raw");
+        Some((m.file.clone(), m.scan.clone(), m.kind != Kind::Linear, raw))
     }
 
     /// Whether the match picked is annotated (tests)

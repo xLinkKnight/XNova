@@ -14,21 +14,38 @@ static OPEN: AtomicBool = AtomicBool::new(false);
 
 /// Pick a folder (`None`: cancelled, or a picker is already open)
 pub fn pick_folder(title: &str) -> Result<Option<PathBuf>, String> {
+    pick_one(title, None)
+}
+
+/// Pick a file with one of `extensions` (`None`: cancelled)
+pub fn pick_file(title: &str, kind: &str, extensions: &[&str]) -> Result<Option<PathBuf>, String> {
+    pick_one(title, Some((kind, extensions)))
+}
+
+fn pick_one(title: &str, file: Option<(&str, &[&str])>) -> Result<Option<PathBuf>, String> {
     if OPEN.swap(true, Ordering::SeqCst) {
-        return Err("a folder picker is already open (it may be behind another window)".into());
+        return Err("a picker is already open (it may be behind another window)".into());
     }
-    let picked = pick(title);
+    let picked = pick(title, file);
     OPEN.store(false, Ordering::SeqCst);
     Ok(picked)
 }
 
+/// Show the dialog (a folder picker, or a file picker with a filter)
+fn show(dialog: rfd::FileDialog, file: Option<(&str, &[&str])>) -> Option<PathBuf> {
+    match file {
+        Some((kind, extensions)) => dialog.add_filter(kind, extensions).pick_file(),
+        None => dialog.pick_folder(),
+    }
+}
+
 #[cfg(not(windows))]
-fn pick(title: &str) -> Option<PathBuf> {
-    rfd::FileDialog::new().set_title(title).pick_folder()
+fn pick(title: &str, file: Option<(&str, &[&str])>) -> Option<PathBuf> {
+    show(rfd::FileDialog::new().set_title(title), file)
 }
 
 #[cfg(windows)]
-fn pick(title: &str) -> Option<PathBuf> {
+fn pick(title: &str, file: Option<(&str, &[&str])>) -> Option<PathBuf> {
     use raw_window_handle::{
         DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
     };
@@ -76,12 +93,12 @@ fn pick(title: &str) -> Option<PathBuf> {
             unsafe {
                 let _ = SetForegroundWindow(hwnd);
             }
-            let picked = rfd::FileDialog::new().set_title(title).set_parent(&Owner(hwnd)).pick_folder();
+            let picked = show(rfd::FileDialog::new().set_title(title).set_parent(&Owner(hwnd)), file);
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
             picked
         }
-        Err(_) => rfd::FileDialog::new().set_title(title).pick_folder(),
+        Err(_) => show(rfd::FileDialog::new().set_title(title), file),
     }
 }

@@ -21,13 +21,18 @@
 </header>
 
 <div class="wrap">
-  <p class="sub">Browse a timsTOF run (Bruker <code>.d</code>) and an XNova results folder in their raw data: heat maps,
-    spectra, traces, and every identification. XNova reads the files on this computer; nothing leaves it.</p>
+  <p class="sub">Browse a timsTOF run (Bruker <code>.d</code>) or a Thermo run (<code>.raw</code>), and an XNova results folder in
+    their raw data: heat maps, spectra, traces, DIA windows and every identification. XNova reads the files on this computer;
+    nothing leaves it.</p>
 
   <div class="openers">
     <div id="open-run" class="drop" tabindex="0" role="button">
       <strong>Open a .d run</strong>
-      <span class="hint">Opens the Windows folder picker. The run is read where it is.</span>
+      <span class="hint">timsTOF (DDA- or dia-PASEF): opens the Windows folder picker. The run is read where it is.</span>
+    </div>
+    <div id="open-raw" class="drop" tabindex="0" role="button">
+      <strong>Open a .raw file</strong>
+      <span class="hint">Thermo (DDA or DIA): opens the Windows file picker. The file is read where it is.</span>
     </div>
     <div id="open-results" class="drop" tabindex="0" role="button">
       <strong>Open XNova results</strong>
@@ -35,7 +40,7 @@
     </div>
   </div>
   <div class="pathrow">
-    <input id="path" type="text" spellcheck="false" placeholder="…or paste the path of a .d folder or a results folder">
+    <input id="path" type="text" spellcheck="false" placeholder="…or paste the path of a .d folder, a .raw file or a results folder">
     <button id="open-path">Open</button>
   </div>
   <div id="recent" class="recent"></div>
@@ -85,9 +90,11 @@
       <h2>Heat map <span id="hm-status" class="h2-status"></span></h2>
       <div class="hmctl">
         <label>axes <select id="hm-axes">
-          <option value="rt_mz">RT × m/z</option><option value="rt_im">RT × 1/K0</option><option value="mz_im">m/z × 1/K0</option>
+          <option value="rt_mz">RT × m/z</option><option value="rt_im" class="mob-opt">RT × 1/K0</option><option value="mz_im" class="mob-opt">m/z × 1/K0</option>
         </select></label>
         <label>MS <select id="hm-ms"><option value="1">MS1</option><option value="2">MS2</option><option value="all">all</option></select></label>
+        <label class="dia-only" id="hm-group-box" title="DIA: the MS2 map of one window group (its frames or scans only)">window group
+          <select id="hm-group"></select></label>
         <label>colour <select id="hm-cmap"></select></label>
         <label>contrast <select id="hm-contrast">
           <option value="none">None</option><option value="low">Low</option><option value="medium" selected>Medium</option>
@@ -95,8 +102,10 @@
         </select></label>
         <button id="hm-back" disabled title="The view before the last zoom (or double-click the map)">← Back</button>
         <button id="hm-reset">Reset zoom</button>
+        <label class="dia-only" title="Draw the DIA isolation windows on the maps and spectra (light blue)">
+          <input type="checkbox" id="hm-dia" checked> <i class="swatch-dia"></i> DIA windows</label>
       </div>
-      <div class="hmctl" id="hm-range" title="The map sums over this axis: only ion events within this range are binned (and only the identifications within it are drawn)">
+      <div class="hmctl mob-only" id="hm-range" title="The map sums over this axis: only ion events within this range are binned (and only the identifications within it are drawn)">
         <label for="rng-lo" id="rng-label">1/K0 range</label>
         <input type="number" id="rng-lo" step="any"> <span class="muted">–</span> <input type="number" id="rng-hi" step="any">
         <span id="rng-unit" class="muted"></span>
@@ -107,7 +116,7 @@
       <div class="hmctl" id="hm-noise" title="Noise filter: ion events below this many detector counts are left out of the heat map and of the Selection's traces">
         <label for="noise">noise floor</label>
         <input type="number" id="noise" min="0" step="1" placeholder="0">
-        <span class="muted">detector counts</span>
+        <span class="muted" id="noise-unit">detector counts</span>
         <div id="noise-slider" title="Drag the dot (log scale): the pink part is what is kept. Arrow keys move it when focused."></div>
         <button id="noise-off">Off</button>
         <span id="noise-note" class="muted"></span>
@@ -122,13 +131,13 @@
         <label>m/z <input type="number" id="sel-mz" step="0.0001"></label>
         <label>± <input type="number" id="sel-tol" value="10" step="1" min="0"></label>
         <select id="sel-unit"><option value="ppm">ppm</option><option value="mda">mDa</option></select>
-        <label title="Sum only ion events within this 1/K0 range (or drag on the RT × 1/K0 map)">1/K0
+        <label class="mob-only" title="Sum only ion events within this 1/K0 range (or drag on the RT × 1/K0 map)">1/K0
           <input type="number" id="sel-im0" step="0.001" placeholder="from"> – <input type="number" id="sel-im1" step="0.001" placeholder="to"></label>
-        <button id="sel-clear-im">All 1/K0</button>
+        <button id="sel-clear-im" class="mob-only">All 1/K0</button>
       </div>
       <canvas id="xic" title="Click: the nearest MS1 spectrum. Drag: zoom. Double-click: zoom out."></canvas>
-      <canvas id="heat-im" title="This m/z's ions by RT and 1/K0. Click: that RT's spectrum. Drag: gate the XIC to that 1/K0 range."></canvas>
-      <canvas id="mob" title="This m/z's ions along 1/K0, over the RT range shown"></canvas>
+      <canvas id="heat-im" class="mob-only" title="This m/z's ions by RT and 1/K0. Click: that RT's spectrum. Drag: gate the XIC to that 1/K0 range."></canvas>
+      <canvas id="mob" class="mob-only" title="This m/z's ions along 1/K0, over the RT range shown"></canvas>
     </div>
    </div>
 
@@ -175,8 +184,8 @@
       </div>
       <div id="m-facts" class="meta"></div>
       <div class="mgrid">
-        <div><h3>Precursor in its MS1 frame</h3><canvas id="m-ms1"></canvas><p class="note" id="m-ms1-note"></p></div>
-        <div><h3>Mobilogram</h3><canvas id="m-mob"></canvas><p class="note" id="m-mob-note"></p></div>
+        <div><h3 id="m-ms1-head">Precursor in its MS1 frame</h3><canvas id="m-ms1"></canvas><p class="note" id="m-ms1-note"></p></div>
+        <div class="mob-only"><h3>Mobilogram</h3><canvas id="m-mob"></canvas><p class="note" id="m-mob-note"></p></div>
         <div class="full"><h3>XIC of its isotopes</h3><canvas id="m-xic"></canvas><p class="note" id="m-xic-note"></p></div>
         <div class="full"><h3>MS2, annotated</h3><canvas id="m-ms2"></canvas><p class="note" id="m-ms2-note"></p></div>
       </div>
@@ -189,8 +198,9 @@
 
 <div class="wrap foot">
   XNova raw-data viewer, served by sage-gui on this computer (keep XNova open while you use it).
-  Frames are decoded with timsrust as XNova's search decodes them; m/z is timsrust's scale (a few ppm off Bruker's
-  calibration), 1/K0 each frame's own calibration. Layout after GNPS2's Bruker timsTOF Viewer (Wang lab, UC Riverside).
+  timsTOF frames are decoded with timsrust as XNova's search decodes them; m/z is timsrust's scale (a few ppm off Bruker's
+  calibration), 1/K0 each frame's own calibration. Thermo scans are read with Sage Plus's reader, as the search reads them
+  (each scan's centroids). Layout after GNPS2's Bruker timsTOF Viewer (Wang lab, UC Riverside).
 </div>
 
 <script src="util.js"></script>

@@ -8,12 +8,21 @@ const S = {
   folder: null, // the results folder open (its info)
   ids: null, // the folder's IDs in the run shown
   idByScan: new Map(),
-  // the range each view sums over: 1/K0 (RT x m/z), m/z (RT x 1/K0), RT in s (m/z x 1/K0)
-  map: { axes: "rt_mz", level: "1", win: null, history: [], im: null, mz: null, rt: null, floor: null },
+  // the range each view sums over: 1/K0 (RT x m/z), m/z (RT x 1/K0), RT in s (m/z x 1/K0);
+  // group: the DIA window group of MS2 maps (null: every group)
+  map: { axes: "rt_mz", level: "1", win: null, history: [], im: null, mz: null, rt: null, floor: null, group: null },
   sel: null, // {mz, rt}
   spectrum: null,
   cross: { rt: null, mz: null, im: null },
+  // DIA windows drawn (light blue) on the maps and spectra
+  dia: localStorage.getItem("xnova.dia") !== "off",
 };
+
+// timsTOF frames hold ion events; Thermo scans hold centroid peaks
+const unitOf = () => (S.run && !S.run.mobility ? "scans" : "frames");
+const eventsOf = () => (S.run && !S.run.mobility ? "peaks" : "ion events");
+// the DIA windows shown, if any (with the toggle on)
+const diaShown = () => (S.dia && S.run && S.run.dia.length ? S.run.dia : []);
 
 const AXES = {
   rt_mz: { x: "RT (min)", y: "m/z", xScale: 1 / 60, yScale: 1 },
@@ -26,9 +35,9 @@ let heat, slice, tic, xicPlot, mobPlot, specPlot, table, matchView, rangeSlider,
 // ------------------------------------------------------------ opening
 
 async function openRun(how, path) {
-  status(how === "pick" ? "Choose a .d folder in the Windows folder picker…" : "Opening " + path + "…");
+  status(how === "pick" ? "Choose a .d folder in the Windows folder picker…" : how === "pick_raw" ? "Choose a Thermo .raw file in the Windows file picker…" : "Opening " + path + "…");
   try {
-    const info = how === "pick" ? await api("runs/pick", { method: "POST", body: {} }) : await api("runs/open", { method: "POST", body: { path } });
+    const info = how === "open" ? await api("runs/open", { method: "POST", body: { path } }) : await api("runs/" + how, { method: "POST", body: {} });
     if (info.cancelled) { status(""); return; }
     await setRun(info);
     status("Opened " + info.name + ".", "ok");
@@ -51,8 +60,8 @@ async function openResults(how, path) {
 async function openPath() {
   const path = $("path").value.trim().replace(/^"|"$/g, "");
   if (!path) return;
-  // a .d folder (or a file in one), else a results folder
-  if (/\.d([\\/][^\\/]*)?$/i.test(path)) await openRun("open", path);
+  // a .d folder (or a file in one), a Thermo .raw file, else a results folder
+  if (/\.d([\\/][^\\/]*)?$/i.test(path) || /\.raw$/i.test(path)) await openRun("open", path);
   else await openResults("open", path);
 }
 
@@ -82,9 +91,20 @@ async function showRecent() {
 
 async function setRun(info) {
   S.run = info;
-  S.map.win = null; S.map.history = []; S.map.im = null; S.map.mz = null; S.map.rt = null;
+  S.map.win = null; S.map.history = []; S.map.im = null; S.map.mz = null; S.map.rt = null; S.map.group = null;
   S.sel = null; S.cross = { rt: null, mz: null, im: null };
+  // the last run's selection is not this run's
+  $("sel-card").classList.remove("shown");
+  $("sel-status").textContent = "";
   $("app").classList.add("shown");
+  // without ion mobility (Thermo): RT x m/z only, no 1/K0 ranges, gates or mobilograms
+  $("app").classList.toggle("nomob", !info.mobility);
+  $("app").classList.toggle("dia", info.dia.length > 0);
+  for (const o of document.querySelectorAll("#hm-axes .mob-opt")) o.disabled = !info.mobility;
+  if (!info.mobility && S.map.axes !== "rt_mz") { S.map.axes = "rt_mz"; $("hm-axes").value = "rt_mz"; }
+  $("hm-axes").title = info.mobility ? "" : "This run has no ion mobility: RT × m/z only";
+  $("noise-unit").textContent = info.mobility ? "detector counts" : "intensity";
+  renderGroups();
   document.body.classList.add("loaded");
   $("acq-title").textContent = info.name;
   const meta = $("filemeta");
@@ -92,13 +112,21 @@ async function setRun(info) {
   const item = (label, value) => meta.append(el("div", {}, el("span", { text: label }), el("b", { text: value })));
   for (const [label, value] of info.metadata) item(label, value);
   item("Acquisition", info.acquisition);
-  item("Frames", `${fmtInt(info.frames)} (${fmtInt(info.ms1_frames)} MS1, ${fmtInt(info.ms2_frames)} MS2)`);
-  item("Precursors", fmtInt(info.precursors));
-  item("Ion events", `${fmtSi(info.ms1_events)} MS1, ${fmtSi(info.ms2_events)} MS2`);
-  item("Gradient", fmt(info.rt_range[1] / 60, 1) + " min");
-  item("m/z range", fmt(info.mz_range[0], 1) + "–" + fmt(info.mz_range[1], 1));
-  item("1/K0 range", fmt(info.im_range[0], 3) + "–" + fmt(info.im_range[1], 3) + (info.calibrated ? " (calibrated)" : " (linear)"));
-  meta.append(el("div", { class: "wide", title: info.path }, el("span", { text: "Folder" }), el("b", { class: "path", text: info.path })));
+  item(info.mobility ? "Frames" : "Scans", `${fmtInt(info.frames)} (${fmtInt(info.ms1_frames)} MS1, ${fmtInt(info.ms2_frames)} MS2)`);
+  if (!info.dia.length) item("Precursors", fmtInt(info.precursors));
+  // Thermo scan headers carry no peak counts (each map counts its own)
+  if (info.mobility) item("Ion events", `${fmtSi(info.ms1_events)} MS1, ${fmtSi(info.ms2_events)} MS2`);
+  item("Gradient", info.rt_range[1] >= 120 ? fmt(info.rt_range[1] / 60, 1) + " min" : fmt(info.rt_range[1], 1) + " s");
+  const span = (r) => fmt(r[0], 1) + "–" + fmt(r[1], 1);
+  item("m/z range", info.ms1_mz_range ? `${span(info.ms1_mz_range)} MS1, ${span(info.mz_range)} all scans` : span(info.mz_range));
+  if (info.mobility) item("1/K0 range", fmt(info.im_range[0], 3) + "–" + fmt(info.im_range[1], 3) + (info.calibrated ? " (calibrated)" : " (linear)"));
+  if (info.dia.length) {
+    const groups = new Set(info.dia.map((w) => w.group)).size;
+    const lo = Math.min(...info.dia.map((w) => w.mz[0])), hi = Math.max(...info.dia.map((w) => w.mz[1]));
+    item("DIA windows", (groups < info.dia.length ? `${fmtInt(info.dia.length)} in ${fmtInt(groups)} groups` : fmtInt(info.dia.length)) +
+      `, m/z ${fmt(lo, 1)}–${fmt(hi, 1)}`);
+  }
+  meta.append(el("div", { class: "wide", title: info.path }, el("span", { text: info.mobility ? "Folder" : "File" }), el("b", { class: "path", text: info.path })));
   // the run's place among the open runs
   renderRunChoice();
   renderTic(false);
@@ -139,6 +167,32 @@ function redrawAll() {
   for (const p of Plot.all) if (p.canvas.offsetParent) p.draw();
 }
 
+// ---- DIA: the window groups (MS2 maps of one group) ----
+function renderGroups() {
+  const sel = $("hm-group");
+  sel.innerHTML = "";
+  sel.append(el("option", { value: "", text: "all" }));
+  const groups = new Map();
+  for (const w of S.run.dia) {
+    if (!groups.has(w.group)) groups.set(w.group, []);
+    groups.get(w.group).push(w);
+  }
+  const thermo = !S.run.mobility;
+  for (const [g, ws] of groups) {
+    const lo = Math.min(...ws.map((w) => w.mz[0])), hi = Math.max(...ws.map((w) => w.mz[1]));
+    const where = ws.length <= 3 ? ws.map((w) => `${fmt(w.mz[0], 1)}–${fmt(w.mz[1], 1)}`).join(", ") : `${fmt(lo, 1)}–${fmt(hi, 1)} (${ws.length} windows)`;
+    // dia-PASEF numbers its groups; Thermo windows are numbered here
+    sel.append(el("option", { value: g, text: thermo ? `${g + 1}: m/z ${where}` : `group ${g}: m/z ${where}` }));
+  }
+  sel.value = S.map.group === null ? "" : String(S.map.group);
+  showGroupChoice();
+}
+
+// the window group applies to MS2 maps only
+function showGroupChoice() {
+  $("hm-group-box").classList.toggle("off", S.map.level !== "2");
+}
+
 async function renderRunChoice() {
   const st = await api("state").catch(() => null);
   const sel = $("run-choice");
@@ -154,9 +208,11 @@ async function renderRunChoice() {
 function mapWindow() {
   const r = S.run;
   const ax = S.map.axes;
+  // Thermo MS1 maps: the survey scans' m/z range (MS2 scans reach lower)
+  const mz = S.map.level === "1" && r.ms1_mz_range ? r.ms1_mz_range : r.mz_range;
   const full = {
-    x: ax === "mz_im" ? r.mz_range : r.rt_range,
-    y: ax === "rt_mz" ? r.mz_range : r.im_range,
+    x: ax === "mz_im" ? mz : r.rt_range,
+    y: ax === "rt_mz" ? mz : r.im_range,
   };
   return S.map.win || full;
 }
@@ -183,11 +239,12 @@ async function computeMap() {
     mz0: ax === "rt_im" && cut ? cut[0] : null, mz1: ax === "rt_im" && cut ? cut[1] : null,
     rt0: ax === "mz_im" && cut ? cut[0] : null, rt1: ax === "mz_im" && cut ? cut[1] : null,
     floor: S.map.floor,
+    group: S.map.level === "2" ? S.map.group : null,
   };
   const token = ++mapToken;
   const rtWin = ax === "mz_im" ? cut || S.run.rt_range : win.x;
   const frames = S.run.tic[S.map.level === "2" ? "ms2" : "ms1"].rt.filter((m) => m * 60 >= rtWin[0] && m * 60 <= rtWin[1]).length;
-  $("hm-status").textContent = `binning ${fmtInt(frames)}${S.map.level === "all" ? "+" : ""} frames…`;
+  $("hm-status").textContent = `binning ${S.map.level === "2" && S.map.group !== null ? "a window group's" : fmtInt(frames)}${S.map.level === "all" ? "+" : ""} ${unitOf()}…`;
   heat.setMessage("");
   try {
     const { buffer, headers } = await api(`runs/${S.run.id}/map?${query(params)}`, { binary: true });
@@ -197,7 +254,7 @@ async function computeMap() {
     const values = new Float32Array(buffer, 16, nx * ny);
     heat.setGrid({ nx, ny, values, x: win.x.slice(), y: win.y.slice() });
     const took = headers.get("X-Kept") ? "kept from before" : fmtInt(+headers.get("X-Millis")) + " ms";
-    $("hm-status").textContent = `${fmtInt(+headers.get("X-Frames"))} frames, ${fmtSi(+headers.get("X-Events"))} ion events, ${took}`;
+    $("hm-status").textContent = `${fmtInt(+headers.get("X-Frames"))} ${unitOf()}, ${fmtSi(+headers.get("X-Events"))} ${eventsOf()}, ${took}`;
     $("hm-back").disabled = !S.map.history.length;
     drawOverlay();
   } catch (e) {
@@ -319,9 +376,35 @@ function drawOverlay() {
     }
   }
   heat.setPoints(points);
+  heat.setRegions(mapRegions());
   const c = S.cross;
   const [cx, cy] = pick(c.rt, c.mz, c.im);
   heat.setCross(cx === null && cy === null ? null : { x: cx, y: cy });
+}
+
+// The DIA windows in the map's coordinates: m/z bands (RT x m/z), 1/K0 bands
+// (RT x 1/K0), boxes (m/z x 1/K0). An MS2 map of one group shows that
+// group's; a summed-over range keeps the windows that reach into it.
+function mapRegions() {
+  const ax = S.map.axes;
+  const cut = summed();
+  const group = S.map.level === "2" ? S.map.group : null;
+  const out = [];
+  for (const w of diaShown()) {
+    if (group !== null && w.group !== group) continue;
+    if (ax !== "rt_mz" && !w.im) continue;
+    if (cut && ax === "rt_mz" && w.im && (w.im[1] < cut[0] || w.im[0] > cut[1])) continue;
+    if (cut && ax === "rt_im" && (w.mz[1] < cut[0] || w.mz[0] > cut[1])) continue;
+    if (ax === "rt_mz") out.push({ y0: w.mz[0], y1: w.mz[1] });
+    else if (ax === "rt_im") out.push({ y0: w.im[0], y1: w.im[1] });
+    else out.push({ x0: w.mz[0], x1: w.mz[1], y0: w.im[0], y1: w.im[1] });
+  }
+  return out;
+}
+
+// the DIA windows that isolate an m/z (the selection's): their 1/K0 ranges
+function windowsOf(mz) {
+  return diaShown().filter((w) => w.im && mz >= w.mz[0] && mz <= w.mz[1]);
 }
 
 async function loadIds() {
@@ -350,31 +433,40 @@ let selToken = 0;
 async function showSelection() {
   if (!S.run || !S.sel) return;
   $("sel-card").classList.add("shown");
-  if (!onScreen($("heat-im"))) { S.selStale = true; return; }
+  if (!onScreen($("xic"))) { S.selStale = true; return; }
   S.selStale = false;
   $("sel-mz").value = S.sel.mz.toFixed(4);
   const ax = S.map.axes;
   const win = mapWindow();
   const rt = ax === "mz_im" ? summed() || S.run.rt_range : win.x;
   const gate = [parseFloat($("sel-im0").value), parseFloat($("sel-im1").value)];
+  const gated = S.run.mobility && isFinite(gate[0]) && isFinite(gate[1]);
   const f = slice.frame();
+  const ms2 = S.map.level === "2";
   const params = {
-    mz: S.sel.mz, tol: $("sel-tol").value, unit: $("sel-unit").value, level: S.map.level === "2" ? "2" : "1",
+    mz: S.sel.mz, tol: $("sel-tol").value, unit: $("sel-unit").value, level: ms2 ? "2" : "1",
     rt0: rt[0], rt1: rt[1], nx: f.nx, ny: f.ny, bins: 300, floor: S.map.floor,
-    im0: isFinite(gate[0]) && isFinite(gate[1]) ? gate[0] : null, im1: isFinite(gate[0]) && isFinite(gate[1]) ? gate[1] : null,
+    im0: gated ? gate[0] : null, im1: gated ? gate[1] : null,
+    // DIA: a fragment's XIC within the window group of the MS2 map
+    group: ms2 ? S.map.group : null,
   };
   const token = ++selToken;
   $("sel-status").textContent = "tracing…";
   try {
     const r = await api(`runs/${S.run.id}/selection?${query(params)}`);
     if (token !== selToken) return;
-    const level = S.map.level === "2" ? "MS2 fragment" : "MS1";
-    $("sel-status").textContent = `${level} XIC of m/z ${fmt(r.window[0], 4)}–${fmt(r.window[1], 4)}: ${fmtSi(r.events)} ion events, ${r.millis} ms`;
+    const level = ms2 ? "MS2 fragment" + (S.map.group !== null ? " (one window group)" : "") : "MS1";
+    $("sel-status").textContent = `${level} XIC of m/z ${fmt(r.window[0], 4)}–${fmt(r.window[1], 4)}: ${fmtSi(r.events)} ${eventsOf()}, ${r.millis} ms`;
     const marks = S.sel.rt !== null && S.sel.rt !== undefined ? [{ x: S.sel.rt / 60, color: "INK", dash: [4, 3] }] : [];
     xicPlot.set({ x: [r.rt[0] / 60, r.rt[1] / 60], series: [{ x: r.xic.rt, y: r.xic.y || [], color: "ACCENT", label: "XIC" }], marks });
-    mobPlot.set({ x: [S.run.im_range[0], S.run.im_range[1]], series: [{ x: r.mobilogram.im, y: r.mobilogram.y || [], color: "MS2C", fill: "MS2C/0.1", label: "mobilogram" }] });
+    if (!S.run.mobility) return;
+    // the DIA windows that isolate this m/z (MS1): where along 1/K0 it was fragmented
+    const isolating = ms2 ? [] : windowsOf(S.sel.mz);
+    mobPlot.set({ x: [S.run.im_range[0], S.run.im_range[1]], series: [{ x: r.mobilogram.im, y: r.mobilogram.y || [], color: "MS2C", fill: "MS2C/0.1", label: "mobilogram" }],
+      spans: isolating.map((w) => ({ x0: w.im[0], x1: w.im[1], color: "DIAC/0.14", edge: "DIAC/0.85" })) });
     if (r.slice) {
       slice.setGrid({ nx: r.slice.nx, ny: r.slice.ny, values: decodeFloats(r.slice.values), x: r.slice.x, y: r.slice.y });
+      slice.setRegions(isolating.map((w) => ({ y0: w.im[0], y1: w.im[1] })));
       slice.setCross(S.sel.rt !== null && S.sel.rt !== undefined ? { x: S.sel.rt, y: null } : null);
     }
   } catch (e) {
@@ -400,42 +492,63 @@ async function showSpectrum(which) {
     $("prev-ms2").disabled = s.prev_ms2 === null;
     $("next-ms2").disabled = s.next_ms2 === null;
     const pill = $("lvl");
-    pill.textContent = s.kind === "ms1" ? "MS1" : "MS2";
+    pill.textContent = s.kind === "ms1" ? "MS1" : s.kind === "dia" ? "MS2 · DIA" : "MS2";
     pill.className = "lvl " + s.kind;
     const meta = $("specmeta");
     meta.innerHTML = "";
     const item = (label, value) => meta.append(el("span", {}, label + " ", el("b", { text: value })));
+    const mob = S.run.mobility;
     item("RT", fmt(s.rt, 3) + " min");
+    // the DIA windows shaded on the spectrum: every window on MS1, a DIA
+    // spectrum's own window, a Thermo DIA scan's isolation window
+    let windows = [];
     if (s.kind === "ms1") {
-      item("frame", s.frame);
+      item(mob ? "frame" : "scan", s.frame);
       item("peaks", fmtInt(s.peaks));
-      item("summed", fmtSi(s.summed));
+      item(mob ? "summed" : "TIC", fmtSi(s.summed));
+      windows = diaShown().map((w) => w.mz);
+    } else if (s.kind === "dia") {
+      const w = s.window;
+      item("frame", s.frame);
+      item("window group", w.group);
+      item("isolation", `m/z ${fmt(w.mz[0], 2)}–${fmt(w.mz[1], 2)}`);
+      if (w.im) item("1/K0", `${fmt(w.im[0], 3)}–${fmt(w.im[1], 3)}`);
+      item("scans", `${w.scans[0]}–${w.scans[1]}`);
+      if (w.ce) item("CE", fmt(w.ce, 1) + " eV");
+      item("peaks", fmtInt(s.peaks));
+      if (S.dia) windows = [w.mz];
     } else {
       const p = s.precursor || {};
-      item("precursor", p.id);
+      item(mob ? "precursor" : "scan", p.id);
       item("m/z", fmt(s.precursor_mz ?? p.mz, 4));
       item("charge", s.charge ? s.charge + "+" : "–");
-      item("1/K0", fmt(p.apex_im, 4));
+      if (mob) item("1/K0", fmt(p.apex_im, 4));
       const w = s.windows[0];
       if (w) {
         item("isolation", fmt(w.isolation_mz, 3) + " ± " + fmt(w.isolation_width / 2, 2));
-        item("CE", fmt(w.ce, 1) + " eV");
+        if (w.ce) item("CE", fmt(w.ce, 1) + " eV");
+        if (diaShown().length && w.isolation_width > 0) windows = [[w.isolation_mz - w.isolation_width / 2, w.isolation_mz + w.isolation_width / 2]];
       }
-      item("frames", s.windows.length);
+      if (mob) item("frames", s.windows.length);
       item("peaks", fmtInt(s.peaks));
-      const id = S.idByScan.get(String(p.id));
+      // the results name a spectrum by its precursor (timsTOF) or Thermo native id
+      const key = s.native_id || String(p.id);
+      const id = S.idByScan.get(key);
       if (id !== undefined && S.ids.title[id]) {
-        meta.append(el("span", {}, "identified ", el("button", { class: "link", text: S.ids.title[id] + " (q " + fmt(S.ids.q[id], 4) + ")", onclick: () => openMatchAt(S.run.name, String(p.id)) })));
+        meta.append(el("span", {}, "identified ", el("button", { class: "link", text: S.ids.title[id] + " (q " + fmt(S.ids.q[id], 4) + ")", onclick: () => openMatchAt(S.run.name, key) })));
       }
     }
     const marks = s.kind === "ms2" && s.precursor_mz ? [{ x: s.precursor_mz, color: "MS2C", dash: [5, 4] }] : [];
     let lo = Infinity, hi = 0;
     for (const m of s.mz) { if (m < lo) lo = m; if (m > hi) hi = m; }
     if (!s.mz.length) { lo = S.run.mz_range[0]; hi = S.run.mz_range[1]; }
-    specPlot.set({ x: [Math.max(0, lo - 10), hi + 10], series: [{ kind: "sticks", x: s.mz, y: s.intensity, color: s.kind === "ms1" ? "INK" : "MS2C" }], marks });
+    // the windows shaded stay in view (a DIA spectrum's fragments can all lie outside its window)
+    for (const [a, b] of windows) { if (a < lo) lo = a; if (b > hi) hi = b; }
+    const spans = windows.map(([a, b]) => ({ x0: a, x1: b, color: "DIAC/0.12", edge: "DIAC/0.8" }));
+    specPlot.set({ x: [Math.max(0, lo - 10), hi + 10], series: [{ kind: "sticks", x: s.mz, y: s.intensity, color: s.kind === "ms1" ? "INK" : "MS2C" }], marks, spans });
     // line the maps up with it
     S.cross.rt = s.rt * 60;
-    if (s.kind === "ms2" && s.precursor) { S.cross.mz = s.precursor_mz ?? s.precursor.mz; S.cross.im = s.precursor.apex_im; }
+    if (s.kind === "ms2" && s.precursor) { S.cross.mz = s.precursor_mz ?? s.precursor.mz; S.cross.im = mob ? s.precursor.apex_im : null; }
     drawOverlay();
   } catch (e) {
     status(e.message, "err");
@@ -492,7 +605,7 @@ function renderRuns(info) {
   const box = $("res-runs");
   box.innerHTML = "";
   for (const r of info.runs) {
-    const state = !r.tims ? "not timsTOF" : r.found ? "" : "not found";
+    const state = !r.tims ? "not a .d or .raw run" : r.found ? "" : "not found";
     box.append(el("div", { class: "runrow" + (state ? " missing" : "") },
       el("span", { class: "name", title: r.path || r.searched, text: r.name }),
       state ? el("span", { class: "muted", text: state }) : el("button", { text: "View", onclick: () => viewRun(r.name) })));
@@ -651,7 +764,22 @@ function init() {
   });
   $("hm-contrast").addEventListener("change", restyle);
   $("hm-axes").addEventListener("change", () => { S.map.axes = $("hm-axes").value; S.map.win = null; S.map.history = []; computeMap(); });
-  $("hm-ms").addEventListener("change", () => { S.map.level = $("hm-ms").value; computeMap(); if (S.sel) showSelection(); });
+  $("hm-ms").addEventListener("change", () => { S.map.level = $("hm-ms").value; showGroupChoice(); computeMap(); drawOverlay(); if (S.sel) showSelection(); });
+  // DIA: an MS2 map of one window group, and the windows drawn or not
+  $("hm-group").addEventListener("change", () => {
+    const v = $("hm-group").value;
+    S.map.group = v === "" ? null : parseInt(v, 10);
+    computeMap(); drawOverlay();
+    if (S.sel) showSelection();
+  });
+  $("hm-dia").checked = S.dia;
+  $("hm-dia").addEventListener("change", () => {
+    S.dia = $("hm-dia").checked;
+    localStorage.setItem("xnova.dia", S.dia ? "on" : "off");
+    drawOverlay();
+    if (S.spectrum) showSpectrum({ index: S.spectrum.index });
+    if (S.sel) showSelection();
+  });
   $("hm-reset").addEventListener("click", () => { S.map.win = null; S.map.history = []; computeMap(); if (S.sel) showSelection(); });
   $("hm-back").addEventListener("click", back);
   // the summed-over range: typed (Enter or leaving the field), or the sliders (on release)
@@ -713,8 +841,9 @@ function init() {
 
   // opening
   $("open-run").addEventListener("click", () => openRun("pick"));
+  $("open-raw").addEventListener("click", () => openRun("pick_raw"));
   $("open-results").addEventListener("click", () => openResults("pick"));
-  for (const id of ["open-run", "open-results"]) $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $(id).click(); });
+  for (const id of ["open-run", "open-raw", "open-results"]) $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $(id).click(); });
   $("open-path").addEventListener("click", openPath);
   $("path").addEventListener("keydown", (e) => { if (e.key === "Enter") openPath(); });
   $("run-choice").addEventListener("change", async () => {

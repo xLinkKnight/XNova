@@ -8,6 +8,7 @@
   --ok: #197837; --ok-bg: #e7f5ec; --err: #be2828; --err-bg: #fdecec;
   --warn: #a65a0a; --warn-bg: #fff3e3;
   --ms2: #b45309; --ms2-bg: #fff1e2;
+  --dia: #3b9ad9; --dia-bg: #e3f1fb;
   --wash: linear-gradient(90deg, #fde8f2, #ffeee6, #fff3e0);
   --shadow: rgba(218, 0, 120, .10);
   color-scheme: light;
@@ -19,6 +20,7 @@
   --ok: #32af55; --ok-bg: #17301f; --err: #f06464; --err-bg: #3a1c1c;
   --warn: #dc871e; --warn-bg: #3a2a14;
   --ms2: #f0a030; --ms2-bg: #3a2a14;
+  --dia: #5ab4f0; --dia-bg: #17293a;
   --wash: linear-gradient(90deg, #3b1d2d, #3a2121, #36271a);
   --shadow: rgba(238, 87, 170, .14);
   color-scheme: dark;
@@ -49,7 +51,7 @@ code { background: var(--accent-bg); color: var(--accent-text); padding: 1px 5px
 .sub { color: var(--muted); margin: 22px 0 18px; line-height: 1.5; }
 
 /* opening */
-.openers { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.openers { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 14px; }
 .drop { background: var(--card); border: 2px dashed var(--border); border-radius: 14px; padding: 26px 22px; cursor: pointer;
   text-align: center; transition: background-color .15s, border-color .15s, box-shadow .15s; outline: none; }
 .drop:hover, .drop:focus { border-color: var(--accent); box-shadow: 0 4px 16px var(--shadow); }
@@ -105,6 +107,7 @@ button.link { border: none; background: none; padding: 0; color: var(--accent-te
 .lvl, .pill { font-size: .9em; padding: 2px 9px; border-radius: 20px; font-weight: 600; text-transform: none; letter-spacing: 0; }
 .lvl.ms1 { background: var(--accent-bg); color: var(--accent-text); }
 .lvl.ms2 { background: var(--ms2-bg); color: var(--ms2); }
+.lvl.dia { background: var(--dia-bg); color: var(--dia); }
 .pill { color: #fff; }
 .specmeta { margin: 0 0 8px; font-size: .86em; color: var(--muted); display: flex; gap: 6px 18px; flex-wrap: wrap; }
 .specmeta b { color: var(--ink); font-variant-numeric: tabular-nums; }
@@ -185,6 +188,7 @@ canvas { width: 100%; display: block; background: var(--card); border: 1px solid
 
 .foot { margin-top: 10px; margin-bottom: 40px; color: var(--muted); font-size: .8em; line-height: 1.5; }
 @media (max-width: 760px) { .openers, .two { grid-template-columns: 1fr; } }
+@media (min-width: 761px) and (max-width: 1100px) { .openers { grid-template-columns: 1fr 1fr; } #open-results { grid-column: 1 / -1; } }
 .h2-right { margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 400; }
 /* once a run or results folder is open, the openers shrink to a row */
 body.loaded .sub { display: none; }
@@ -214,6 +218,17 @@ body.offline #status { position: sticky; top: 8px; z-index: 30; }
 #noise { width: 7em; }
 #hm-noise.on #noise { border-color: var(--accent); background: var(--accent-bg); }
 #noise-slider { width: 230px; }
+/* runs without ion mobility (Thermo): no 1/K0 views, ranges or gates */
+#app.nomob .mob-only { display: none !important; }
+/* DIA runs: the windows' toggle, and the window group of MS2 maps */
+#app:not(.dia) .dia-only { display: none !important; }
+.swatch-dia { width: 18px; height: 11px; border-radius: 3px; display: inline-block; background: var(--dia-bg); border: 1px solid var(--dia); }
+/* no mobilogram (Thermo): the precursor's MS1 and its XIC side by side, the MS2 below */
+#app.nomob .mgrid > div:first-child { grid-column: 1 / -1; }
+@media (min-width: 1380px) {
+  #app.nomob .mgrid > div:first-child { grid-column: auto; }
+  #app.nomob .mgrid > div:last-child { grid-column: 1 / -1; }
+}
 
 /* ---- layout: one column (GNPS order) on narrow screens; on wide ones,
    acquisition, results and spectrum left, heat map and selection right ---- */

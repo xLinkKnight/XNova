@@ -15,6 +15,7 @@ class HeatMap {
     this.grid = null; // {nx, ny, values, x: [lo, hi], y: [lo, hi]}
     this.style = { map: "inferno", reversed: true, contrast: "medium" };
     this.points = []; // {x, y, color, title, key, size}
+    this.regions = []; // DIA windows: {x0, x1, y0, y1} (an axis left out: all of it)
     this.cross = null; // {x, y}
     this.message = "";
     this.cache = null;
@@ -41,6 +42,7 @@ class HeatMap {
   setGrid(grid) { this.grid = grid; this.cache = null; this.message = ""; this.paint(); }
   setStyle(style) { Object.assign(this.style, style); this.cache = null; this.paint(); }
   setPoints(points) { this.points = points || []; this.overlay = null; this.paint(); }
+  setRegions(regions) { this.regions = regions || []; this.paint(); }
   setCross(cross) { this.cross = cross; this.paint(); }
   setMessage(text) { this.message = text; this.paint(); }
   clear(text) { this.grid = null; this.cache = null; this.message = text || ""; this.paint(); }
@@ -83,13 +85,35 @@ class HeatMap {
     if (this.grid) this.marks(ctx, f);
   }
 
-  // the identifications and the crosshair, clipped to the map
+  // the DIA windows, the identifications and the crosshair, clipped to the map
   marks(ctx, f) {
     const g = this.grid;
     const X = (v) => f.x + ((v - g.x[0]) / (g.x[1] - g.x[0])) * f.w;
     const Y = (v) => f.y + f.h - ((v - g.y[0]) / (g.y[1] - g.y[0])) * f.h;
     ctx.save();
     ctx.beginPath(); ctx.rect(f.x, f.y, f.w, f.h); ctx.clip();
+    // DIA windows: light blue, under the identifications; a band (one axis
+    // given) has its two edges drawn, a box (both) its outline
+    if (this.regions.length) {
+      ctx.fillStyle = themed("DIAC/0.14");
+      ctx.strokeStyle = themed("DIAC/0.85");
+      ctx.lineWidth = 1;
+      for (const r of this.regions) {
+        const hasX = r.x0 !== undefined, hasY = r.y0 !== undefined;
+        const a = hasX ? X(r.x0) : f.x, b = hasX ? X(r.x1) : f.x + f.w;
+        const top = hasY ? Y(r.y1) : f.y, bottom = hasY ? Y(r.y0) : f.y + f.h;
+        if (b < f.x || a > f.x + f.w || bottom < f.y || top > f.y + f.h) continue;
+        ctx.fillRect(a, top, b - a, bottom - top);
+        ctx.beginPath();
+        if (hasX && hasY) ctx.rect(Math.round(a) + 0.5, Math.round(top) + 0.5, Math.round(b - a), Math.round(bottom - top));
+        else if (hasY) {
+          for (const y of [top, bottom]) { const py = Math.round(y) + 0.5; ctx.moveTo(f.x, py); ctx.lineTo(f.x + f.w, py); }
+        } else {
+          for (const x of [a, b]) { const px = Math.round(x) + 0.5; ctx.moveTo(px, f.y); ctx.lineTo(px, f.y + f.h); }
+        }
+        ctx.stroke();
+      }
+    }
     for (const p of this.points) {
       if (p.x < g.x[0] || p.x > g.x[1] || p.y < g.y[0] || p.y > g.y[1]) continue;
       const px = X(p.x), py = Y(p.y), r = p.size || 3;

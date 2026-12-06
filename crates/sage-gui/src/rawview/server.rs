@@ -147,7 +147,7 @@ fn remember(kind: &str, path: &Path) {
 // ---------------------------------------------------------------- runs and folders
 
 fn open_run(state: &State, path: &Path) -> Result<Arc<Run>, String> {
-    let path = super::run::d_folder(path);
+    let path = super::run::run_path(path);
     let find = |state: &State| state.runs.read().ok().and_then(|r| r.iter().find(|r| r.path == path).cloned());
     if let Some(run) = find(state) {
         return Ok(run);
@@ -370,9 +370,14 @@ fn route(state: &State, parts: &[&str], params: &HashMap<String, String>, body: 
             "results": state.folders.read().map(|f| f.iter().map(|f| json!({"id": f.id, "name": f.name, "path": f.path})).collect::<Vec<_>>()).unwrap_or_default(),
             "recent": recent(),
         }))),
-        ["runs", "pick"] | ["runs", "open"] => {
-            let path = if parts[1] == "pick" {
-                match picker::pick_folder("Open a timsTOF run (.d folder)").map_err(|e| (409, e))? {
+        ["runs", "pick"] | ["runs", "pick_raw"] | ["runs", "open"] => {
+            let picked = match parts[1] {
+                "pick" => Some(picker::pick_folder("Open a timsTOF run (.d folder)")),
+                "pick_raw" => Some(picker::pick_file("Open a Thermo run (.raw file)", "Thermo RAW", &["raw", "RAW"])),
+                _ => None,
+            };
+            let path = if let Some(picked) = picked {
+                match picked.map_err(|e| (409, e))? {
                     Some(p) => p,
                     None => return Ok(Reply::Json(json!({"cancelled": true}))),
                 }
@@ -550,21 +555,41 @@ fn run_info(state: &State, run: &Arc<Run>) -> Value {
         ("MethodName", "Method"),
         ("TimsCompressionType", "Compression type"),
     ];
-    let acquisition = if run.frames.iter().any(|f| f.msms_type == 8) {
-        "DDA-PASEF"
+    let acquisition = if !run.mobility {
+        if ms2.is_empty() {
+            "MS1 only"
+        } else if run.dia.is_empty() {
+            "DDA"
+        } else {
+            "DIA"
+        }
     } else if run.frames.iter().any(|f| f.msms_type == 9) {
         "dia-PASEF"
+    } else if run.frames.iter().any(|f| f.msms_type == 8) {
+        "DDA-PASEF"
     } else if ms2.is_empty() {
         "MS1 only"
     } else {
         "MS/MS"
     };
+    let dia: Vec<Value> = run
+        .dia
+        .iter()
+        .map(|w| {
+            let im = run.dia_im(w);
+            json!({"group": w.group, "mz": [w.mz.0, w.mz.1], "im": im.map(|(a, b)| vec![a, b]),
+                   "scans": [w.scan_begin, w.scan_end], "ce": w.collision_energy})
+        })
+        .collect();
     let round = |v: f64, d: f64| (v * d).round() / d;
     json!({
         "id": run_id(state, run),
         "name": run.name,
         "path": run.path,
+        "vendor": run.vendor,
+        "mobility": run.mobility,
         "acquisition": acquisition,
+        "dia": dia,
         "frames": run.frames.len(),
         "ms1_frames": ms1.len(),
         "ms2_frames": ms2.len(),
@@ -574,6 +599,7 @@ fn run_info(state: &State, run: &Arc<Run>) -> Value {
         "ms2_events": ms2.iter().map(|f| f.peaks).sum::<u64>(),
         "rt_range": [run.frames.first().map(|f| f.rt).unwrap_or(0.0), run.frames.last().map(|f| f.rt).unwrap_or(0.0)],
         "mz_range": [run.mz_range.0, run.mz_range.1],
+        "ms1_mz_range": run.survey_mz.map(|(a, b)| vec![a, b]),
         "im_range": [run.im_range.0, run.im_range.1],
         "scans": run.max_scans,
         "calibrated": run.calibrated,
@@ -607,6 +633,7 @@ fn map(run: &Run, params: &HashMap<String, String>) -> Answer {
         rt: pair(params, "rt0", "rt1"),
         im_cut: pair(params, "im0", "im1"),
         mz_cut: pair(params, "mz0", "mz1"),
+        window_group: params.get("group").and_then(|v| v.parse().ok()),
         nx: params.get("nx").and_then(|v| v.parse().ok()).unwrap_or(1200),
         ny: params.get("ny").and_then(|v| v.parse().ok()).unwrap_or(460),
         floor: num(params, "floor").unwrap_or(0.0) as f32,
@@ -637,6 +664,8 @@ fn spectrum(run: &Run, params: &HashMap<String, String>) -> Answer {
         run.spectra.iter().position(|(_, s)| *s == SpectrumRef::Ms1 { frame: f })
     } else if let Some(p) = params.get("precursor").and_then(|v| v.parse::<usize>().ok()) {
         run.spectra.iter().position(|(_, s)| *s == SpectrumRef::Ms2 { precursor: p })
+    } else if let Some(p) = params.get("native").and_then(|v| v.parse::<usize>().ok().or_else(|| sage_cloudpath::thermoraw::scan_number(v).map(|n| n as usize))) {
+        run.spectra.iter().position(|(_, s)| *s == SpectrumRef::Ms2 { precursor: p })
     } else if let Some(rt) = num(params, "rt") {
         run.nearest_spectrum(rt, Level::parse(params.get("level").map(String::as_str).unwrap_or("1")))
     } else {
@@ -644,8 +673,10 @@ fn spectrum(run: &Run, params: &HashMap<String, String>) -> Answer {
     };
     let Some(index) = index.filter(|&i| i < run.spectra.len()) else { return Err((404, "no such spectrum".into())) };
     let (rt, what) = run.spectra[index];
-    let next_ms2 = run.spectra[index + 1..].iter().position(|(_, s)| matches!(s, SpectrumRef::Ms2 { .. })).map(|i| index + 1 + i);
-    let prev_ms2 = run.spectra[..index].iter().rposition(|(_, s)| matches!(s, SpectrumRef::Ms2 { .. }));
+    // MS2: a precursor's spectrum, or a DIA window's
+    let ms2 = |s: &SpectrumRef| matches!(s, SpectrumRef::Ms2 { .. } | SpectrumRef::Dia { .. });
+    let next_ms2 = run.spectra[index + 1..].iter().position(|(_, s)| ms2(s)).map(|i| index + 1 + i);
+    let prev_ms2 = run.spectra[..index].iter().rposition(|(_, s)| ms2(s));
     let mut out = json!({"index": index, "total": run.spectra.len(), "rt": rt / 60.0, "next_ms2": next_ms2, "prev_ms2": prev_ms2});
     match what {
         SpectrumRef::Ms1 { frame } => {
@@ -659,8 +690,20 @@ fn spectrum(run: &Run, params: &HashMap<String, String>) -> Answer {
             out["mz"] = json!(mz.into_iter().map(round5).collect::<Vec<_>>());
             out["intensity"] = json!(intensity);
         }
+        SpectrumRef::Dia { frame, window } => {
+            let w = run.dia.get(window).cloned().ok_or_else(|| bad("no such DIA window"))?;
+            let (mz, intensity) = run.frame_spectrum(frame, Some((w.scan_begin, w.scan_end)), None).map_err(failed)?;
+            out["kind"] = json!("dia");
+            out["frame"] = json!(frame);
+            out["window"] = json!({"index": window, "group": w.group, "mz": [w.mz.0, w.mz.1], "im": run.dia_im(&w).map(|(a, b)| vec![a, b]),
+                                   "scans": [w.scan_begin, w.scan_end], "ce": w.collision_energy});
+            out["peaks"] = json!(mz.len());
+            out["mz"] = json!(mz.into_iter().map(round5).collect::<Vec<_>>());
+            out["intensity"] = json!(intensity);
+        }
         SpectrumRef::Ms2 { precursor } => {
             let s = run.ms2_spectrum(precursor).map_err(failed)?;
+            out["native_id"] = json!(run.native_id(precursor));
             let p = run.precursor(precursor);
             let windows = run.windows.get(&precursor).cloned().unwrap_or_default();
             out["kind"] = json!("ms2");
@@ -719,6 +762,7 @@ fn selection(run: &Run, params: &HashMap<String, String>) -> Answer {
             slice: Some((size("nx", 800), size("ny", 260))),
             floor: num(params, "floor").unwrap_or(0.0) as f32,
             precursor: params.get("precursor").and_then(|v| v.parse().ok()),
+            window_group: params.get("group").and_then(|v| v.parse().ok()),
         })
         .map_err(failed)?;
     let slice = traces.slice.as_ref().map(|g| {

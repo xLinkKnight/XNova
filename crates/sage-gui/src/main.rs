@@ -1329,7 +1329,7 @@ impl SageGui {
                                          its precursor in its MS1 frame, the XIC of its isotopes, its mobilogram \
                                          and its annotated MS2, on the run's heat maps.",
                                     )
-                                    .on_disabled_hover_text("Pick a match of a timsTOF (.d) run below.")
+                                    .on_disabled_hover_text("Pick a match of a timsTOF (.d) or Thermo (.raw) run below.")
                                     .clicked()
                                 {
                                     if let Some((file, scan, crosslinks, _)) = picked.clone() {
@@ -3546,13 +3546,14 @@ const VIEW_TIP: &str = "Show the matches of this results folder on the \"Annotat
     each spectrum annotated with Annotator's engine (built in), linear and crosslinked.";
 
 const RAWVIEW_TIP: &str = "Open XNova's raw-data viewer in your web browser: a timsTOF run's heat maps \
-    (RT × m/z, RT × 1/K0, m/z × 1/K0), spectra, XICs and mobilograms; a results folder's identifications \
-    on its raw data, each match's precursor, isotopes and annotated MS2; and every result table with \
-    filters. Served by XNova on this computer (keep XNova open while you use it).";
+    (RT × m/z, RT × 1/K0, m/z × 1/K0), spectra, XICs and mobilograms, or a Thermo run's (RT × m/z), \
+    with their DIA windows; a results folder's identifications on its raw data, each match's precursor, \
+    isotopes and annotated MS2; and every result table with filters. Served by XNova on this computer \
+    (keep XNova open while you use it).";
 
 const RAWVIEW_RESULTS_TIP: &str = "Open this results folder in XNova's raw-data viewer (in your web browser): \
-    its identifications on the raw data of its timsTOF runs, the precursor, isotopes, mobilogram and \
-    annotated MS2 of each match, and every result table with filters.";
+    its identifications on the raw data of its timsTOF and Thermo runs, the precursor, isotopes, mobilogram \
+    (timsTOF) and annotated MS2 of each match, and every result table with filters.";
 
 fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: &mut library::Editor) {
     heading(ui, "Crosslinking (XL-MS)");

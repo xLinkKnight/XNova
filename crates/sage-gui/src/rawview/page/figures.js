@@ -7,17 +7,17 @@
 // light colours, ready for print, even when the page is dark.
 
 const FIG_FONT = "Arial, Helvetica, sans-serif";
-const LIGHT_COLORS = { INK: "#2d3036", MUTED: "#686460", LINE: "#eae2e6", ACCENT: "#da0078", PANEL: "#ffffff", MS2C: "#b45309", OKC: "#197837" };
+const LIGHT_COLORS = { INK: "#2d3036", MUTED: "#686460", LINE: "#eae2e6", ACCENT: "#da0078", PANEL: "#ffffff", MS2C: "#b45309", OKC: "#197837", DIAC: "#3b9ad9" };
 const PNG_DPI = 300;
 
 // run `fn` (synchronously) with the light colours
 function inLightColors(fn) {
-  const saved = { INK, MUTED, LINE, ACCENT, PANEL, MS2C, OKC };
-  ({ INK, MUTED, LINE, ACCENT, PANEL, MS2C, OKC } = LIGHT_COLORS);
+  const saved = { INK, MUTED, LINE, ACCENT, PANEL, MS2C, OKC, DIAC };
+  ({ INK, MUTED, LINE, ACCENT, PANEL, MS2C, OKC, DIAC } = LIGHT_COLORS);
   try {
     return fn();
   } finally {
-    ({ INK, MUTED, LINE, ACCENT, PANEL, MS2C, OKC } = saved);
+    ({ INK, MUTED, LINE, ACCENT, PANEL, MS2C, OKC, DIAC } = saved);
   }
 }
 
@@ -472,7 +472,7 @@ const FIG_GRAPHS = {
   "heat-card": [["heat", "Heat map"]],
   "sel-card": [["xic", "XIC"], ["heat-im", "RT × 1/K0 map"], ["mob", "Mobilogram"]],
   "spectrum-card": [["plot", "Spectrum"]],
-  "match-card": [["m-ms1", "Precursor in its MS1 frame"], ["m-mob", "Mobilogram"], ["m-xic", "XIC of its isotopes"], ["m-ms2", "MS2, annotated"]],
+  "match-card": [["m-ms1", "Precursor in MS1"], ["m-mob", "Mobilogram"], ["m-xic", "XIC of its isotopes"], ["m-ms2", "MS2, annotated"]],
   "table-card": [["tbl-hist", "Distribution"]],
 };
 

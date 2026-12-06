@@ -8,12 +8,14 @@ const TOKEN = new URLSearchParams(location.search).get("t") || "";
 // ---- XNova's colours (app.css), read again when the theme changes ----
 const AXIS_FONT = "11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
 let INK = "#2d3036", MUTED = "#686460", LINE = "#eae2e6", ACCENT = "#da0078", PANEL = "#ffffff", MS2C = "#b45309", OKC = "#197837";
+// DIA isolation windows: light blue
+let DIAC = "#3b9ad9";
 
 function readTheme() {
   const css = getComputedStyle(document.documentElement);
   const v = (name, fallback) => (css.getPropertyValue(name) || "").trim() || fallback;
   INK = v("--ink", INK); MUTED = v("--muted", MUTED); LINE = v("--line", LINE); ACCENT = v("--accent", ACCENT);
-  PANEL = v("--card", PANEL); MS2C = v("--ms2", MS2C); OKC = v("--ok", OKC);
+  PANEL = v("--card", PANEL); MS2C = v("--ms2", MS2C); OKC = v("--ok", OKC); DIAC = v("--dia", DIAC);
 }
 
 function isDark() { return document.documentElement.dataset.theme === "dark"; }
@@ -43,9 +45,9 @@ function rgbOf(hex) {
 // in its own colours. Other colours pass through.
 function themed(c) {
   if (typeof c !== "string") return c;
-  const m = c.match(/^(INK|MUTED|LINE|ACCENT|PANEL|MS2C|OKC)(?:\/([\d.]+))?$/);
+  const m = c.match(/^(INK|MUTED|LINE|ACCENT|PANEL|MS2C|OKC|DIAC)(?:\/([\d.]+))?$/);
   if (!m) return c;
-  const v = { INK, MUTED, LINE, ACCENT, PANEL, MS2C, OKC }[m[1]];
+  const v = { INK, MUTED, LINE, ACCENT, PANEL, MS2C, OKC, DIAC }[m[1]];
   return m[2] ? alpha(v, parseFloat(m[2])) : v;
 }
 

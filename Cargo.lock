@@ -5419,6 +5419,7 @@ dependencies = [
  "rusqlite",
  "sage-cloudpath",
  "sage-core",
+ "sage-plus-raw",
  "serde",
  "serde_json",
  "svg2pdf",

@@ -31,7 +31,7 @@ pub struct RunFile {
     pub searched: String,
     /// where it is now (none: not found)
     pub path: Option<PathBuf>,
-    /// a timsTOF `.d` run (the viewer reads no others yet)
+    /// a timsTOF `.d` run or a Thermo `.raw` file (the viewer reads no others)
     pub tims: bool,
 }
 
@@ -75,6 +75,12 @@ fn url_to_path(text: &str) -> Option<PathBuf> {
     }
 }
 
+/// The run's id of a spectrum: a timsTOF precursor id, or a Thermo native
+/// id's scan number
+fn spectrum_number(scan: &str) -> Option<usize> {
+    scan.parse::<usize>().ok().or_else(|| sage_cloudpath::thermoraw::scan_number(scan).map(|n| n as usize))
+}
+
 /// m/z of a neutral mass at a charge
 fn mz_of(mass: f64, charge: u8) -> f64 {
     let z = charge.max(1) as f64;
@@ -97,7 +103,8 @@ impl Folder {
             .spectrum_files()
             .into_iter()
             .map(|(name, searched)| {
-                let tims = sage_cloudpath::util::FileFormat::from(searched.as_str()) == sage_cloudpath::util::FileFormat::TDF;
+                use sage_cloudpath::util::FileFormat;
+                let tims = matches!(FileFormat::from(searched.as_str()), FileFormat::TDF | FileFormat::ThermoRaw);
                 let path = url_to_path(&searched).filter(|p| p.exists());
                 RunFile { name, searched, path, tims }
             })
@@ -246,7 +253,18 @@ impl Folder {
 
     /// MS2 spectrum of a precursor as the search read it (its processing)
     fn ms2_peaks(&self, run: &Run, file: &str, scan: &str) -> Result<Peaks, String> {
-        let id: usize = scan.parse().map_err(|_| format!("scan {scan} is not a timsTOF precursor id"))?;
+        let id = spectrum_number(scan).ok_or_else(|| format!("{file}: {scan} is not a spectrum id of this run"))?;
+        // Thermo: read as the search reads it (no processing settings)
+        if !run.mobility {
+            let s = run.ms2_spectrum(id)?;
+            let precursor = s.precursors.first();
+            return Ok(Peaks {
+                mz: s.mz.iter().map(|&x| x as f64).collect(),
+                precursor_mz: precursor.map(|p| p.mz as f64),
+                ion_mobility: None,
+                intensity: s.intensity,
+            });
+        }
         let reader = {
             let mut readers = self.ms2.lock().map_err(|e| e.to_string())?;
             match readers.get(file) {
@@ -294,7 +312,7 @@ impl Folder {
         let exp_mz = mz_of(m.expmass as f64, z);
         let calc_mz = mz_of(m.calcmass as f64, z);
         let instrument_mz = number(&["instrument_mz", "Instrument m/z", "Best CSM instrument m/z"]);
-        let id: usize = scan.parse().map_err(|_| format!("scan {scan} is not a timsTOF precursor id"))?;
+        let id = spectrum_number(&scan).ok_or_else(|| format!("{scan} is not a spectrum id of this run"))?;
         let precursor = run.precursor(id).cloned();
         let parent = precursor.as_ref().map(|p| p.parent);
         let apex_im = match (&precursor, m.ion_mobility) {
@@ -304,16 +322,22 @@ impl Folder {
         };
         let windows = run.windows.get(&id).cloned().unwrap_or_default();
         // the 1/K0 gate: the fitted peak, else the PASEF window, else +-0.02
-        let gate = match (im_start, im_end) {
-            (Some(a), Some(b)) if b > a => (a, b),
-            _ => match windows.first() {
-                Some(w) => {
-                    let (a, b) = (run.one_over_k0(w.frame, w.scan_end as f64), run.one_over_k0(w.frame, w.scan_begin as f64));
-                    (a.min(b), a.max(b))
-                }
-                None => (apex_im - 0.02, apex_im + 0.02),
-            },
+        // (none without ion mobility: Thermo)
+        let gate = if !run.mobility {
+            None
+        } else {
+            Some(match (im_start, im_end) {
+                (Some(a), Some(b)) if b > a => (a, b),
+                _ => match windows.first() {
+                    Some(w) => {
+                        let (a, b) = (run.one_over_k0(w.frame, w.scan_end as f64), run.one_over_k0(w.frame, w.scan_begin as f64));
+                        (a.min(b), a.max(b))
+                    }
+                    None => (apex_im - 0.02, apex_im + 0.02),
+                },
+            })
         };
+        let gate_json = gate.map(|(a, b)| vec![a, b]);
         let rt_s = parent.and_then(|p| run.frame(p)).map(|f| f.rt).unwrap_or(m.rt as f64 * 60.0);
         let ppm = |mz: f64| mz * settings.ppm * 1e-6;
         let isotopes: Vec<f64> = (0..settings.isotopes.max(1)).map(|k| exp_mz + k as f64 * NEUTRON / z as f64).collect();
@@ -322,7 +346,7 @@ impl Folder {
         let theory = averagine(m.calcmass as f64, settings.isotopes.max(1) + 2);
         let ms1 = match parent {
             Some(parent) => {
-                let scans = run.scans_of(parent, gate);
+                let scans = gate.and_then(|g| run.scans_of(parent, g));
                 let window = (exp_mz - 2.0, exp_mz + (settings.isotopes as f64 + 2.0) / z as f64 + 1.0);
                 let (mzs, ints) = run.frame_spectrum(parent, scans, Some(window))?;
                 let observed: Vec<f64> = (0..theory.len())
@@ -336,7 +360,7 @@ impl Folder {
                 let scale = if den > 0.0 { num / den } else { 0.0 };
                 let isolation = windows.first().map(|w| (w.isolation_mz - w.isolation_width / 2.0, w.isolation_mz + w.isolation_width / 2.0));
                 json!({
-                    "frame": parent, "rt": rt_s / 60.0, "scans": scans, "gate": [gate.0, gate.1],
+                    "frame": parent, "rt": rt_s / 60.0, "scans": scans, "gate": gate_json,
                     "mz": mzs, "intensity": ints,
                     "isotopes": theory.iter().enumerate().map(|(k, &t)| json!({
                         "mz": exp_mz + k as f64 * NEUTRON / z as f64, "theory": t * scale, "observed": observed[k],
@@ -353,12 +377,13 @@ impl Folder {
             level: Level::Ms1,
             rt: (rt_s - settings.rt_window, rt_s + settings.rt_window),
             frames: None,
-            im: Some(gate),
+            im: gate,
             im_range: run.im_range,
             im_bins: 1,
             slice: None,
             floor: 0.0,
             precursor: None,
+            window_group: None,
         });
         let mut marks: Vec<Value> = windows
             .iter()
@@ -382,7 +407,7 @@ impl Folder {
                 "rt": t.rt.iter().map(|s| s / 60.0).collect::<Vec<_>>(),
                 "series": t.xic,
                 "labels": (0..isotopes.len()).map(|k| format!("M+{k}")).collect::<Vec<_>>(),
-                "gate": [gate.0, gate.1],
+                "gate": gate_json,
                 "marks": marks,
                 "rt_predicted": rt_predicted,
                 "rt_id": m.rt,
@@ -391,7 +416,7 @@ impl Folder {
         };
 
         // mobilogram: the parent frame, all isotopes, +-0.05 1/K0 around the apex
-        let mobilogram = match parent.filter(|_| apex_im.is_finite()) {
+        let mobilogram = match parent.filter(|_| apex_im.is_finite() && run.mobility) {
             Some(parent) => {
                 let range = (apex_im - 0.05, apex_im + 0.05);
                 let bins = run.scans_of(parent, range).map(|(a, b)| b - a + 1).unwrap_or(100).max(20);
@@ -406,6 +431,7 @@ impl Folder {
                     slice: None,
                     floor: 0.0,
                     precursor: None,
+                    window_group: None,
                 });
                 match t {
                     Ok(t) => {
@@ -426,6 +452,7 @@ impl Folder {
                     Err(e) => json!({"error": e}),
                 }
             }
+            None if !run.mobility => json!({"error": "No ion mobility: this run has none (Thermo)."}),
             None => json!({"error": "no parent frame"}),
         };
 
@@ -502,8 +529,9 @@ mod test {
     use super::*;
     use std::time::Instant;
 
-    /// A real results folder (`XNOVA_RAWVIEW_RESULTS`, timsTOF runs where the
-    /// search read them): the panels of a CSM and of a linear PSM, its IDs
+    /// A real results folder (`XNOVA_RAWVIEW_RESULTS`, timsTOF or Thermo runs
+    /// where the search read them): the panels of a CSM and of a linear PSM,
+    /// its IDs
     #[test]
     #[ignore]
     fn real_results() {
@@ -537,11 +565,19 @@ mod test {
                 p["evidence"].as_array().map_or(0, |a| a.len()),
             );
             for part in ["ms1", "xic", "mobilogram", "ms2"] {
+                // Thermo: no mobilogram, and no 1/K0 gate
+                if part == "mobilogram" && !run.mobility {
+                    assert!(p[part]["error"].as_str().is_some_and(|e| e.starts_with("No ion mobility")), "{}", p[part]);
+                    assert!(p["ms1"]["gate"].is_null() && p["xic"]["gate"].is_null());
+                    continue;
+                }
                 assert!(p[part].get("error").is_none(), "{part}: {}", p[part]["error"]);
             }
             assert!(p["ms2"]["peaks"].as_array().unwrap().len() > 10);
             assert!(p["xic"]["series"][0].as_array().unwrap().iter().any(|v| v.as_f64().unwrap() > 0.0));
-            assert!(p["mobilogram"]["y"].as_array().unwrap().iter().any(|v| v.as_f64().unwrap() > 0.0));
+            if run.mobility {
+                assert!(p["mobilogram"]["y"].as_array().unwrap().iter().any(|v| v.as_f64().unwrap() > 0.0));
+            }
             assert_eq!(p["match"]["scan"], scan.as_str());
             // its spectrum's row in the main table, found back
             assert!(f.find_row(&name, &scan, file.starts_with("crosslinks")).is_some());

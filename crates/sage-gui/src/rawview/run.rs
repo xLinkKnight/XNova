@@ -1,6 +1,9 @@
-//! A timsTOF run (Bruker `.d`, TDF) for the raw-data viewer: its tables
-//! (frames, precursors, PASEF windows, metadata), heat maps binned from the
-//! raw ion events, spectra, and traces (XIC, mobilogram, RT x 1/K0 slice).
+//! A run for the raw-data viewer: a timsTOF run (Bruker `.d`, TDF) or a
+//! Thermo `.raw` run. Its tables (frames or scans, precursors, PASEF and
+//! dia-PASEF windows, metadata), heat maps binned from the raw ion events,
+//! spectra, and traces (XIC, mobilogram, RT x 1/K0 slice). Thermo runs have
+//! no ion mobility: RT x m/z maps, spectra and XICs only, each scan read as
+//! the search reads it (its centroids).
 //!
 //! Frames are decoded with timsrust, as the search decodes them, only when a
 //! view needs them, and dropped once binned. A 1 h timsTOF SCP run holds about
@@ -13,7 +16,12 @@
 
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
+use sage_cloudpath::thermoraw::ThermoRaw;
 use sage_cloudpath::tims_calibration::{self, MobilityScale};
+use sage_plus_raw::{scan_metadata, try_extract_spectrum, RawFileReader};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::BufReader;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -130,6 +138,26 @@ pub struct PasefWindow {
 pub enum SpectrumRef {
     Ms1 { frame: usize },
     Ms2 { precursor: usize },
+    /// a dia-PASEF frame's ions in one of its windows (index into [`Run::dia`])
+    Dia { frame: usize, window: usize },
+}
+
+/// A dia-PASEF isolation window (`DiaFrameMsMsWindows`), or a Thermo DIA
+/// window (no scans)
+#[derive(Clone, Debug)]
+pub struct DiaWindow {
+    pub group: usize,
+    pub scan_begin: usize,
+    pub scan_end: usize,
+    /// isolation m/z range
+    pub mz: (f64, f64),
+    pub collision_energy: f64,
+}
+
+/// The MS2 spectra of a run as the search reads them
+enum Ms2Reader {
+    Tdf(sage_cloudpath::tdf::TdfSpectra),
+    Thermo(ThermoRaw),
 }
 
 /// A binned heat map: `values[iy * nx + ix]`, the brightest ion event in each
@@ -178,6 +206,8 @@ pub struct MapRequest {
     pub floor: f32,
     /// only this precursor's PASEF frames and scans (MS2)
     pub precursor: Option<usize>,
+    /// only the dia-PASEF frames of this window group (MS2)
+    pub window_group: Option<usize>,
 }
 
 /// What a trace request sums: ion events within m/z windows
@@ -199,6 +229,8 @@ pub struct TraceRequest {
     pub slice: Option<(usize, usize)>,
     pub floor: f32,
     pub precursor: Option<usize>,
+    /// DIA: only the frames (or scans) of this window group
+    pub window_group: Option<usize>,
 }
 
 /// XIC (a value per frame and window), mobilogram (per bin and window) and
@@ -216,11 +248,16 @@ pub struct Traces {
     pub millis: u64,
 }
 
-/// An opened `.d` run
+/// An opened run: a timsTOF `.d` folder or a Thermo `.raw` file
 pub struct Run {
     pub path: PathBuf,
     pub name: String,
-    reader: TdfFrameReader,
+    /// "Bruker timsTOF" or "Thermo"
+    pub vendor: &'static str,
+    /// timsTOF: 1/K0 for every ion event
+    pub mobility: bool,
+    reader: Option<TdfFrameReader>,
+    thermo: Option<RawFileReader>,
     /// m/z of each TOF index
     mz_of_tof: Vec<f64>,
     /// 1/K0 of each scan, per calibration model
@@ -231,25 +268,32 @@ pub struct Run {
     frame_at: HashMap<usize, usize>,
     pub precursors: Vec<PrecursorMeta>,
     precursor_at: HashMap<usize, usize>,
-    /// each precursor's PASEF windows
+    /// each precursor's PASEF windows (Thermo: its isolation window)
     pub windows: HashMap<usize, Vec<PasefWindow>>,
+    /// dia-PASEF (or Thermo DIA) windows, and each DIA frame's window group
+    pub dia: Vec<DiaWindow>,
+    frame_group: HashMap<usize, usize>,
     /// MS1 frames and DDA precursors, by RT
     pub spectra: Vec<(f64, SpectrumRef)>,
     pub metadata: Vec<(String, String)>,
     pub max_scans: usize,
     pub mz_range: (f64, f64),
+    /// Thermo: the MS1 scans' m/z range (the survey's; MS2 scans reach lower)
+    pub survey_mz: Option<(f64, f64)>,
     pub im_range: (f64, f64),
     /// 1/K0 from `TimsCalibration` (else timsrust's linear scale)
     pub calibrated: bool,
     maps: Mutex<VecDeque<(String, Arc<Grid>)>>,
     map_generation: AtomicU64,
     trace_generation: AtomicU64,
-    ms2: Mutex<Option<Arc<sage_cloudpath::tdf::TdfSpectra>>>,
+    ms2: Mutex<Option<Arc<Ms2Reader>>>,
 }
 
-/// The `.d` folder of a path (the folder, or a file in it)
-pub fn d_folder(path: &Path) -> PathBuf {
-    if path.is_file() {
+/// The run a path names: a Thermo `.raw` file, else a `.d` folder (the
+/// folder, or a file in it)
+pub fn run_path(path: &Path) -> PathBuf {
+    let raw = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw"));
+    if path.is_file() && !raw {
         if let Some(parent) = path.parent() {
             return parent.to_path_buf();
         }
@@ -278,7 +322,10 @@ fn has_table(con: &Connection, name: &str) -> bool {
 impl Run {
     /// Open a `.d` folder: its tables, TOF and scan scales (a second or two)
     pub fn open(path: &Path) -> Result<Run, String> {
-        let path = d_folder(path);
+        if path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw")) {
+            return Run::open_thermo(path);
+        }
+        let path = run_path(path);
         let tdf = path.join("analysis.tdf");
         if !tdf.is_file() {
             if path.join("analysis.tsf").is_file() {
@@ -401,6 +448,40 @@ impl Run {
                 list.sort_by_key(|w| (w.frame, w.scan_begin));
             }
         }
+        // dia-PASEF: the windows of each group, and each frame's group
+        let mut dia = Vec::new();
+        let mut frame_group = HashMap::new();
+        if has_table(&con, "DiaFrameMsMsWindows") && has_table(&con, "DiaFrameMsMsInfo") {
+            let mut stmt = con
+                .prepare(
+                    "SELECT WindowGroup, ScanNumBegin, ScanNumEnd, IsolationMz, IsolationWidth, CollisionEnergy \
+                     FROM DiaFrameMsMsWindows ORDER BY WindowGroup, ScanNumBegin",
+                )
+                .map_err(sql_error)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let (mz, width): (f64, f64) = (r.get::<_, Option<f64>>(3)?.unwrap_or(0.0), r.get::<_, Option<f64>>(4)?.unwrap_or(0.0));
+                    Ok(DiaWindow {
+                        group: r.get::<_, i64>(0)?.max(0) as usize,
+                        scan_begin: r.get::<_, i64>(1)?.max(0) as usize,
+                        scan_end: r.get::<_, i64>(2)?.max(0) as usize,
+                        mz: (mz - width / 2.0, mz + width / 2.0),
+                        collision_energy: r.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
+                    })
+                })
+                .map_err(sql_error)?;
+            for row in rows {
+                dia.push(row.map_err(sql_error)?);
+            }
+            let mut stmt = con.prepare("SELECT Frame, WindowGroup FROM DiaFrameMsMsInfo").map_err(sql_error)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?.max(0) as usize, r.get::<_, i64>(1)?.max(0) as usize)))
+                .map_err(sql_error)?;
+            for row in rows {
+                let (frame, group) = row.map_err(sql_error)?;
+                frame_group.insert(frame, group);
+            }
+        }
         drop(con);
 
         let folder = path.to_string_lossy().to_string();
@@ -474,12 +555,23 @@ impl Run {
                 .unwrap_or(0.0);
             spectra.push((rt, SpectrumRef::Ms2 { precursor: p.id }));
         }
+        // dia-PASEF: each frame's ions in each of its windows
+        for f in frames.iter().filter(|f| f.ms_level == 2) {
+            if let Some(group) = frame_group.get(&f.id) {
+                for (w, _) in dia.iter().enumerate().filter(|(_, w)| w.group == *group) {
+                    spectra.push((f.rt, SpectrumRef::Dia { frame: f.id, window: w }));
+                }
+            }
+        }
         spectra.sort_by(|a, b| a.0.total_cmp(&b.0));
 
         Ok(Run {
             path,
             name,
-            reader,
+            vendor: "Bruker timsTOF",
+            mobility: true,
+            reader: Some(reader),
+            thermo: None,
             mz_of_tof,
             scan_im,
             frame_model,
@@ -488,10 +580,13 @@ impl Run {
             precursors,
             precursor_at,
             windows,
+            dia,
+            frame_group,
             spectra,
             metadata,
             max_scans,
             mz_range,
+            survey_mz: None,
             im_range,
             calibrated: calibration.is_some(),
             maps: Mutex::new(VecDeque::new()),
@@ -515,6 +610,9 @@ impl Run {
 
     /// 1/K0 of a (fractional) scan in a frame
     pub fn one_over_k0(&self, frame: usize, scan: f64) -> f64 {
+        if self.scan_im.is_empty() {
+            return f64::NAN;
+        }
         let ims = self.frame_at.get(&frame).map(|&i| &self.scan_im[self.frame_model[i] as usize]).unwrap_or(&self.scan_im[0]);
         if ims.is_empty() {
             return f64::NAN;
@@ -565,6 +663,20 @@ impl Run {
         }
         let generation = self.map_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let start = Instant::now();
+        let grid = match &self.thermo {
+            Some(raw) => Arc::new(self.bin_thermo(raw, req, generation, start)?),
+            None => self.bin_tims(req, generation, start)?,
+        };
+        if let Ok(mut maps) = self.maps.lock() {
+            maps.push_front((key, grid.clone()));
+            maps.truncate(MAPS_KEPT);
+        }
+        Ok((grid, false))
+    }
+
+    /// A timsTOF heat map (see [`Run::map`])
+    fn bin_tims(&self, req: &MapRequest, generation: u64, start: Instant) -> Result<Arc<Grid>, String> {
+        let reader = self.reader.as_ref().ok_or("no timsTOF frames")?;
         let (nx, ny) = (req.nx.clamp(8, 4096), req.ny.clamp(8, 4096));
         let rt_window = match req.axes {
             Axes::RtMz | Axes::RtIm => Some(req.x),
@@ -577,6 +689,7 @@ impl Run {
                 req.level.takes(f.ms_level)
                     && rt_window.is_none_or(|(a, b)| f.rt >= a && f.rt <= b)
                     && precursor.as_ref().is_none_or(|p| p.contains_key(&f.id))
+                    && req.window_group.is_none_or(|g| self.frame_group.get(&f.id) == Some(&g))
             })
             .collect();
         // TOF index -> m/z bin (when m/z is an axis)
@@ -619,7 +732,7 @@ impl Run {
                 return;
             }
             let meta = &self.frames[fi];
-            let Ok(frame) = self.reader.get_frame(meta.id) else { return };
+            let Ok(frame) = reader.get_frame(meta.id) else { return };
             let ions = frame.ions();
             let (offsets, tofs, ints) = (ions.scan_offsets(), ions.tof_indices(), ions.intensities());
             let sb = &scan_bin[self.frame_model[fi] as usize];
@@ -698,19 +811,14 @@ impl Run {
         if stopped.load(Ordering::Relaxed) || self.map_generation.load(Ordering::SeqCst) != generation {
             return Err("superseded".into());
         }
-        let grid = Arc::new(Grid {
+        Ok(Arc::new(Grid {
             nx,
             ny,
             values: grid.into_iter().map(|a| f32::from_bits(a.into_inner())).collect(),
             frames: chosen.len(),
             events: events.into_inner(),
             millis: start.elapsed().as_millis() as u64,
-        });
-        if let Ok(mut maps) = self.maps.lock() {
-            maps.push_front((key, grid.clone()));
-            maps.truncate(MAPS_KEPT);
-        }
-        Ok((grid, false))
+        }))
     }
 
     /// XIC, mobilogram and RT x 1/K0 slice of ion events within m/z windows.
@@ -718,6 +826,10 @@ impl Run {
     pub fn traces(&self, req: &TraceRequest) -> Result<Traces, String> {
         let generation = self.trace_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let start = Instant::now();
+        if let Some(raw) = &self.thermo {
+            return self.traces_thermo(raw, req, generation, start);
+        }
+        let reader = self.reader.as_ref().ok_or("no timsTOF frames")?;
         let tofs: Vec<(u32, u32)> =
             req.windows.iter().map(|&(lo, hi)| self.tof_window(lo, hi).unwrap_or((1, 0))).collect();
         let (t_min, t_max) =
@@ -732,6 +844,7 @@ impl Run {
                         && f.rt >= req.rt.0
                         && f.rt <= req.rt.1
                         && precursor.as_ref().is_none_or(|p| p.contains_key(&f.id))
+                        && req.window_group.is_none_or(|g| self.frame_group.get(&f.id) == Some(&g))
                 })
                 .collect(),
         };
@@ -768,7 +881,7 @@ impl Run {
                     return (xic, mob);
                 }
                 let meta = &self.frames[fi];
-                let Ok(frame) = self.reader.get_frame(meta.id) else { return (xic, mob) };
+                let Ok(frame) = reader.get_frame(meta.id) else { return (xic, mob) };
                 let ions = frame.ions();
                 let (offsets, tof, ints) = (ions.scan_offsets(), ions.tof_indices(), ions.intensities());
                 let model = &per_model[self.frame_model[fi] as usize];
@@ -858,7 +971,11 @@ impl Run {
         scans: Option<(usize, usize)>,
         mz: Option<(f64, f64)>,
     ) -> Result<(Vec<f64>, Vec<f32>), String> {
-        let frame = self.reader.get_frame(frame).map_err(|e| format!("frame {frame}: {e}"))?;
+        if let Some(raw) = &self.thermo {
+            return self.thermo_peaks(raw, frame, mz);
+        }
+        let reader = self.reader.as_ref().ok_or("no timsTOF frames")?;
+        let frame = reader.get_frame(frame).map_err(|e| format!("frame {frame}: {e}"))?;
         let ions = frame.ions();
         let (offsets, tofs, ints) = (ions.scan_offsets(), ions.tof_indices(), ions.intensities());
         let (lo, hi) = match mz.and_then(|(a, b)| self.tof_window(a, b)) {
@@ -897,20 +1014,52 @@ impl Run {
         let reader = {
             let mut slot = self.ms2.lock().map_err(|e| e.to_string())?;
             if slot.is_none() {
-                let opened = sage_cloudpath::tdf::TdfSpectra::open(&self.path, 0, Default::default())
-                    .map_err(|e| format!("{}: {e}", self.name))?;
+                let opened = if self.thermo.is_some() {
+                    Ms2Reader::Thermo(ThermoRaw::open(&self.path, 0).map_err(|e| format!("{}: {e}", self.name))?)
+                } else {
+                    Ms2Reader::Tdf(
+                        sage_cloudpath::tdf::TdfSpectra::open(&self.path, 0, Default::default())
+                            .map_err(|e| format!("{}: {e}", self.name))?,
+                    )
+                };
                 *slot = Some(Arc::new(opened));
             }
             slot.clone().expect("opened")
         };
-        reader.read(&[precursor]).into_iter().next().ok_or_else(|| format!("precursor {precursor}: no spectrum"))
+        let spectra = match reader.as_ref() {
+            Ms2Reader::Tdf(r) => r.read(&[precursor]),
+            Ms2Reader::Thermo(r) => r
+                .read_ids(&HashSet::from([sage_cloudpath::thermoraw::scan_id(precursor as u32)]))
+                .map_err(|e| e.to_string())?,
+        };
+        spectra.into_iter().next().ok_or_else(|| format!("precursor {precursor}: no spectrum"))
+    }
+
+    /// The id the results give a spectrum: the precursor id (timsTOF), the
+    /// Thermo native id
+    pub fn native_id(&self, precursor: usize) -> String {
+        if self.thermo.is_some() {
+            sage_cloudpath::thermoraw::scan_id(precursor as u32)
+        } else {
+            precursor.to_string()
+        }
+    }
+
+    /// A DIA window's 1/K0 range (on its group's first frame's scale)
+    pub fn dia_im(&self, window: &DiaWindow) -> Option<(f64, f64)> {
+        if !self.mobility {
+            return None;
+        }
+        let frame = self.frames.iter().find(|f| self.frame_group.get(&f.id) == Some(&window.group)).map(|f| f.id)?;
+        let (a, b) = (self.one_over_k0(frame, window.scan_end as f64), self.one_over_k0(frame, window.scan_begin as f64));
+        Some((a.min(b), a.max(b)))
     }
 
     /// The index in [`Run::spectra`] nearest an RT, of a level
     pub fn nearest_spectrum(&self, rt: f64, level: Level) -> Option<usize> {
         let take = |r: &SpectrumRef| match r {
             SpectrumRef::Ms1 { .. } => level != Level::Ms2,
-            SpectrumRef::Ms2 { .. } => level != Level::Ms1,
+            SpectrumRef::Ms2 { .. } | SpectrumRef::Dia { .. } => level != Level::Ms1,
         };
         let at = self.spectra.partition_point(|(t, _)| *t < rt);
         let after = self.spectra[at..].iter().position(|(_, r)| take(r)).map(|i| at + i);
@@ -919,6 +1068,312 @@ impl Run {
             (Some(b), Some(a)) => Some(if (rt - self.spectra[b].0) <= (self.spectra[a].0 - rt) { b } else { a }),
             (b, a) => b.or(a),
         }
+    }
+
+    // ---------------------------------------------------------------- Thermo
+
+    /// Open a Thermo `.raw` file: every scan's header (RT, level, TIC, base
+    /// peak, precursor), without decoding any peaks
+    fn open_thermo(path: &Path) -> Result<Run, String> {
+        let raw = RawFileReader::open_path(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string());
+        let mut frames = Vec::new();
+        let mut precursors = Vec::new();
+        let mut windows: HashMap<usize, Vec<PasefWindow>> = HashMap::new();
+        let mut last_ms1 = 0usize;
+        // the m/z the scans cover: all of them, and the MS1 scans'
+        let (mut low, mut high, mut low1, mut high1) = (f64::MAX, 0f64, f64::MAX, 0f64);
+        for idx in 0..raw.num_scans {
+            let Some(m) = scan_metadata(&raw, idx) else { continue };
+            let id = m.scan_number as usize;
+            let ms_level = if m.ms_level <= 1 { 1 } else { 2 };
+            if m.low_mz > 0.0 && m.high_mz > m.low_mz {
+                (low, high) = (low.min(m.low_mz), high.max(m.high_mz));
+                if ms_level == 1 {
+                    (low1, high1) = (low1.min(m.low_mz), high1.max(m.high_mz));
+                }
+            }
+            frames.push(FrameMeta {
+                id,
+                rt: m.retention_time_min * 60.0,
+                ms_level,
+                msms_type: if ms_level == 1 { 0 } else { m.ms_level as i64 },
+                scans: 0,
+                peaks: 0,
+                summed: m.total_ion_current,
+                max: m.base_peak_intensity,
+            });
+            if ms_level == 1 {
+                last_ms1 = id;
+                continue;
+            }
+            if let Some(p) = &m.precursor {
+                let mz = p.selected_mz.filter(|v| *v > 0.0).or(p.target_mz).unwrap_or(0.0);
+                precursors.push(PrecursorMeta {
+                    id,
+                    largest_mz: mz,
+                    mono_mz: Some(mz).filter(|v| *v > 0.0),
+                    charge: p.charge.filter(|&c| c > 0 && c < 256).map(|c| c as u8),
+                    scan: 0.0,
+                    intensity: 0.0,
+                    parent: p.master_scan_number.map(|s| s as usize).filter(|&s| s > 0).unwrap_or(last_ms1),
+                });
+                windows.insert(
+                    id,
+                    vec![PasefWindow {
+                        frame: id,
+                        scan_begin: 0,
+                        scan_end: 0,
+                        isolation_mz: p.target_mz.unwrap_or(mz),
+                        isolation_width: p.isolation_width.unwrap_or(0.0),
+                        collision_energy: p.collision_energy.unwrap_or(0.0),
+                    }],
+                );
+            }
+        }
+        if frames.is_empty() {
+            return Err(format!("{}: no scans", path.display()));
+        }
+        let frame_at: HashMap<usize, usize> = frames.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+        let precursor_at: HashMap<usize, usize> = precursors.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+
+        // DIA: a few isolation windows, each used again and again (DDA
+        // isolates a new m/z almost every time)
+        let key = |w: &PasefWindow| ((w.isolation_mz * 100.0).round() as i64, (w.isolation_width * 100.0).round() as i64);
+        let mut uses: HashMap<(i64, i64), usize> = HashMap::new();
+        for w in windows.values().flatten().filter(|w| w.isolation_width > 0.0) {
+            *uses.entry(key(w)).or_default() += 1;
+        }
+        let (mut dia, mut frame_group) = (Vec::new(), HashMap::new());
+        if !uses.is_empty() && uses.len() <= 400 && precursors.len() >= 20 * uses.len() {
+            let mut keys: Vec<(i64, i64)> = uses.into_keys().collect();
+            keys.sort_unstable();
+            let index: HashMap<(i64, i64), usize> = keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+            dia = keys
+                .iter()
+                .enumerate()
+                .map(|(i, &(c, w))| {
+                    let (centre, width) = (c as f64 / 100.0, w as f64 / 100.0);
+                    DiaWindow { group: i, scan_begin: 0, scan_end: 0, mz: (centre - width / 2.0, centre + width / 2.0), collision_energy: 0.0 }
+                })
+                .collect();
+            for (id, ws) in &windows {
+                if let Some(&g) = ws.first().and_then(|w| index.get(&key(w))) {
+                    frame_group.insert(*id, g);
+                }
+            }
+        }
+
+        let spectra = frames
+            .iter()
+            .map(|f| (f.rt, if f.ms_level == 1 { SpectrumRef::Ms1 { frame: f.id } } else { SpectrumRef::Ms2 { precursor: f.id } }))
+            .collect();
+        // the scans' own ranges (the instrument's limits, in the header, are wider)
+        let info = &raw.run_header.sample_info;
+        let mz_range = if high > low {
+            (low, high)
+        } else if info.high_mz > info.low_mz && info.low_mz > 0.0 {
+            (info.low_mz, info.high_mz)
+        } else {
+            (100.0, 2000.0)
+        };
+        let survey_mz = Some((low1, high1)).filter(|(a, b)| b > a && (*a > mz_range.0 || *b < mz_range.1));
+        let mut metadata = vec![("InstrumentName".to_string(), raw.instrument_model.unwrap_or("Thermo").to_string())];
+        let method = raw.instrument_method_name().to_string();
+        if !method.is_empty() {
+            metadata.push(("MethodName".to_string(), method));
+        }
+        Ok(Run {
+            path: path.to_path_buf(),
+            name,
+            vendor: "Thermo",
+            mobility: false,
+            reader: None,
+            thermo: Some(raw),
+            mz_of_tof: Vec::new(),
+            scan_im: Vec::new(),
+            frame_model: Vec::new(),
+            frames,
+            frame_at,
+            precursors,
+            precursor_at,
+            windows,
+            dia,
+            frame_group,
+            spectra,
+            metadata,
+            max_scans: 0,
+            mz_range,
+            survey_mz,
+            im_range: (0.0, 0.0),
+            calibrated: false,
+            maps: Mutex::new(VecDeque::new()),
+            map_generation: AtomicU64::new(0),
+            trace_generation: AtomicU64::new(0),
+            ms2: Mutex::new(None),
+        })
+    }
+
+    fn thermo_index(raw: &RawFileReader, scan: usize) -> Option<u32> {
+        scan.checked_sub(raw.run_header.sample_info.first_scan_number as usize).map(|i| i as u32)
+    }
+
+    /// A Thermo heat map: RT x m/z only, each scan's centroids (see [`Run::map`])
+    fn bin_thermo(&self, raw: &RawFileReader, req: &MapRequest, generation: u64, start: Instant) -> Result<Grid, String> {
+        if req.axes != Axes::RtMz {
+            return Err("this run has no ion mobility: RT x m/z only".into());
+        }
+        let (nx, ny) = (req.nx.clamp(8, 4096), req.ny.clamp(8, 4096));
+        let chosen: Vec<usize> = (0..self.frames.len())
+            .filter(|&i| {
+                let f = &self.frames[i];
+                req.level.takes(f.ms_level)
+                    && f.rt >= req.x.0
+                    && f.rt <= req.x.1
+                    && req.precursor.is_none_or(|p| f.id == p)
+                    && req.window_group.is_none_or(|g| self.frame_group.get(&f.id) == Some(&g))
+            })
+            .collect();
+        let grid: Vec<AtomicU32> = (0..nx * ny).map(|_| AtomicU32::new(0)).collect();
+        let events = AtomicU64::new(0);
+        let stopped = AtomicBool::new(false);
+        chosen.par_chunks(32).for_each(|chunk| {
+            let Ok(file) = File::open(&self.path) else { return };
+            let mut source = BufReader::new(file);
+            let mut column = vec![0f32; ny];
+            for &fi in chunk {
+                if stopped.load(Ordering::Relaxed) || self.map_generation.load(Ordering::Relaxed) != generation {
+                    stopped.store(true, Ordering::Relaxed);
+                    return;
+                }
+                let meta = &self.frames[fi];
+                let ix = bin(meta.rt, req.x.0, req.x.1, nx);
+                let Some(idx) = Run::thermo_index(raw, meta.id) else { continue };
+                if ix == SKIP {
+                    continue;
+                }
+                let Ok(scan) = try_extract_spectrum(raw, &mut source, idx, false) else { continue };
+                column.iter_mut().for_each(|c| *c = 0.0);
+                let mut n = 0u64;
+                for (&mz, &v) in scan.mz.iter().zip(&scan.intensity) {
+                    if v < req.floor {
+                        continue;
+                    }
+                    let iy = bin(mz, req.y.0, req.y.1, ny);
+                    if iy == SKIP {
+                        continue;
+                    }
+                    n += 1;
+                    let c = &mut column[iy as usize];
+                    if v > *c {
+                        *c = v;
+                    }
+                }
+                for (iy, &v) in column.iter().enumerate() {
+                    if v > 0.0 {
+                        grid[iy * nx + ix as usize].fetch_max(v.to_bits(), Ordering::Relaxed);
+                    }
+                }
+                events.fetch_add(n, Ordering::Relaxed);
+            }
+        });
+        if stopped.load(Ordering::Relaxed) || self.map_generation.load(Ordering::SeqCst) != generation {
+            return Err("superseded".into());
+        }
+        Ok(Grid {
+            nx,
+            ny,
+            values: grid.into_iter().map(|a| f32::from_bits(a.into_inner())).collect(),
+            frames: chosen.len(),
+            events: events.into_inner(),
+            millis: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Thermo XICs: each scan's centroids within the windows (no mobility)
+    fn traces_thermo(&self, raw: &RawFileReader, req: &TraceRequest, generation: u64, start: Instant) -> Result<Traces, String> {
+        let mut chosen: Vec<usize> = match &req.frames {
+            Some(ids) => ids.iter().filter_map(|id| self.frame_at.get(id).copied()).collect(),
+            None => (0..self.frames.len())
+                .filter(|&i| {
+                    let f = &self.frames[i];
+                    req.level.takes(f.ms_level)
+                        && f.rt >= req.rt.0
+                        && f.rt <= req.rt.1
+                        && req.precursor.is_none_or(|p| f.id == p)
+                        && req.window_group.is_none_or(|g| self.frame_group.get(&f.id) == Some(&g))
+                })
+                .collect(),
+        };
+        chosen.sort_by(|&a, &b| self.frames[a].rt.total_cmp(&self.frames[b].rt));
+        let nw = req.windows.len();
+        let stopped = AtomicBool::new(false);
+        let events = AtomicU64::new(0);
+        let per_frame: Vec<Vec<f64>> = chosen
+            .par_chunks(32)
+            .map(|chunk| {
+                let mut out = Vec::with_capacity(chunk.len());
+                let mut source = File::open(&self.path).ok().map(BufReader::new);
+                for &fi in chunk {
+                    let mut xic = vec![0f64; nw];
+                    if stopped.load(Ordering::Relaxed) || self.trace_generation.load(Ordering::Relaxed) != generation {
+                        stopped.store(true, Ordering::Relaxed);
+                        out.push(xic);
+                        continue;
+                    }
+                    let scan = match (&mut source, Run::thermo_index(raw, self.frames[fi].id)) {
+                        (Some(src), Some(idx)) => try_extract_spectrum(raw, src, idx, false).ok(),
+                        _ => None,
+                    };
+                    if let Some(scan) = scan {
+                        let mut n = 0u64;
+                        for (&mz, &v) in scan.mz.iter().zip(&scan.intensity) {
+                            if v < req.floor {
+                                continue;
+                            }
+                            for (w, &(a, b)) in req.windows.iter().enumerate() {
+                                if mz >= a && mz <= b {
+                                    xic[w] += v as f64;
+                                    n += 1;
+                                }
+                            }
+                        }
+                        events.fetch_add(n, Ordering::Relaxed);
+                    }
+                    out.push(xic);
+                }
+                out
+            })
+            .flatten()
+            .collect();
+        if stopped.load(Ordering::Relaxed) || self.trace_generation.load(Ordering::SeqCst) != generation {
+            return Err("superseded".into());
+        }
+        let mut xic = vec![Vec::with_capacity(chosen.len()); nw];
+        for x in &per_frame {
+            for w in 0..nw {
+                xic[w].push(x[w]);
+            }
+        }
+        Ok(Traces {
+            rt: chosen.iter().map(|&i| self.frames[i].rt).collect(),
+            frame_ids: chosen.iter().map(|&i| self.frames[i].id).collect(),
+            xic,
+            im: Vec::new(),
+            mobilogram: vec![Vec::new(); nw],
+            slice: None,
+            events: events.into_inner(),
+            millis: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// A Thermo scan's centroids, within an m/z window
+    fn thermo_peaks(&self, raw: &RawFileReader, scan: usize, mz: Option<(f64, f64)>) -> Result<(Vec<f64>, Vec<f32>), String> {
+        let idx = Run::thermo_index(raw, scan).ok_or_else(|| format!("scan {scan}: not in this run"))?;
+        let mut source = BufReader::new(File::open(&self.path).map_err(|e| format!("{}: {e}", self.name))?);
+        let s = try_extract_spectrum(raw, &mut source, idx, false).map_err(|e| format!("scan {scan}: {e}"))?;
+        let keep = |m: f64| mz.is_none_or(|(a, b)| m >= a && m <= b);
+        Ok(s.mz.iter().zip(&s.intensity).filter(|(&m, _)| keep(m)).map(|(&m, &v)| (m, v)).unzip())
     }
 }
 
@@ -937,6 +1392,22 @@ mod test {
         assert_eq!(Level::parse("2"), Level::Ms2);
         assert!(Level::All.takes(1) && Level::All.takes(2) && !Level::Ms1.takes(2));
         assert_eq!(Axes::parse("mz_im"), Axes::MzIm);
+    }
+
+    /// A path names its run: a `.raw` file is the run itself; a file in a
+    /// `.d` folder, the folder
+    #[test]
+    fn run_paths() {
+        let dir = std::env::temp_dir().join(format!("xnova-rawview-paths-{}", std::process::id()));
+        let d = dir.join("run.d");
+        std::fs::create_dir_all(&d).unwrap();
+        let (tdf, raw) = (d.join("analysis.tdf"), dir.join("run.RAW"));
+        std::fs::write(&tdf, b"").unwrap();
+        std::fs::write(&raw, b"").unwrap();
+        assert_eq!(run_path(&tdf), d);
+        assert_eq!(run_path(&d), d);
+        assert_eq!(run_path(&raw), raw);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A real run (`XNOVA_TDF`=<.d folder>): every MS1 ion event is binned
@@ -973,6 +1444,7 @@ mod test {
             floor: 0.0,
             precursor: None,
             mz_cut: None,
+            window_group: None,
         };
         let (grid, kept) = run.map(&req).unwrap();
         assert!(!kept);
@@ -1028,7 +1500,7 @@ mod test {
         for f in run.frames.iter().filter(|f| f.ms_level == 1).step_by(500) {
             let (_, ints) = run.frame_spectrum(f.id, None, None).unwrap();
             let total: f64 = ints.iter().map(|&v| v as f64).sum();
-            let frame = run.reader.get_frame(f.id).unwrap();
+            let frame = run.reader.as_ref().unwrap().get_frame(f.id).unwrap();
             let decoded: f64 = frame.ions().intensities().iter().map(|&v| u32::from(v) as f64).sum();
             println!(
                 "frame {}: summed {total}, Frames.SummedIntensities {} (x{:.3}), correction factor {}",
@@ -1058,6 +1530,7 @@ mod test {
                 slice: Some((300, 200)),
                 floor: 0.0,
                 precursor: None,
+                window_group: None,
             })
             .unwrap();
         let peak = traces.xic[0].iter().cloned().fold(0.0, f64::max);
@@ -1073,5 +1546,151 @@ mod test {
         let s = run.ms2_spectrum(p.id).unwrap();
         println!("MS2 of precursor {}: {} peaks", p.id, s.mz.len());
         assert!(!s.mz.is_empty());
+    }
+
+    /// A Thermo run (`XNOVA_RAW`=<.raw file>): its scans, RT x m/z maps (two
+    /// m/z halves hold every peak; the noise floor), an XIC and the spectra
+    #[test]
+    #[ignore]
+    fn real_thermo() {
+        let Some(path) = std::env::var_os("XNOVA_RAW") else { return };
+        let t = Instant::now();
+        let run = Run::open(Path::new(&path)).unwrap();
+        let ms1 = run.frames.iter().filter(|f| f.ms_level == 1).count();
+        println!(
+            "opened {} in {:.1} s: {} scans ({ms1} MS1), {} precursors, m/z {:?} (MS1 {:?}), {} DIA windows",
+            run.name,
+            t.elapsed().as_secs_f64(),
+            run.frames.len(),
+            run.precursors.len(),
+            run.mz_range,
+            run.survey_mz,
+            run.dia.len()
+        );
+        assert!(!run.mobility && ms1 > 0 && !run.precursors.is_empty());
+        assert_eq!(run.spectra.len(), run.frames.len());
+        let rt = (run.frames[0].rt, run.frames.last().unwrap().rt);
+        let req = MapRequest {
+            axes: Axes::RtMz,
+            level: Level::Ms1,
+            x: rt,
+            y: (0.0, 1.0e6),
+            rt: None,
+            im_cut: None,
+            nx: 1800,
+            ny: 460,
+            floor: 0.0,
+            precursor: None,
+            mz_cut: None,
+            window_group: None,
+        };
+        let (grid, _) = run.map(&req).unwrap();
+        println!("RT x m/z, MS1: {} scans, {} peaks in {} ms", grid.frames, grid.events, grid.millis);
+        assert_eq!(grid.frames, ms1);
+        assert!(grid.events > 0);
+        let split = run.map(&MapRequest { y: (0.0, 650.0), ..req.clone() }).unwrap().0.events
+            + run.map(&MapRequest { y: (650.0 + 1e-9, 1.0e6), ..req.clone() }).unwrap().0.events;
+        assert_eq!(split, grid.events);
+        let above = |floor: f32| run.map(&MapRequest { floor, ..req.clone() }).unwrap().0.events;
+        let (a, none) = (above(1.0e5), above(1.0e15));
+        println!("noise floor 1e5: {a} peaks");
+        assert!(grid.events > a && none == 0);
+        // no ion mobility: RT x m/z only
+        assert!(run.map(&MapRequest { axes: Axes::RtIm, ..req.clone() }).is_err());
+        // a precursor's XIC around its parent scan, its MS2, the parent's centroids
+        let p = run.precursors.iter().find(|p| p.charge.is_some() && run.frame(p.parent).is_some()).unwrap();
+        let parent = run.frame(p.parent).unwrap();
+        let m = p.mz();
+        let traces = run
+            .traces(&TraceRequest {
+                windows: vec![(m - m * 20e-6, m + m * 20e-6)],
+                level: Level::Ms1,
+                rt: (parent.rt - 60.0, parent.rt + 60.0),
+                frames: None,
+                im: None,
+                im_range: run.im_range,
+                im_bins: 1,
+                slice: None,
+                floor: 0.0,
+                precursor: None,
+                window_group: None,
+            })
+            .unwrap();
+        let peak = traces.xic[0].iter().cloned().fold(0.0, f64::max);
+        println!("scan {} (m/z {m:.4}): XIC over {} scans, peak {peak}", p.id, traces.rt.len());
+        assert!(peak > 0.0);
+        let s = run.ms2_spectrum(p.id).unwrap();
+        let (mz, intensity) = run.frame_spectrum(parent.id, None, None).unwrap();
+        println!("MS2 of scan {}: {} peaks; parent scan {}: {} peaks", p.id, s.mz.len(), parent.id, mz.len());
+        assert!(!s.mz.is_empty() && !mz.is_empty() && mz.len() == intensity.len());
+        // the results' native id names the same scan
+        let id = run.native_id(p.id);
+        assert_eq!(sage_cloudpath::thermoraw::scan_number(&id).map(|n| n as usize), Some(p.id), "{id}");
+    }
+
+    /// A dia-PASEF run (`XNOVA_DIA`=<.d folder>, e.g. timsrust's
+    /// tests/dia_test.d): its windows, each MS2 frame's group, MS2 maps of one
+    /// group (together: the map of all), and a window's spectrum
+    #[test]
+    #[ignore]
+    fn real_dia() {
+        let Some(path) = std::env::var_os("XNOVA_DIA") else { return };
+        let run = Run::open(Path::new(&path)).unwrap();
+        println!("{}: {} frames, {} DIA windows", run.name, run.frames.len(), run.dia.len());
+        for w in &run.dia {
+            println!(
+                "  group {} scans {}-{}: m/z {:.2}-{:.2}, 1/K0 {:?}, CE {}",
+                w.group,
+                w.scan_begin,
+                w.scan_end,
+                w.mz.0,
+                w.mz.1,
+                run.dia_im(w),
+                w.collision_energy
+            );
+        }
+        assert!(!run.dia.is_empty());
+        let ms2: Vec<&FrameMeta> = run.frames.iter().filter(|f| f.ms_level == 2).collect();
+        assert!(!ms2.is_empty() && ms2.iter().all(|f| run.frame_group.contains_key(&f.id)));
+        let windows_of = |g: usize| run.dia.iter().filter(|w| w.group == g).count();
+        let dia_spectra = run.spectra.iter().filter(|(_, s)| matches!(s, SpectrumRef::Dia { .. })).count();
+        assert_eq!(dia_spectra, ms2.iter().map(|f| windows_of(run.frame_group[&f.id])).sum::<usize>());
+        let rt = (run.frames[0].rt, run.frames.last().unwrap().rt);
+        let req = MapRequest {
+            axes: Axes::RtMz,
+            level: Level::Ms2,
+            x: rt,
+            y: (0.0, 1.0e6),
+            rt: None,
+            im_cut: None,
+            nx: 400,
+            ny: 200,
+            floor: 0.0,
+            precursor: None,
+            mz_cut: None,
+            window_group: None,
+        };
+        let all = run.map(&req).unwrap().0;
+        let groups: std::collections::BTreeSet<usize> = run.dia.iter().map(|w| w.group).collect();
+        let mut events = 0;
+        for &g in &groups {
+            let grid = run.map(&MapRequest { window_group: Some(g), ..req.clone() }).unwrap().0;
+            println!("  group {g}: {} frames, {} events", grid.frames, grid.events);
+            assert_eq!(grid.frames, ms2.iter().filter(|f| run.frame_group[&f.id] == g).count());
+            events += grid.events;
+        }
+        println!("MS2, all groups: {} frames, {} events", all.frames, all.events);
+        assert_eq!(events, all.events);
+        let (frame, window) = run
+            .spectra
+            .iter()
+            .find_map(|(_, s)| match *s {
+                SpectrumRef::Dia { frame, window } => Some((frame, window)),
+                _ => None,
+            })
+            .unwrap();
+        let w = &run.dia[window];
+        let (mz, _) = run.frame_spectrum(frame, Some((w.scan_begin, w.scan_end)), None).unwrap();
+        println!("frame {frame}, window {window} (group {}): {} peaks", w.group, mz.len());
     }
 }

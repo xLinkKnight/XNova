@@ -97,6 +97,17 @@ class Plot {
     for (const s of this.data.spans || []) {
       const a = Math.max(f.x, X(s.x0)), b = Math.min(f.x + f.w, X(s.x1));
       if (b > a) { ctx.fillStyle = themed(s.color) || alpha(ACCENT, 0.1); ctx.fillRect(a, f.y, b - a, f.h); }
+      // edges (DIA windows: adjacent ones stay apart)
+      if (s.edge && b > a) {
+        ctx.strokeStyle = themed(s.edge); ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (const x of [X(s.x0), X(s.x1)]) {
+          if (x < f.x || x > f.x + f.w) continue;
+          const px = Math.round(x) + 0.5;
+          ctx.moveTo(px, f.y); ctx.lineTo(px, f.y + f.h);
+        }
+        ctx.stroke();
+      }
     }
     // axes and ticks
     ctx.strokeStyle = LINE; ctx.lineWidth = 1; ctx.font = AXIS_FONT; ctx.fillStyle = MUTED;

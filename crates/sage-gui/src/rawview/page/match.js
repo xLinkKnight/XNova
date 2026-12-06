@@ -70,7 +70,9 @@ class MatchView {
     facts.innerHTML = "";
     const fact = (label, value, tip) => facts.append(el("div", { title: tip || "" }, el("span", { text: label }), el("b", { text: value })));
     fact("Run", m.file);
-    fact("Precursor (scan)", m.scan);
+    // a Thermo native id: its scan number (the whole id on hover)
+    const thermo = /\bscan=\d+/.test(m.scan);
+    fact(thermo ? "Scan" : "Precursor (scan)", thermo ? m.scan.replace(/^.*scan=/, "") : m.scan, thermo ? m.scan : "");
     fact("Charge", m.charge + "+");
     fact("RT", fmt(m.rt, 3) + " min");
     fact("m/z (exp. / calc.)", fmt(m.exp_mz, 4) + " / " + fmt(m.calc_mz, 4), "exp_mz: the precursor XNova searched; calc_mz: the match's");
@@ -85,7 +87,8 @@ class MatchView {
     if (!m.target) fact("Decoy", "yes");
     if (m.proteins) facts.append(el("div", { class: "wide" }, el("span", { text: "Proteins" }), el("b", { text: m.proteins })));
 
-    // MS1 precursor
+    // MS1 precursor (Thermo: in a scan, no 1/K0 gate)
+    $("m-ms1-head").textContent = p.ms1.gate || p.ms1.error ? "Precursor in its MS1 frame" : "Precursor in its MS1 scan";
     if (p.ms1.error) this.ms1.clear(p.ms1.error);
     else {
       const iso = p.ms1.isotopes;
@@ -95,13 +98,14 @@ class MatchView {
       this.ms1.set({
         x: [lo, hi],
         series: [
-          { kind: "sticks", x: p.ms1.mz, y: p.ms1.intensity, color: "INK", label: "parent frame" },
+          { kind: "sticks", x: p.ms1.mz, y: p.ms1.intensity, color: "INK", label: p.ms1.gate ? "parent frame" : "parent scan" },
           { x: iso.map((i) => i.mz), y: iso.map((i) => i.theory), color: "ACCENT", dots: true, dash: [3, 3], width: 1, label: "averagine (scaled)" },
         ],
         marks: [{ x: m.exp_mz, color: "ACCENT", dash: [] }, { x: m.calc_mz, color: "#16a085" }].concat(m.instrument_mz ? [{ x: m.instrument_mz, color: "#999", dash: [2, 2] }] : []),
         spans,
       });
-      $("m-ms1-note").textContent = `Frame ${p.ms1.frame} (RT ${fmt(p.ms1.rt, 3)} min), 1/K0 ${fmt(p.ms1.gate[0], 3)}–${fmt(p.ms1.gate[1], 3)}` +
+      // Thermo: a scan, and no 1/K0 gate
+      $("m-ms1-note").textContent = (p.ms1.gate ? `Frame ${p.ms1.frame} (RT ${fmt(p.ms1.rt, 3)} min), 1/K0 ${fmt(p.ms1.gate[0], 3)}–${fmt(p.ms1.gate[1], 3)}` : `Scan ${p.ms1.frame} (RT ${fmt(p.ms1.rt, 3)} min)`) +
         (p.ms1.isolation ? `; isolation ${fmt(p.ms1.isolation[0], 2)}–${fmt(p.ms1.isolation[1], 2)} shaded` : "") +
         ". Blue line: exp. m/z; green dashed: calc. m/z" + (m.instrument_mz ? "; grey: instrument m/z." : ".");
     }
@@ -114,7 +118,7 @@ class MatchView {
       const series = p.xic.series.map((y, k) => ({ x: p.xic.rt, y, color: isoColor(k), label: p.xic.labels[k], width: k ? 1 : 1.6 }));
       this.xic.set({ x: [p.xic.rt[0] ?? 0, p.xic.rt[p.xic.rt.length - 1] ?? 1], series, marks });
       const ids = p.xic.marks.filter((k) => k.kind === "id").length;
-      $("m-xic-note").textContent = `Isotopes ±${$("m-ppm").value} ppm, 1/K0 ${fmt(p.xic.gate[0], 3)}–${fmt(p.xic.gate[1], 3)}. Orange: MS2 of this precursor` +
+      $("m-xic-note").textContent = `Isotopes ±${$("m-ppm").value} ppm` + (p.xic.gate ? `, 1/K0 ${fmt(p.xic.gate[0], 3)}–${fmt(p.xic.gate[1], 3)}` : "") + ". Orange: MS2 of this precursor" +
         (ids ? `; green: ${ids} other spectra of the same match in this run` : "") + (p.xic.rt_predicted ? "; grey: predicted RT" : "") + ".";
     }
 
@@ -160,7 +164,8 @@ class MatchView {
     const tbody = el("tbody");
     for (const e of p.evidence) {
       tbody.append(el("tr", { class: e.this ? "this" : "", onclick: () => !e.this && this.opts.onEvidence(e.file, e.scan) },
-        el("td", { text: e.file }), el("td", { text: e.scan }), el("td", { text: fmt(e.rt, 3) }), el("td", { text: fmt(e.im, 4) }),
+        // a Thermo native id shows as its scan number
+        el("td", { text: e.file }), el("td", { text: String(e.scan).replace(/^.*scan=/, ""), title: e.scan }), el("td", { text: fmt(e.rt, 3) }), el("td", { text: fmt(e.im, 4) }),
         el("td", { text: e.charge }), el("td", { text: fmt(e.score, 3) }), el("td", { text: fmt(e.spectrum_q, 4) }), el("td", { text: fmt(e.q, 4) })));
     }
     ev.append(el("thead", {}, head), tbody);

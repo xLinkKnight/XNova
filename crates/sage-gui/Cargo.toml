@@ -50,6 +50,9 @@ webbrowser = "1"
 # analysis.tdf (both already built for sage-cloudpath, same versions)
 timsrust = "0.6.7"
 rusqlite = { version = "0.35", features = ["bundled"] }
+# ...and Thermo .raw runs: scan metadata and peaks, read as the search reads
+# them (Sage Plus's pure-Rust reader, already built for sage-cloudpath)
+sage-plus-raw = "0.2.0"
 rayon = "1.5"
 # ...its result tables (TSV and CSV, quoted fields), and the session token
 # that keeps other web pages out of its API

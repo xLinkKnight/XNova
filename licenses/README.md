@@ -2,7 +2,7 @@
 
 Libraries compiled into `sage.exe` and `sage-gui.exe` whose licenses ask for their text and notices to travel with the programs:
 
-* `sage-plus-raw/`: [sage-plus-raw](https://github.com/pgarrett-scripps/sage-plus-raw) 0.1.0, the Thermo RAW reader (Apache-2.0; Sage Plus's fork of [OpenTFRaw](https://github.com/Sigilweaver/OpenTFRaw), Sigilweaver Holdings LLC). `LICENSE` and `NOTICE` are copied unchanged from the crate.
+* `sage-plus-raw/`: [sage-plus-raw](https://github.com/pgarrett-scripps/sage-plus-raw) 0.2.0, the Thermo RAW reader (of the search and the raw-data viewer) (Apache-2.0; Sage Plus's fork of [OpenTFRaw](https://github.com/Sigilweaver/OpenTFRaw), Sigilweaver Holdings LLC). `LICENSE` and `NOTICE` are copied unchanged from the crate.
 
 * `mimalloc/`: [mimalloc](https://github.com/microsoft/mimalloc) 3.3.2 (MIT, Microsoft Corporation and Daan Leijen), the memory allocator of `sage.exe` (`--allocator`), built from the [libmimalloc-sys](https://crates.io/crates/libmimalloc-sys) 0.1.49 crate (MIT, Octavian Oncescu), which bundles it. `LICENSE` (mimalloc's) and `LICENSE-libmimalloc-sys` are copied unchanged.
 
