@@ -243,8 +243,20 @@ pub fn find_sage() -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: where `sage.exe` is taken to be beside this program (the user
+    /// guide's pictures use the sage.exe of an unzipped XNova, not the one
+    /// next to the test program)
+    pub static TEST_BESIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Where `sage.exe` belongs: next to this program
 pub fn sage_beside() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(beside) = TEST_BESIDE.with(|b| b.borrow().clone()) {
+        return Some(beside);
+    }
     let exe = std::env::current_exe().ok()?;
     let name = if cfg!(windows) { "sage.exe" } else { "sage" };
     Some(exe.parent()?.join(name))

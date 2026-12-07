@@ -119,6 +119,11 @@ impl Drop for Server {
 // ---------------------------------------------------------------- recent files
 
 fn recent_path() -> Option<PathBuf> {
+    // tests neither read nor add to the user's list (the user guide's
+    // pictures show none)
+    if cfg!(test) {
+        return None;
+    }
     let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("HOME"))?;
     Some(PathBuf::from(base).join("sage-gui").join("rawview.json"))
 }

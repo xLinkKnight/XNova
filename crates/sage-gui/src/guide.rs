@@ -1,0 +1,485 @@
+//! The user guide in `docs/`: its pictures (dark theme) and the table of
+//! every option on each tab, drawn from the window itself with the example
+//! data (replicate 1 of the DSSO ribosome library, PXD029252). The tables are
+//! the settings' own tooltips, so the guide says what the program says.
+//!
+//! Steps, with `SAGE_GUI_EXAMPLE` = the example folder (the FASTA, the .raw
+//! file and XNova unzipped in it) and `SAGE_GUI_GUIDE` = the `docs` folder:
+//! 1. `guide_example_config` writes `sage_search.json` there, as Run search
+//!    writes it;
+//! 2. the search runs with it (`log_end_to_end`, `SAGE_GUI_DARK=1`);
+//! 3. `guide_pictures` draws `docs/images/*.png` and puts the tables between
+//!    `<!-- options:<tab> -->` and `<!-- /options:<tab> -->` in `docs/*.md`.
+//!
+//! `cargo test --release -p sage-gui guide_ -- --ignored --test-threads 1`
+
+use super::*;
+use egui_kittest::Harness;
+use std::cell::RefCell;
+
+/// What a tab drew, in order: its section headings and settings rows
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    Heading(String),
+    Row { label: String, tip: String },
+}
+
+thread_local! {
+    /// Noted while a guide picture is drawn (see `row` and `heading`)
+    static NOTES: RefCell<Option<Vec<Item>>> = const { RefCell::new(None) };
+}
+
+pub fn note_heading(text: &str) {
+    NOTES.with(|n| {
+        if let Some(items) = n.borrow_mut().as_mut() {
+            items.push(Item::Heading(text.to_string()));
+        }
+    });
+}
+
+pub fn note_row(label: &str, tip: &str) {
+    NOTES.with(|n| {
+        if let Some(items) = n.borrow_mut().as_mut() {
+            items.push(Item::Row { label: label.to_string(), tip: tip.to_string() });
+        }
+    });
+}
+
+fn start_noting() {
+    NOTES.with(|n| *n.borrow_mut() = Some(Vec::new()));
+}
+
+fn stop_noting() -> Vec<Item> {
+    NOTES.with(|n| n.borrow_mut().take().unwrap_or_default())
+}
+
+/// Sections in order, each with its rows (label, tooltip) in order
+type Sections = Vec<(String, Vec<(String, String)>)>;
+
+/// Add what one drawing showed to `into`: new sections after the section
+/// before them, new rows after the row before them, each label once
+fn merge(into: &mut Sections, items: &[Item]) {
+    let mut section = String::new();
+    let mut previous_section: Option<String> = None;
+    let mut previous_row: Option<String> = None;
+    for item in items {
+        match item {
+            Item::Heading(h) => {
+                previous_section = Some(section.clone());
+                section = h.clone();
+                previous_row = None;
+            }
+            Item::Row { label, tip } => {
+                let at = match into.iter().position(|(s, _)| *s == section) {
+                    Some(at) => at,
+                    None => {
+                        let after = previous_section.as_ref().and_then(|p| into.iter().position(|(s, _)| s == p));
+                        let at = after.map_or(into.len(), |a| a + 1);
+                        into.insert(at, (section.clone(), Vec::new()));
+                        at
+                    }
+                };
+                let rows = &mut into[at].1;
+                if !rows.iter().any(|(l, _)| l == label) {
+                    let after = previous_row.as_ref().and_then(|p| rows.iter().position(|(l, _)| l == p));
+                    rows.insert(after.map_or(rows.len(), |a| a + 1), (label.clone(), tip.clone()));
+                }
+                previous_row = Some(label.clone());
+            }
+        }
+    }
+}
+
+/// A table cell: one line, `|` escaped
+fn cell(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines.join("<br>").replace('|', "\\|")
+}
+
+/// The tables of one tab, a heading and a table per section
+fn tables(sections: &Sections) -> String {
+    let mut out = String::new();
+    for (section, rows) in sections {
+        if rows.is_empty() {
+            continue;
+        }
+        if !section.is_empty() {
+            out.push_str(&format!("\n#### {section}\n\n"));
+        }
+        out.push_str("| Option | What it does |\n|---|---|\n");
+        for (label, tip) in rows {
+            let label = if label.trim().is_empty() { "(continued)".to_string() } else { format!("**{}**", cell(label)) };
+            out.push_str(&format!("| {label} | {} |\n", cell(tip)));
+        }
+    }
+    out
+}
+
+/// Put `tables` between the page's markers for `key`
+fn fill(page: &Path, key: &str, tables: &str) {
+    fill_between(page, &format!("<!-- options:{key} -->"), &format!("<!-- /options:{key} -->"), tables);
+}
+
+/// Put `content` between the page's `start` and `end` markers, in the
+/// page's own line ends (Git for Windows may check text files out as CRLF)
+fn fill_between(page: &Path, start: &str, end: &str, content: &str) {
+    let text = std::fs::read_to_string(page).unwrap_or_else(|e| panic!("{}: {e}", page.display()));
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let a = text.find(start).unwrap_or_else(|| panic!("{} has no {start}", page.display())) + start.len();
+    let b = a + text[a..].find(end).unwrap_or_else(|| panic!("{} has no {end}", page.display()));
+    let content = content.trim().replace("\r\n", "\n").replace('\n', newline);
+    let filled = format!("{}{newline}{content}{newline}{}", &text[..a], &text[b..]);
+    std::fs::write(page, filled).unwrap();
+}
+
+/// The guide's pages in order, with their titles in the navigation line at
+/// the top of each page
+const PAGES: [(&str, &str); 12] = [
+    ("README.md", "Guide"),
+    ("files.md", "Files"),
+    ("database.md", "Database & enzyme"),
+    ("modifications.md", "Modifications"),
+    ("spectra.md", "Tolerances & spectra"),
+    ("scoring.md", "Scoring & output"),
+    ("crosslinking.md", "Crosslinking"),
+    ("progress.md", "Progress"),
+    ("annotated-spectra.md", "Annotated spectra"),
+    ("raw-data-viewer.md", "Raw-data viewer"),
+    ("features.md", "What XNova does"),
+    ("benchmark.md", "Benchmarks"),
+];
+
+/// The navigation line of `page`: every page of the guide linked, `page`
+/// itself in bold (between `<!-- nav -->` and `<!-- /nav -->`)
+fn navigation(page: &str) -> String {
+    PAGES
+        .iter()
+        .map(|(file, title)| if *file == page { format!("**{title}**") } else { format!("[{title}]({file})") })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// The links at the end of `page`: the page before it, the guide's front
+/// page and the page after it (between `<!-- pager -->` and `<!-- /pager -->`)
+fn pager(page: &str) -> String {
+    let at = PAGES.iter().position(|(file, _)| *file == page).expect("a page of the guide");
+    let mut links = Vec::new();
+    if at > 0 {
+        let (file, title) = PAGES[at - 1];
+        links.push(format!("← [{title}]({file})"));
+    }
+    if at > 1 {
+        links.push("[Guide](README.md)".to_string());
+    }
+    if let Some((file, title)) = PAGES.get(at + 1) {
+        links.push(format!("[{title}]({file}) →"));
+    }
+    links.join(" · ")
+}
+
+/// The navigation line at the top of every page of the guide, and the
+/// previous / next links at its end
+fn fill_navigation(docs: &Path) {
+    for (file, _) in PAGES {
+        fill_between(&docs.join(file), "<!-- nav -->", "<!-- /nav -->", &navigation(file));
+        fill_between(&docs.join(file), "<!-- pager -->", "<!-- /pager -->", &pager(file));
+    }
+}
+
+/// The repository's docs folder
+fn repo_docs() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs")
+}
+
+/// Every page of the guide starts with its navigation line, with itself in
+/// bold, and ends with the links to the pages before and after it
+/// (`guide_navigation` rewrites them after a page is added)
+#[test]
+fn every_guide_page_has_its_navigation() {
+    let docs = repo_docs();
+    for (file, title) in PAGES {
+        let text = std::fs::read_to_string(docs.join(file)).unwrap_or_else(|e| panic!("docs/{file}: {e}")).replace("\r\n", "\n");
+        let block = format!("<!-- nav -->\n{}\n<!-- /nav -->", navigation(file));
+        assert!(text.starts_with(&block), "docs/{file} does not start with its navigation line");
+        assert!(navigation(file).contains(&format!("**{title}**")));
+        let end = format!("<!-- pager -->\n{}\n<!-- /pager -->", pager(file));
+        assert!(text.trim_end().ends_with(&end), "docs/{file} does not end with its previous / next links");
+    }
+    assert_eq!(pager("README.md"), "[Files](files.md) →");
+    assert_eq!(pager("files.md"), "← [Guide](README.md) · [Database & enzyme](database.md) →");
+    assert_eq!(pager("database.md"), "← [Files](files.md) · [Guide](README.md) · [Modifications](modifications.md) →");
+    assert_eq!(pager("benchmark.md"), "← [What XNova does](features.md) · [Guide](README.md)");
+    // and every page in docs/ is in the list
+    let listed: Vec<&str> = PAGES.iter().map(|(file, _)| *file).collect();
+    for entry in std::fs::read_dir(&docs).unwrap().filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(!name.ends_with(".md") || listed.contains(&name.as_str()), "docs/{name} is not in the guide's pages");
+    }
+}
+
+/// Write the navigation line at the top of every page (after adding one to
+/// `PAGES`): `cargo test -p sage-gui guide_navigation -- --ignored`
+#[test]
+#[ignore]
+fn guide_navigation() {
+    fill_navigation(&repo_docs());
+}
+
+fn example_dir() -> PathBuf {
+    PathBuf::from(std::env::var("SAGE_GUI_EXAMPLE").expect("set SAGE_GUI_EXAMPLE"))
+}
+
+/// The example search's settings, as a user would set them in the window:
+/// the defaults, with the ribosome library's FASTA and run and the paper's
+/// settings (as in the benchmark): trypsin with 3 missed cleavages, peptides
+/// of 6 to 50 residues, DSSO on lysines, 5 / 10 ppm and charges 2 to 6
+fn example_settings(dir: &Path) -> Settings {
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let json = serde_json::json!({
+        "database": {
+            "fasta": path("ribosome_171.fasta"),
+            "enzyme": { "enzymes": ["trypsin"], "missed_cleavages": 3, "min_len": 6, "max_len": 50 },
+            "static_mods": { "C": { "mass": 57.021464, "name": "UNIMOD:4" } },
+            "variable_mods": { "M": [{ "mass": 15.994915, "max_count": 2, "name": "UNIMOD:35" }] }
+        },
+        "crosslink": { "reagent": "dsso", "residues": "K", "protein_nterm": false },
+        "precursor_tol": { "ppm": [-5.0, 5.0] },
+        "fragment_tol": { "ppm": [-10.0, 10.0] },
+        "precursor_charge": [2, 6],
+        "mzml_paths": [path("20210203_QExHFX3_RSLC10_DSSO_mainlib_rep1.raw")],
+        "output_directory": path("results")
+    });
+    Settings::from_json(&json).expect("the example's settings")
+}
+
+/// The sage.exe of the XNova unzipped in the example folder
+fn example_sage(dir: &Path) -> String {
+    let unzipped = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.join("sage.exe").is_file())
+        .expect("XNova unzipped in the example folder");
+    unzipped.join("sage.exe").to_string_lossy().into_owned()
+}
+
+/// The window as the guide shows it: the example's settings, the dark theme,
+/// and nothing of this computer's saved state (saved crosslinkers and
+/// modifications, tools, limits)
+fn example_app(ctx: &egui::Context, s: &Settings, sage: &str) -> SageGui {
+    // the example's sage.exe is the one beside sage-gui, as in an unzipped XNova
+    runner::TEST_BESIDE.with(|b| *b.borrow_mut() = Some(PathBuf::from(sage)));
+    theme::install(ctx, true);
+    let mut app = SageGui::new(ctx);
+    app.s = s.clone();
+    app.dark = true;
+    theme::set_dark(ctx, true);
+    app.sage_exe = sage.to_string();
+    app.converter_exe = String::new();
+    app.convert_raw = false;
+    app.parquet = false;
+    app.telemetry = false;
+    app.threads = system::cpu_threads();
+    app.max_ram_gb = 0.0;
+    app.mimalloc = true;
+    app.verbose_log = true;
+    app.gpu_device = String::new();
+    app.log_time = Default::default();
+    app.library = library::Library::default();
+    app.library_ed = Default::default();
+    app.fit_step = FIT_STEPS;
+    app.problems = app.sage_checks();
+    app
+}
+
+/// A settings tab's whole height, drawn, with what it noted
+#[derive(Default)]
+struct Shot {
+    app: Option<SageGui>,
+    items: Vec<Item>,
+    ready: bool,
+}
+
+/// Draw `tab` with `s` as the example's window would (dark), save it as
+/// `images/<name>.png` (the tab's whole height) and return what it noted
+fn tab_picture(images: &Path, name: &str, tab: Tab, s: &Settings, sage: &str, save: bool) -> Vec<Item> {
+    let (settings, sage) = (s.clone(), sage.to_string());
+    let mut lookup = unimod::Lookup::default();
+    let mut harness = Harness::builder().with_size(egui::vec2(1000.0, 900.0)).with_pixels_per_point(1.25).build_ui_state(
+        move |ui, shot: &mut Shot| {
+            let Some(app) = shot.app.as_mut() else {
+                shot.app = Some(example_app(ui.ctx(), &settings, &sage));
+                return;
+            };
+            start_noting();
+            ui.add_space(4.0);
+            match tab {
+                Tab::Files => app.files_tab(ui),
+                Tab::Database => database_tab(ui, &mut app.s),
+                Tab::Modifications => {
+                    modifications_tab(ui, &mut app.s, &mut lookup, &mut app.library, &mut app.library_ed)
+                }
+                Tab::Spectra => spectra_tab(ui, &mut app.s),
+                Tab::Scoring => scoring_tab(ui, &mut app.s),
+                Tab::Crosslink => crosslink_tab(ui, &mut app.s, &mut app.library, &mut app.library_ed),
+                _ => unreachable!("settings tabs only"),
+            }
+            shot.items = stop_noting();
+            // the Files tab says whether sage.exe can use the GPU: wait for its answer
+            shot.ready = tab != Tab::Files || app.gpu_support.is_some();
+        },
+        Shot::default(),
+    );
+    harness.run_steps(3);
+    let t = std::time::Instant::now();
+    while !harness.state().ready && t.elapsed().as_secs() < 60 {
+        harness.step();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    harness.fit_contents();
+    harness.run_steps(2);
+    if save {
+        let path = images.join(format!("{name}.png"));
+        harness.render().expect("render").save(&path).unwrap();
+        println!("{}", path.display());
+    }
+    harness.state().items.clone()
+}
+
+/// The whole window (dark) on `tab`, `size` points, saved as `images/<name>.png`
+fn window_picture(images: &Path, name: &str, tab: Tab, size: egui::Vec2, s: &Settings, sage: &str) {
+    let (settings, sage, folder) = (s.clone(), sage.to_string(), s.output_directory.clone());
+    let mut app: Option<SageGui> = None;
+    let mut harness = Harness::builder().with_size(size).with_pixels_per_point(1.25).build_state(
+        move |ctx, ready: &mut bool| {
+            let Some(app) = app.as_mut() else {
+                let mut new = example_app(ctx, &settings, &sage);
+                new.tab = tab;
+                if tab == Tab::Viewer {
+                    new.viewer.open_and_pick(&folder);
+                }
+                app = Some(new);
+                return;
+            };
+            app.draw(ctx);
+            // the Files tab says whether sage.exe can use the GPU: wait for its answer
+            *ready = (tab != Tab::Viewer || app.viewer.pick_annotated()) && (tab != Tab::Files || app.gpu_support.is_some());
+        },
+        false,
+    );
+    harness.run_steps(3);
+    let t = std::time::Instant::now();
+    while !*harness.state() && t.elapsed().as_secs() < 90 {
+        harness.step();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    harness.run_steps(4);
+    let path = images.join(format!("{name}.png"));
+    harness.render().expect("render").save(&path).unwrap();
+    println!("{}", path.display());
+}
+
+#[test]
+fn tables_merge_what_each_drawing_showed() {
+    let row = |l: &str| Item::Row { label: l.into(), tip: format!("tip {l}") };
+    let mut sections = Sections::new();
+    merge(&mut sections, &[Item::Heading("A".into()), row("a1"), row("a3"), Item::Heading("C".into()), row("c1")]);
+    // a second drawing shows a row and a section the first did not
+    merge(&mut sections, &[Item::Heading("A".into()), row("a1"), row("a2"), row("a3"), Item::Heading("B".into()), row("b1")]);
+    let order: Vec<(String, Vec<String>)> =
+        sections.iter().map(|(s, rows)| (s.clone(), rows.iter().map(|(l, _)| l.clone()).collect())).collect();
+    assert_eq!(
+        order,
+        [
+            ("A".to_string(), vec!["a1".to_string(), "a2".to_string(), "a3".to_string()]),
+            ("B".to_string(), vec!["b1".to_string()]),
+            ("C".to_string(), vec!["c1".to_string()]),
+        ]
+    );
+    let text = tables(&sections);
+    assert!(text.contains("#### A\n\n| Option | What it does |\n|---|---|\n| **a1** | tip a1 |"), "{text}");
+    assert_eq!(cell("one | two\n  three  "), "one \\| two<br>three");
+}
+
+/// Step 1: the example search's configuration, as Run search writes it
+#[test]
+#[ignore]
+fn guide_example_config() {
+    let dir = example_dir();
+    let s = example_settings(&dir);
+    let path = dir.join("sage_search.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&s.to_json(&s.spectra)).unwrap()).unwrap();
+    println!("{}", path.display());
+}
+
+/// Step 3: the pictures and the option tables
+#[test]
+#[ignore]
+fn guide_pictures() {
+    let docs = PathBuf::from(std::env::var("SAGE_GUI_GUIDE").expect("set SAGE_GUI_GUIDE"));
+    let images = docs.join("images");
+    std::fs::create_dir_all(&images).unwrap();
+    let dir = example_dir();
+    let s = example_settings(&dir);
+    let sage = example_sage(&dir);
+
+    // the settings tabs: a picture of the example's, and every option shown
+    // with other settings too (a linear search with TMT and LFQ, a
+    // non-cleavable multivalent crosslinker, two databases)
+    let mut linear = s.clone();
+    linear.crosslink.enabled = false;
+    linear.tmt = Tmt::Tmt16;
+    linear.lfq = true;
+    let mut other = s.clone();
+    other.crosslink.reagent = Reagent::Bs3;
+    other.crosslink.multivalent = true;
+    other.crosslink.valency = 3;
+    other.database_1 = dir.join("complex1.fasta").to_string_lossy().into_owned();
+    other.database_2 = dir.join("complex2.fasta").to_string_lossy().into_owned();
+    let pages = [
+        (Tab::Files, "files"),
+        (Tab::Database, "database"),
+        (Tab::Modifications, "modifications"),
+        (Tab::Spectra, "spectra"),
+        (Tab::Scoring, "scoring"),
+        (Tab::Crosslink, "crosslinking"),
+    ];
+    for (tab, key) in pages {
+        let mut sections = Sections::new();
+        merge(&mut sections, &tab_picture(&images, &format!("tab-{key}"), tab, &s, &sage, true));
+        for variant in [&linear, &other] {
+            merge(&mut sections, &tab_picture(&images, "", tab, variant, &sage, false));
+        }
+        fill(&docs.join(format!("{key}.md")), key, &tables(&sections));
+    }
+
+    // the whole window, and the example's results on the Annotated spectra tab
+    window_picture(&images, "window", Tab::Files, egui::vec2(1100.0, 760.0), &s, &sage);
+    window_picture(&images, "tab-annotated-spectra", Tab::Viewer, egui::vec2(1300.0, 900.0), &s, &sage);
+    fill_navigation(&docs);
+}
+
+/// Step 4: the raw-data viewer on the example's results, served for a
+/// browser to take its pictures. Prints the address of the run with its
+/// identifications (`RAWVIEW_RUN`) and of the crosslink the Annotated spectra
+/// picture shows (`RAWVIEW_MATCH`), both dark, then serves for
+/// `SAGE_GUI_SERVE_SECONDS` (300 by default)
+#[test]
+#[ignore]
+fn guide_rawview_server() {
+    let folder = example_settings(&example_dir()).output_directory;
+    let mut viewer = viewer::Viewer::default();
+    viewer.open_and_pick(&folder);
+    let (file, scan, crosslinks, _) = viewer.picked().expect("a crosslink to show");
+    let server = rawview::server::Server::start().unwrap();
+    let id = server.open_results(Path::new(&folder)).unwrap();
+    let run = [("theme", "dark".to_string()), ("results", id.to_string())];
+    println!("RAWVIEW_RUN {}", server.url(&run));
+    let (table, row) = server.find_row(id, &file, &scan, crosslinks).expect("the match in a result table");
+    let mut at_match = run.to_vec();
+    at_match.push(("table", table));
+    at_match.push(("row", row.to_string()));
+    println!("RAWVIEW_MATCH {}", server.url(&at_match));
+    let seconds = std::env::var("SAGE_GUI_SERVE_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
+    std::thread::sleep(std::time::Duration::from_secs(seconds));
+}

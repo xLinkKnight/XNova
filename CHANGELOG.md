@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **User guide** (`docs/`): a page for each tab of sage-gui (Files, Database & enzyme, Modifications, Tolerances & spectra, Scoring & output, Crosslinking, Progress, Annotated spectra) and for the raw-data viewer, each with a picture of it (dark theme) and, for the settings tabs, a table of every option with the tooltip the app shows for it. The pictures show one example search of public data (replicate 1 of the DSSO ribosome library of PXD029252, with the paper's settings), also in xiVIEW; the raw-data viewer is also shown on a timsTOF run (five proteins crosslinked with PhoX, PXD018189), with its m/z x 1/K0 map and a match's mobilogram.
+  - **Navigation:** every page starts with a line linking every page of the guide, with its own in bold, and ends with links to the pages before and after it; pictures are centered, as wide as the page, and a click opens the picture itself at full size.
+  - The pictures and the option tables are made by sage-gui's own tests (`guide.rs`): `guide_example_config` writes the example's configuration, `log_end_to_end` runs it, `guide_pictures` draws the tabs and fills the tables between `<!-- options:<tab> -->` markers (the tables are each settings row's tooltip, recorded while the tab is drawn) and the navigation lines, and `guide_rawview_server` serves the raw-data viewer for a browser's pictures. `every_guide_page_has_its_navigation` checks the navigation lines.
+  - Tests no longer read or add to the raw-data viewer's list of recent runs and results (`%APPDATA%\sage-gui\rawview.json`).
+
+### Changed
+- **The README is shorter** (426 lines to 138): the window, how to start, the guide's pages, a list of what XNova does and a summary of the benchmark. Its long sections moved unchanged into the guide: `docs/features.md` (the introduction, every feature, and the features from Sage) and `docs/benchmark.md` (the true-FDR benchmark and the head-to-head with Sage and Sage Plus).
+
 ## [v2.5.1] - 2026-12-06
 
 ### Added

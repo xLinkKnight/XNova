@@ -5,6 +5,8 @@
 
 mod clock;
 mod display;
+#[cfg(test)]
+mod guide;
 mod library;
 mod logview;
 mod progress;
@@ -1416,6 +1418,9 @@ fn add_line(lines: &mut String, path: &str) {
 }
 
 fn row(ui: &mut Ui, label: &str, tip: &str, add: impl FnOnce(&mut Ui) -> Response) {
+    // the user guide's option tables are these rows' tooltips (guide.rs)
+    #[cfg(test)]
+    guide::note_row(label, tip);
     let muted = theme::muted(ui);
     ui.label(RichText::new(label).color(muted)).on_hover_text(tip);
     ui.horizontal(|ui| add(ui).on_hover_text(tip));
@@ -1431,6 +1436,8 @@ fn grid(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 fn heading(ui: &mut Ui, text: &str) {
+    #[cfg(test)]
+    guide::note_heading(text);
     theme::section(ui, text);
 }
 
