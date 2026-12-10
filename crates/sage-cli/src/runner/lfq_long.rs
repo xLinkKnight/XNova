@@ -76,6 +76,10 @@ impl Runner {
             let proteins = self.database[ix].proteins(&self.database.decoy_tag, self.database.generate_decoys);
             for (file, filename) in filenames.iter().enumerate() {
                 let Some(run) = peak.files.get(file) else { continue };
+                // per-run peak detection: a run without a peak of the precursor
+                if run.apex_rt.is_nan() {
+                    continue;
+                }
                 let alignment = &alignments[file];
                 let own = |aligned: f32| alignment.inverse(aligned);
                 let ms2 = confirmed.contains(&(ix, charge_id, file));

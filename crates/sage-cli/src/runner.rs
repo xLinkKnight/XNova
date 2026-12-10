@@ -33,7 +33,10 @@ mod crosslink_mzid;
 mod crosslink_report;
 mod crosslink_runner;
 mod entrapment;
+mod crosslink_lfq_tables;
+mod lfq_features;
 mod lfq_long;
+mod lfq_tables;
 mod qc;
 mod library;
 mod sites;
@@ -71,6 +74,9 @@ pub struct Runner {
     /// Crosslink searches with `skip_linear_spectra`: the spectra the linear
     /// search explained (file id -> spectrum ids), left out of the crosslink search
     linear_spectra: Option<crosslink_runner::Explained>,
+    /// Label-free quantification with each run's own peaks: each run's
+    /// normalization factor from the linear peptides, for the crosslinks
+    linear_lfq_factors: Option<Vec<f64>>,
     /// Crosslink searches with `precursors` `file`: the precursors other
     /// programs list for each MS2 scan, searched after the instrument's
     precursor_lists: Option<sage_core::precursor_list::PrecursorLists>,
@@ -406,6 +412,7 @@ impl Runner {
                         library: None,
                         linear_proteins: None,
                         linear_spectra: None,
+                        linear_lfq_factors: None,
                         precursor_lists: None,
                         annotator_files: Default::default(),
                     };
@@ -433,6 +440,7 @@ impl Runner {
             library: None,
             linear_proteins: None,
             linear_spectra: None,
+            linear_lfq_factors: None,
             precursor_lists,
             annotator_files: Default::default(),
         })
@@ -1381,31 +1389,38 @@ impl Runner {
             })
             .collect::<Vec<_>>();
 
-        let areas = alignments.as_ref().and_then(|alignments| {
-            if self.parameters.quant.lfq {
-                log::trace!("performing LFQ");
-                let mut areas = sage_core::lfq::build_feature_map(
-                    self.parameters.quant.lfq_settings,
-                    self.parameters.precursor_charge,
-                    &outputs.features,
-                )
-                .quantify(&self.database, &outputs.ms1, alignments);
+        let areas = match (&alignments, self.parameters.quant.lfq) {
+            (Some(alignments), true) => match self.parameters.quant.lfq_settings.peak_detection {
+                sage_core::ms1quant::PeakDetection::Xnova25 => {
+                    log::trace!("performing LFQ");
+                    let mut areas = sage_core::lfq::build_feature_map(
+                        self.parameters.quant.lfq_settings,
+                        self.parameters.precursor_charge,
+                        &outputs.features,
+                    )
+                    .quantify(&self.database, &outputs.ms1, alignments);
 
-                let q_precursor = sage_core::fdr::picked_precursor(&mut areas);
+                    let q_precursor = sage_core::fdr::picked_precursor(&mut areas);
 
-                log::info!("discovered {} target MS1 peaks at 5% FDR", q_precursor);
-                if self.parameters.quant.lfq_settings.long_form {
-                    let rows = sage_core::fdr::picked_precursor_rows(&mut areas);
-                    log::info!(
-                        "- {} precursor-run extractions at 1% row-level q (lfq_long.tsv; a diagnostic, not a match-between-runs FDR)",
-                        rows
-                    );
+                    log::info!("discovered {} target MS1 peaks at 5% FDR", q_precursor);
+                    if self.parameters.quant.lfq_settings.long_form {
+                        let rows = sage_core::fdr::picked_precursor_rows(&mut areas);
+                        log::info!(
+                            "- {} precursor-run extractions at 1% row-level q (lfq_long.tsv; a diagnostic, not a match-between-runs FDR)",
+                            rows
+                        );
+                    }
+                    Some(areas)
                 }
-                Some(areas)
-            } else {
-                None
-            }
-        });
+                sage_core::ms1quant::PeakDetection::Features => {
+                    let (areas, tables, factors) = self.quantify_ms1_linear(&outputs.features, &outputs.ms1, alignments, &filenames)?;
+                    self.parameters.output_paths.extend(tables);
+                    self.linear_lfq_factors = Some(factors);
+                    Some(areas)
+                }
+            },
+            _ => None,
+        };
 
         log::info!(
             "discovered {} target peptide-spectrum matches at 1% FDR",

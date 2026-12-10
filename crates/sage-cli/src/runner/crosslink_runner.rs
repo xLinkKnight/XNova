@@ -986,7 +986,54 @@ impl Runner {
             info!("isobaric reporter ions found for {} of {} crosslink-spectrum matches", quantified, matches.len());
         }
 
-        if lfq {
+        if lfq && self.parameters.quant.lfq_settings.peak_detection == sage_core::ms1quant::PeakDetection::Features {
+            let part = parts.start("crosslink LFQ (each run's own peaks), crosslinks.lfq.tsv", 0, "", false);
+            let result = sage_core::crosslink_quant::quantify_features(
+                &matches,
+                &settings,
+                &self.parameters.quant.lfq_settings,
+                &self.database,
+                &ms1_spectra,
+                self.parameters.mzml_paths.len(),
+                self.linear_lfq_factors.as_deref(),
+            );
+            let s = &result.summary;
+            info!(
+                "crosslink label-free quantification: {} species ions, {} of {} identifications with a peak{}{}",
+                s.ions,
+                s.ms2_peaks,
+                s.identifications,
+                s.mbr.as_ref().map_or(String::new(), |m| format!(
+                    "; {} transfers at {}% ion FDR ({} with a peak of {} looked for)",
+                    m.accepted,
+                    self.parameters.quant.lfq_settings.mbr.ion_fdr * 100.0,
+                    m.found,
+                    m.tried
+                )),
+                if self.linear_lfq_factors.is_some() { "; normalized with the linear peptides" } else { "" }
+            );
+            let path = self.write_crosslink_lfq(&matches, &result.lfq, &filenames)?;
+            self.parameters.output_paths.push(path);
+            let ctx = ExportContext {
+                db: &self.database,
+                settings: &settings,
+                files: &files,
+                proteins: &proteins,
+                fasta_name: &fasta_name,
+                fragment_tol: self.parameters.fragment_tol,
+                ion_kinds: &self.database.ion_kinds,
+                static_mods: &static_mods,
+                variable_mods: &variable_mods,
+                precursor_tol: self.parameters.precursor_tol,
+                version: &version,
+                progress: Default::default(),
+                starts: Default::default(),
+                ion_mobility: matches.iter().any(|m| m.ims > 0.0),
+            };
+            let tables = self.write_crosslink_lfq_pairs(&ctx, &matches, &result, &filenames)?;
+            self.parameters.output_paths.extend(tables);
+            part.done();
+        } else if lfq {
             let part = parts.start("crosslink LFQ, crosslinks.lfq.tsv", 0, "", false);
             let areas = quantify_lfq(
                 &matches,

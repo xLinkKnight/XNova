@@ -1,0 +1,353 @@
+//! Label-free MS1 quantification at IonQuant's level (Yu et al., Mol Cell
+//! Proteomics 2020 and 2021), reimplemented from the papers (IonQuant's own
+//! code is not used):
+//!
+//! * each run's peak of every identified ion, around its MS2 identification
+//!   ([`trace::detect`]: min scans, min isotopes, apex or area);
+//! * match-between-runs with a controlled FDR ([`mbr`]): donor runs ranked
+//!   by how well they agree with the acceptor, a local alignment around each
+//!   transferred ion, an m/z-shifted decoy for every transfer, an LDA score
+//!   trained on the acceptor's own identifications and a mixture model that
+//!   gives each transfer a probability;
+//! * normalization across runs ([`normalize`]).
+//!
+//! Inputs are generic: an [`Analyte`] is anything with a mass and an isotope
+//! envelope (a peptide, or a crosslinked species), and [`Identification`]s
+//! place it in runs. [`linear`] builds them from a linear search.
+//!
+//! Selected with `lfq_settings.peak_detection: "features"` (the default);
+//! `"xnova25"` keeps XNova 2.5's tracing ([`crate::lfq`]).
+
+pub mod linear;
+pub mod mbr;
+pub mod normalize;
+pub mod proteins;
+pub mod trace;
+
+use crate::lfq::LfqSettings;
+use crate::ml::retention_alignment::Alignment;
+use crate::spectrum::ProcessedSpectrum;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use trace::{detect, Detected, Ms1Index, Query, ISOTOPES};
+
+/// How MS1 peaks are found (`lfq_settings.peak_detection`)
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeakDetection {
+    /// Each run's own peak around its identifications, then
+    /// match-between-runs with a controlled FDR (IonQuant's approach)
+    #[default]
+    #[serde(rename = "features")]
+    Features,
+    /// XNova 2.5 and Sage: every identified precursor traced in every run
+    /// over one shared peak
+    #[serde(rename = "xnova25")]
+    Xnova25,
+}
+
+/// How an ion's intensity is taken from its peak (`lfq_settings.intensity_mode`)
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntensityMode {
+    /// The summed isotopes at the apex
+    Apex,
+    /// The summed isotopes integrated over the peak
+    Area,
+    /// Area when the runs sample their peaks well (a median of 6 or more MS1
+    /// scans above half height), apex otherwise: chosen once for all runs
+    #[default]
+    Auto,
+}
+
+/// Match-between-runs (`lfq_settings.mbr`), IonQuant's settings and defaults
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MbrSettings {
+    pub enabled: bool,
+    /// Ion-level FDR of the transfers
+    pub ion_fdr: f32,
+    /// Peptide- and protein-level FDR of the transfers (1: not filtered)
+    pub peptide_fdr: f32,
+    pub protein_fdr: f32,
+    /// Window (minutes) of the shared ions that align a transfer locally
+    pub rt_tolerance: f32,
+    /// Window (1/K0) of the shared ions that place a transfer in ion mobility
+    pub mobility_tolerance: f32,
+    /// Donor runs per acceptor run
+    pub top_runs: usize,
+    /// Minimum agreement between a donor and the acceptor
+    pub min_correlation: f32,
+}
+
+impl Default for MbrSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ion_fdr: 0.01,
+            peptide_fdr: 1.0,
+            protein_fdr: 1.0,
+            rt_tolerance: 1.0,
+            mobility_tolerance: 0.05,
+            top_runs: 10,
+            min_correlation: 0.0,
+        }
+    }
+}
+
+/// Which peptides count for a protein (`lfq_settings.proteins.uniqueness`)
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Uniqueness {
+    /// Unique peptides, and each shared peptide for the protein group with
+    /// the most peptides
+    #[default]
+    UniqueRazor,
+    Unique,
+    All,
+}
+
+/// Protein intensities (`lfq_settings.proteins`), IonQuant's settings and defaults
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProteinQuantSettings {
+    pub maxlfq: bool,
+    /// Ions two samples must share for a MaxLFQ ratio: 2 by default, as in
+    /// IonQuant's paper and MaxQuant (FragPipe's workflows use 1); on
+    /// PXD014415 it kept 15 instead of 156 of 480 yeast proteins out of the
+    /// human-only samples
+    pub min_ions: usize,
+    /// Ions summed per protein for its intensity (0: all)
+    pub top_n: usize,
+    /// Share of samples an ion must be found in to count for its protein's intensity
+    pub min_freq: f32,
+    /// Experiments an ion must be found in to count for its protein's intensity
+    pub min_experiments: usize,
+    pub uniqueness: Uniqueness,
+    /// Intensity over protein length (experimental)
+    pub ibaq: bool,
+}
+
+impl Default for ProteinQuantSettings {
+    fn default() -> Self {
+        Self { maxlfq: true, min_ions: 2, top_n: 0, min_freq: 0.0, min_experiments: 1, uniqueness: Uniqueness::UniqueRazor, ibaq: false }
+    }
+}
+
+/// Something quantified in MS1: a peptide with its modifications, or a
+/// crosslinked species
+#[derive(Clone, Debug)]
+pub struct Analyte {
+    /// Neutral monoisotopic mass
+    pub mass: f32,
+    /// Theoretical relative abundances of the first isotopes
+    pub envelope: [f32; ISOTOPES],
+    /// Groups for the peptide- and protein-level FDR of transfers
+    pub peptide_group: u32,
+    pub protein_group: u32,
+}
+
+/// An identification of an analyte at one charge in one run (the best of
+/// its PSMs there)
+#[derive(Clone, Copy, Debug)]
+pub struct Identification {
+    pub analyte: usize,
+    pub charge: u8,
+    pub file_id: usize,
+    /// Time of the MS2 scan, minutes
+    pub rt: f32,
+    /// 1/K0 of the precursor, 0 without ion mobility
+    pub mobility: f32,
+}
+
+/// Where a run's intensity of an ion comes from
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// The run identified the ion by MS2
+    Ms2,
+    /// Matched between runs
+    Mbr,
+}
+
+/// An ion's peak in one run
+#[derive(Clone, Debug)]
+pub struct RunFeature {
+    pub origin: Origin,
+    /// The chosen intensity (apex or area), before normalization
+    pub intensity: f64,
+    /// After normalization across runs (`intensity` without it)
+    pub normalized: f64,
+    pub peak: Detected,
+    /// Probability that a transfer is right, 1 for an MS2 identification
+    pub probability: f32,
+    /// Ion-level FDR of a transfer, 0 for an MS2 identification
+    pub q: f32,
+}
+
+/// An analyte at one charge, in every run
+#[derive(Clone, Debug)]
+pub struct Ion {
+    pub analyte: usize,
+    pub charge: u8,
+    pub runs: Vec<Option<RunFeature>>,
+    /// The runs that identified it by MS2 (with a peak or not)
+    pub identified: Vec<bool>,
+}
+
+/// What [`quantify`] found
+#[derive(Clone, Debug, Default)]
+pub struct Summary {
+    /// Ions with an MS2 identification in at least one run
+    pub ions: usize,
+    /// MS2 identifications and how many had a peak
+    pub identifications: usize,
+    pub ms2_peaks: usize,
+    /// Intensity taken as area (or apex)
+    pub area: bool,
+    pub mbr: Option<mbr::MbrSummary>,
+    /// The run the others were normalized to
+    pub reference_run: Option<usize>,
+}
+
+pub struct Quantified {
+    pub ions: Vec<Ion>,
+    pub summary: Summary,
+}
+
+/// Quantify every identified ion in every run: its own peak where it was
+/// identified, a transfer where it was not (with MBR), then normalize
+pub fn quantify(
+    analytes: &[Analyte],
+    ids: &[Identification],
+    ms1: &[ProcessedSpectrum],
+    n_files: usize,
+    alignments: &[Alignment],
+    settings: &LfqSettings,
+) -> Quantified {
+    let index = Ms1Index::new(ms1, n_files);
+
+    // ions, and their identifications per run
+    let mut slot: HashMap<(usize, u8), usize> = HashMap::new();
+    let mut ions: Vec<Ion> = Vec::new();
+    let mut found: Vec<(usize, Identification)> = Vec::new();
+    for id in ids {
+        let i = *slot.entry((id.analyte, id.charge)).or_insert_with(|| {
+            ions.push(Ion { analyte: id.analyte, charge: id.charge, runs: vec![None; n_files], identified: vec![false; n_files] });
+            ions.len() - 1
+        });
+        if id.file_id < n_files && !ions[i].identified[id.file_id] {
+            ions[i].identified[id.file_id] = true;
+            found.push((i, *id));
+        }
+    }
+
+    // each identification's own peak
+    let peaks: Vec<(usize, usize, Detected)> = found
+        .par_iter()
+        .filter_map(|&(ion, id)| {
+            let analyte = &analytes[id.analyte];
+            let mobility = (index.has_mobility(id.file_id) && id.mobility > 0.0)
+                .then(|| (id.mobility - settings.mobility_tolerance, id.mobility + settings.mobility_tolerance));
+            let q = Query {
+                file: id.file_id,
+                mass: analyte.mass,
+                charge: id.charge,
+                envelope: analyte.envelope,
+                apex_lo: id.rt - settings.rt_tolerance,
+                apex_hi: id.rt + settings.rt_tolerance,
+                margin: 1.0,
+                mobility,
+            };
+            detect(&index, &q, settings.ppm_tolerance, settings.min_scans, settings.min_isotopes).map(|d| (ion, id.file_id, d))
+        })
+        .collect();
+
+    let area = match settings.intensity_mode {
+        IntensityMode::Apex => false,
+        IntensityMode::Area => true,
+        IntensityMode::Auto => {
+            let mut sampled: Vec<usize> = peaks.iter().map(|(_, _, d)| d.scans_above_half).collect();
+            let mid = sampled.len() / 2;
+            !sampled.is_empty() && *sampled.select_nth_unstable(mid).1 >= 6
+        }
+    };
+    let pick = |d: &Detected| if area { d.area } else { d.apex };
+
+    let ms2_peaks = peaks.len();
+    for (ion, file, d) in peaks {
+        let intensity = pick(&d);
+        ions[ion].runs[file] = Some(RunFeature { origin: Origin::Ms2, intensity, normalized: intensity, peak: d, probability: 1.0, q: 0.0 });
+    }
+
+    let mbr = (settings.mbr.enabled && n_files > 1)
+        .then(|| mbr::transfer(&index, analytes, &mut ions, n_files, alignments, settings, area));
+
+    let reference_run = if settings.normalize { normalize::normalize(&mut ions, n_files) } else { None };
+
+    let summary = Summary {
+        ions: ions.len(),
+        identifications: found.len(),
+        ms2_peaks,
+        area,
+        mbr,
+        reference_run,
+    };
+    Quantified { ions, summary }
+}
+
+/// Each run's normalization factor: the median of its ions' normalized over
+/// raw intensities (1 without ions), to normalize analytes quantified apart
+/// (the crosslinks of the same runs) the way these were
+pub fn run_factors(quantified: &Quantified, n_files: usize) -> Vec<f64> {
+    (0..n_files)
+        .map(|run| {
+            let mut ratios: Vec<f64> = quantified
+                .ions
+                .iter()
+                .filter_map(|ion| ion.runs[run].as_ref())
+                .filter(|f| f.intensity > 0.0)
+                .map(|f| f.normalized / f.intensity)
+                .collect();
+            if ratios.is_empty() {
+                return 1.0;
+            }
+            let mid = ratios.len() / 2;
+            *ratios.select_nth_unstable_by(mid, f64::total_cmp).1
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trace::tests::run;
+    use super::*;
+
+    const ENVELOPE: [f32; ISOTOPES] = [1.0, 0.6, 0.25];
+
+    fn settings() -> LfqSettings {
+        LfqSettings { ppm_tolerance: 10.0, ..Default::default() }
+    }
+
+    #[test]
+    fn identified_ions_get_their_own_peaks() {
+        let mut spectra = run(0, 1500.0, 2, 4.0, 1e6, ENVELOPE);
+        spectra.extend(run(1, 1500.0, 2, 4.2, 2e6, ENVELOPE));
+        let analytes = [Analyte { mass: 1500.0, envelope: ENVELOPE, peptide_group: 0, protein_group: 0 }];
+        let ids = [
+            Identification { analyte: 0, charge: 2, file_id: 0, rt: 4.05, mobility: 0.0 },
+            Identification { analyte: 0, charge: 2, file_id: 1, rt: 4.1, mobility: 0.0 },
+        ];
+        let alignments = [Alignment::identity(0, 10.0), Alignment::identity(1, 10.0)];
+        let mut s = settings();
+        s.normalize = false;
+        let q = quantify(&analytes, &ids, &spectra, 2, &alignments, &s);
+        assert_eq!(q.ions.len(), 1);
+        let runs = &q.ions[0].runs;
+        let (a, b) = (runs[0].as_ref().unwrap(), runs[1].as_ref().unwrap());
+        assert_eq!((a.origin, b.origin), (Origin::Ms2, Origin::Ms2));
+        // twice the height, twice the intensity (area, as the peaks are well sampled)
+        assert!(q.summary.area);
+        assert!((b.intensity / a.intensity - 2.0).abs() < 0.02, "{} {}", a.intensity, b.intensity);
+        assert!((b.peak.apex_rt - 4.2).abs() < 0.021);
+    }
+}

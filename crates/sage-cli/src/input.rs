@@ -143,6 +143,23 @@ pub struct LfqOptions {
     pub peptide_q_value: Option<f32>,
     /// Write `lfq_long.tsv`, one row per precursor and run (default true)
     pub long_form: Option<bool>,
+    /// `"features"` (default): each run's own peaks and match-between-runs;
+    /// `"xnova25"`: XNova 2.5's tracing
+    pub peak_detection: Option<sage_core::ms1quant::PeakDetection>,
+    pub rt_tolerance: Option<f32>,
+    pub mobility_tolerance: Option<f32>,
+    pub min_scans: Option<usize>,
+    pub min_isotopes: Option<usize>,
+    pub intensity_mode: Option<sage_core::ms1quant::IntensityMode>,
+    pub mbr: Option<sage_core::ms1quant::MbrSettings>,
+    pub normalize: Option<bool>,
+    pub proteins: Option<sage_core::ms1quant::ProteinQuantSettings>,
+    pub min_site_probability: Option<f32>,
+    pub fragpipe_tables: Option<bool>,
+    pub msstats: Option<bool>,
+    /// Modifications left out of peptide and protein intensities:
+    /// IonQuant's `<residues><mass>;...` (`M15.9949;STY79.96633`)
+    pub exclude_mods: Option<String>,
 }
 
 impl From<LfqOptions> for LfqSettings {
@@ -163,6 +180,18 @@ impl From<LfqOptions> for LfqSettings {
             // set from the top-level `retention_time_alignment`
             alignment: default.alignment,
             long_form: value.long_form.unwrap_or(default.long_form),
+            peak_detection: value.peak_detection.unwrap_or(default.peak_detection),
+            rt_tolerance: value.rt_tolerance.unwrap_or(default.rt_tolerance).abs(),
+            mobility_tolerance: value.mobility_tolerance.unwrap_or(default.mobility_tolerance).abs(),
+            min_scans: value.min_scans.unwrap_or(default.min_scans).max(1),
+            min_isotopes: value.min_isotopes.unwrap_or(default.min_isotopes).clamp(1, 3),
+            intensity_mode: value.intensity_mode.unwrap_or(default.intensity_mode),
+            mbr: value.mbr.unwrap_or(default.mbr),
+            normalize: value.normalize.unwrap_or(default.normalize),
+            proteins: value.proteins.unwrap_or(default.proteins),
+            min_site_probability: value.min_site_probability.unwrap_or(default.min_site_probability),
+            fragpipe_tables: value.fragpipe_tables.unwrap_or(default.fragpipe_tables),
+            msstats: value.msstats.unwrap_or(default.msstats),
         };
         if settings.ppm_tolerance > 20.0 {
             log::warn!("lfq_settings.ppm_tolerance is higher than expected");
@@ -227,6 +256,8 @@ pub struct QuantOptions {
     pub lfq: Option<bool>,
     #[serde(rename = "lfq_settings")]
     pub lfq_options: Option<LfqOptions>,
+    /// The experiment design: each run's experiment and replicate
+    pub experiments: Option<Vec<sage_core::ms1quant::proteins::RunDesign>>,
 }
 
 #[derive(Serialize, Default, Clone)]
@@ -235,16 +266,25 @@ pub struct QuantSettings {
     pub tmt_settings: TmtSettings,
     pub lfq: bool,
     pub lfq_settings: LfqSettings,
+    /// Modifications left out of peptide and protein intensities (`lfq_settings.exclude_mods`)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub exclude_mods: String,
+    /// Each run's experiment and replicate (runs not listed: their own experiment)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub experiments: Vec<sage_core::ms1quant::proteins::RunDesign>,
 }
 
 impl From<QuantOptions> for QuantSettings {
     fn from(value: QuantOptions) -> Self {
+        let exclude_mods = value.lfq_options.as_ref().and_then(|o| o.exclude_mods.clone()).unwrap_or_default();
         Self {
             tmt: value.tmt,
             tmt_settings: value.tmt_options.map(Into::into).unwrap_or_default(),
 
             lfq: value.lfq.unwrap_or(false),
             lfq_settings: value.lfq_options.map(Into::into).unwrap_or_default(),
+            exclude_mods,
+            experiments: value.experiments.unwrap_or_default(),
         }
     }
 }

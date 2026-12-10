@@ -45,6 +45,150 @@ pub struct CrosslinkLfq {
     pub areas: Vec<f64>,
 }
 
+/// [`quantify_features`]'s result
+pub struct FeatureLfq {
+    /// One entry per species (charges combined) or per species and charge,
+    /// as [`quantify_lfq`] returns them (targets only): intensities before
+    /// normalization, the peak's q-value the species' crosslink q-value
+    pub lfq: Vec<CrosslinkLfq>,
+    /// Each entry's normalized intensity per run
+    pub normalized: Vec<Vec<f64>>,
+    /// Each entry's ions, as rows of normalized intensities per run (for MaxLFQ)
+    pub ions: Vec<Vec<Vec<f64>>>,
+    pub summary: crate::ms1quant::Summary,
+}
+
+/// Label-free quantification of crosslinked species with each run's own
+/// peaks and match-between-runs ([`crate::ms1quant`], `peak_detection:
+/// "features"`): each species (a peptide pair or loop-link; both peptides
+/// plus the linker) is an analyte and its best match per charge and run an
+/// identification. Normalized by `run_factors` (each run's factor from the
+/// linear peptides of the same runs) when given, otherwise on the species.
+#[allow(clippy::too_many_arguments)]
+pub fn quantify_features(
+    matches: &[CrosslinkMatch],
+    settings: &CrosslinkSettings,
+    lfq: &LfqSettings,
+    db: &IndexedDatabase,
+    ms1: &[ProcessedSpectrum],
+    n_files: usize,
+    run_factors: Option<&[f64]>,
+) -> FeatureLfq {
+    use crate::ms1quant::{Analyte, Identification};
+    let empty = FeatureLfq { lfq: Vec::new(), normalized: Vec::new(), ions: Vec::new(), summary: Default::default() };
+    let mut order = (0..matches.len())
+        .filter(|&i| {
+            let m = &matches[i];
+            m.kind != LinkKind::Multi && m.class == PairClass::TT && m.crosslink_q <= lfq.peptide_q_value
+        })
+        .collect::<Vec<_>>();
+    order.sort_by(|&a, &b| matches[b].hyperscore.total_cmp(&matches[a].hyperscore));
+    let mut index: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut species: Vec<Vec<usize>> = Vec::new();
+    for i in order {
+        let slot = *index.entry(species_key(&matches[i])).or_insert_with(|| {
+            species.push(Vec::new());
+            species.len() - 1
+        });
+        species[slot].push(i);
+    }
+    if species.is_empty() || ms1.is_empty() {
+        return empty;
+    }
+    let alignments = align_runs(matches, &species, ms1, n_files, lfq.alignment);
+    let (linker_c, linker_s) = settings.linker_composition();
+    let analytes: Vec<Analyte> = species
+        .iter()
+        .enumerate()
+        .map(|(s, csms)| {
+            let m = &matches[csms[0]];
+            let partner = match (m.kind, m.beta) {
+                (LinkKind::Inter, Some(b)) => &db[b].sequence[..],
+                _ => &[],
+            };
+            let c = db[m.alpha].sequence.iter().chain(partner).map(|r| composition(*r)).sum::<Composition>();
+            Analyte {
+                mass: m.calcmass,
+                envelope: crate::isotopes::peptide_isotopes(c.carbon + linker_c, c.sulfur + linker_s),
+                peptide_group: s as u32,
+                protein_group: s as u32,
+            }
+        })
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = Vec::new();
+    for (s, csms) in species.iter().enumerate() {
+        for &i in csms {
+            let m = &matches[i];
+            if seen.insert((s, m.charge, m.file_id)) {
+                ids.push(Identification { analyte: s, charge: m.charge, file_id: m.file_id, rt: m.rt, mobility: m.ims });
+            }
+        }
+    }
+    let mut engine = *lfq;
+    if run_factors.is_some() {
+        engine.normalize = false;
+    }
+    let quantified = crate::ms1quant::quantify(&analytes, &ids, ms1, n_files, &alignments, &engine);
+    let factor = |run: usize| run_factors.and_then(|f| f.get(run).copied()).unwrap_or(1.0);
+
+    // entries: per species, or per species and charge
+    let mut slot: HashMap<(usize, Option<u8>), usize> = HashMap::new();
+    let mut out = FeatureLfq { summary: quantified.summary.clone(), ..empty };
+    let mut best: Vec<Vec<f64>> = Vec::new();
+    for ion in &quantified.ions {
+        let key = (ion.analyte, if lfq.combine_charge_states { None } else { Some(ion.charge) });
+        let e = *slot.entry(key).or_insert_with(|| {
+            let m = &matches[species[ion.analyte][0]];
+            out.lfq.push(CrosslinkLfq {
+                csm: species[ion.analyte][0],
+                charge: key.1,
+                decoy: false,
+                peak: Peak { rt: 0, spectral_angle: 0.0, score: 0.0, q_value: m.crosslink_q, files: vec![Default::default(); n_files] },
+                areas: vec![0.0; n_files],
+            });
+            out.normalized.push(vec![0.0; n_files]);
+            out.ions.push(Vec::new());
+            best.push(vec![f64::NEG_INFINITY; n_files]);
+            out.lfq.len() - 1
+        });
+        let mut row = vec![0.0; n_files];
+        for (run, f) in ion.runs.iter().enumerate() {
+            let Some(f) = f else { continue };
+            let normalized = if run_factors.is_some() { f.intensity * factor(run) } else { f.normalized };
+            row[run] = normalized;
+            out.lfq[e].areas[run] += f.intensity;
+            out.normalized[e][run] += normalized;
+            if f.intensity > best[e][run] {
+                best[e][run] = f.intensity;
+                let aligned = |t: f32| alignments.get(run).map_or(t, |a| a.transform(t));
+                let p = &f.peak;
+                out.lfq[e].peak.files[run] = crate::lfq::PeakFile {
+                    apex_rt: aligned(p.apex_rt),
+                    start_rt: aligned(p.start_rt),
+                    end_rt: aligned(p.end_rt),
+                    half_start_rt: aligned(p.half_start_rt),
+                    half_end_rt: aligned(p.half_end_rt),
+                    spectral_angle: p.spectral_angle,
+                    score: p.spectral_angle * f.intensity.max(0.0).ln_1p(),
+                    q_value: if f.origin == crate::ms1quant::Origin::Ms2 { 0.0 } else { f.q },
+                };
+            }
+        }
+        out.ions[e].push(row);
+    }
+    for entry in &mut out.lfq {
+        let total: f64 = entry.areas.iter().sum();
+        entry.peak.spectral_angle = if total > 0.0 {
+            entry.peak.files.iter().zip(&entry.areas).map(|(f, a)| f.spectral_angle * a).sum::<f64>() / total
+        } else {
+            0.0
+        };
+        entry.peak.score = entry.peak.files.iter().map(|f| f.score).fold(0.0, f64::max);
+    }
+    out
+}
+
 /// One isotope of one charge state of a species, as an m/z window
 #[derive(Copy, Clone, Debug)]
 struct Range {

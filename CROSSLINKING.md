@@ -2362,7 +2362,22 @@ links, and crosslinks between labelled and unlabelled proteins are found
 **Label-free (MS1).** With `"lfq": true` Sage writes `crosslinks.lfq.tsv`, one
 row per crosslinked *species* (peptide pair or loop-linked peptide; link-site
 isomers have the same MS1 signal and are not separated) with its intensity in
-every run:
+every run.
+
+With `lfq_settings.peak_detection: "features"` (the default since phase 2 of the
+quantification rework) each species is quantified like a linear peptide (see
+[docs/quantification.md](docs/quantification.md)): its own peak in each run
+that identified it at `crosslink_q <= peptide_q_value`, match-between-runs
+with a controlled FDR for the runs that did not, and normalization, with each
+run's factor taken from the linear peptides of the same runs when the linear
+search ran. `crosslinks.lfq.tsv` keeps its columns (`q_value` is then the
+species' crosslink q-value; intensities before normalization), and two more
+tables give normalized intensities per sample:
+`crosslinks_lfq_residue_pairs.tsv` (each pair of linked residues, summed over
+the species that link them) and `crosslinks_lfq_protein_pairs.tsv` (each pair
+of proteins), each with its summed and MaxLFQ intensity.
+
+With `"peak_detection": "xnova25"`, XNova 2.5's tracing:
 
 1. Species with a target-target match at `crosslink_q <= lfq_settings.peptide_q_value`
    are traced in MS1 at every precursor charge and the first three isotopes,

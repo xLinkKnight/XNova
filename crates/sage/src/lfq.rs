@@ -57,10 +57,67 @@ pub struct LfqSettings {
     /// Write `lfq_long.tsv`: one row per precursor and run
     #[serde(default = "default_long_form")]
     pub long_form: bool,
+    /// How MS1 peaks are found: each run's own peaks and match-between-runs
+    /// ([`crate::ms1quant`], the default), or XNova 2.5's shared grid (this module)
+    #[serde(default)]
+    pub peak_detection: crate::ms1quant::PeakDetection,
+    /// Per-run peak detection: the apex within this many minutes of the
+    /// identification, at least `min_scans` MS1 scans and `min_isotopes`
+    /// isotopes, ion mobility within `mobility_tolerance` (1/K0)
+    #[serde(default = "default_rt_tolerance")]
+    pub rt_tolerance: f32,
+    #[serde(default = "default_mobility_tolerance")]
+    pub mobility_tolerance: f32,
+    #[serde(default = "default_min_scans")]
+    pub min_scans: usize,
+    #[serde(default = "default_min_isotopes")]
+    pub min_isotopes: usize,
+    #[serde(default)]
+    pub intensity_mode: crate::ms1quant::IntensityMode,
+    #[serde(default)]
+    pub mbr: crate::ms1quant::MbrSettings,
+    /// Normalize intensities across runs
+    #[serde(default = "default_true")]
+    pub normalize: bool,
+    #[serde(default)]
+    pub proteins: crate::ms1quant::ProteinQuantSettings,
+    /// Localized modifications below this probability leave the site table
+    #[serde(default = "default_site_probability")]
+    pub min_site_probability: f32,
+    /// Also write FragPipe's tables (`combined_*.tsv`, `experiment_annotation.tsv`)
+    #[serde(default = "default_true")]
+    pub fragpipe_tables: bool,
+    /// Also write `MSstats.csv`
+    #[serde(default)]
+    pub msstats: bool,
 }
 
 fn default_long_form() -> bool {
     true
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_rt_tolerance() -> f32 {
+    0.4
+}
+
+fn default_mobility_tolerance() -> f32 {
+    0.05
+}
+
+fn default_min_scans() -> usize {
+    3
+}
+
+fn default_min_isotopes() -> usize {
+    2
+}
+
+fn default_site_probability() -> f32 {
+    0.75
 }
 
 impl Default for LfqSettings {
@@ -75,6 +132,18 @@ impl Default for LfqSettings {
             peptide_q_value: 0.01,
             alignment: Default::default(),
             long_form: true,
+            peak_detection: Default::default(),
+            rt_tolerance: default_rt_tolerance(),
+            mobility_tolerance: default_mobility_tolerance(),
+            min_scans: default_min_scans(),
+            min_isotopes: default_min_isotopes(),
+            intensity_mode: Default::default(),
+            mbr: Default::default(),
+            normalize: true,
+            proteins: Default::default(),
+            min_site_probability: default_site_probability(),
+            fragpipe_tables: true,
+            msstats: false,
         }
     }
 }
@@ -365,7 +434,7 @@ pub struct Peak {
 /// One run's view of an integrated peak (adapted from Sage Plus, MIT). Times
 /// are aligned (the runs' common scale); [`Alignment::inverse`] turns them
 /// back into the run's own retention times.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeakFile {
     /// This run's apex inside the shared integration window
     pub apex_rt: f32,

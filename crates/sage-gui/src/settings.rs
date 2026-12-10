@@ -1030,6 +1030,209 @@ impl Integration {
     }
 }
 
+/// Label-free quantification with each run's own peaks (sage.exe's
+/// `peak_detection: "features"`): peak detection, match-between-runs,
+/// normalization, proteins, tables, and the experiment design
+/// (`quant.lfq_settings`, `quant.experiments`). Defaults are sage.exe's;
+/// only settings that differ are written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ms1Quant {
+    pub detection: sage_core::ms1quant::PeakDetection,
+    pub rt_tolerance: f64,
+    pub mobility_tolerance: f64,
+    pub min_scans: u32,
+    pub min_isotopes: u32,
+    pub intensity: sage_core::ms1quant::IntensityMode,
+    pub mbr: bool,
+    pub ion_fdr: f64,
+    pub peptide_fdr: f64,
+    pub protein_fdr: f64,
+    pub mbr_rt_tolerance: f64,
+    pub mbr_mobility_tolerance: f64,
+    pub top_runs: u32,
+    pub min_correlation: f64,
+    pub normalize: bool,
+    pub maxlfq: bool,
+    pub min_ions: u32,
+    pub top_n: u32,
+    pub min_freq: f64,
+    pub min_experiments: u32,
+    pub uniqueness: sage_core::ms1quant::Uniqueness,
+    pub ibaq: bool,
+    pub exclude_mods: String,
+    pub fragpipe_tables: bool,
+    pub msstats: bool,
+    /// (file name, experiment, replicate) of the runs given one
+    pub experiments: Vec<(String, String, Option<u32>)>,
+}
+
+impl Default for Ms1Quant {
+    fn default() -> Self {
+        let d = sage_core::lfq::LfqSettings::default();
+        Self {
+            detection: d.peak_detection,
+            rt_tolerance: d.rt_tolerance as f64,
+            mobility_tolerance: d.mobility_tolerance as f64,
+            min_scans: d.min_scans as u32,
+            min_isotopes: d.min_isotopes as u32,
+            intensity: d.intensity_mode,
+            mbr: d.mbr.enabled,
+            ion_fdr: d.mbr.ion_fdr as f64,
+            peptide_fdr: d.mbr.peptide_fdr as f64,
+            protein_fdr: d.mbr.protein_fdr as f64,
+            mbr_rt_tolerance: d.mbr.rt_tolerance as f64,
+            mbr_mobility_tolerance: d.mbr.mobility_tolerance as f64,
+            top_runs: d.mbr.top_runs as u32,
+            min_correlation: d.mbr.min_correlation as f64,
+            normalize: d.normalize,
+            maxlfq: d.proteins.maxlfq,
+            min_ions: d.proteins.min_ions as u32,
+            top_n: d.proteins.top_n as u32,
+            min_freq: d.proteins.min_freq as f64,
+            min_experiments: d.proteins.min_experiments as u32,
+            uniqueness: d.proteins.uniqueness,
+            ibaq: d.proteins.ibaq,
+            exclude_mods: String::new(),
+            fragpipe_tables: d.fragpipe_tables,
+            msstats: d.msstats,
+            experiments: Vec::new(),
+        }
+    }
+}
+
+/// `x` as written to JSON: f32-rounded, as sage.exe reads it
+fn f32_json(x: f64) -> Value {
+    json!(x as f32)
+}
+
+impl Ms1Quant {
+    /// FragPipe 24's `LFQ-MBR.workflow` (IonQuant's values; m/z tolerance
+    /// 10 ppm, set apart): XNova's defaults, but MaxLFQ from a single shared ion
+    pub fn lfq_mbr() -> Self {
+        Self { min_ions: 1, ..Self::default() }
+    }
+
+    /// Write the settings that differ from sage.exe's defaults into
+    /// `lfq_settings`, and the experiment design into `quant`
+    fn write(&self, lfq: &mut Map<String, Value>, quant: &mut Map<String, Value>) {
+        let d = Self::default();
+        let mut put = |key: &str, value: Value, default: Value| {
+            if value != default {
+                lfq.insert(key.into(), value);
+            }
+        };
+        put("peak_detection", json!(self.detection), json!(d.detection));
+        put("rt_tolerance", f32_json(self.rt_tolerance), f32_json(d.rt_tolerance));
+        put("mobility_tolerance", f32_json(self.mobility_tolerance), f32_json(d.mobility_tolerance));
+        put("min_scans", json!(self.min_scans), json!(d.min_scans));
+        put("min_isotopes", json!(self.min_isotopes), json!(d.min_isotopes));
+        put("intensity_mode", json!(self.intensity), json!(d.intensity));
+        put("normalize", json!(self.normalize), json!(d.normalize));
+        put("exclude_mods", json!(self.exclude_mods.trim()), json!(""));
+        put("fragpipe_tables", json!(self.fragpipe_tables), json!(d.fragpipe_tables));
+        put("msstats", json!(self.msstats), json!(d.msstats));
+        let mut mbr = Map::new();
+        for (key, value, default) in [
+            ("enabled", json!(self.mbr), json!(d.mbr)),
+            ("ion_fdr", f32_json(self.ion_fdr), f32_json(d.ion_fdr)),
+            ("peptide_fdr", f32_json(self.peptide_fdr), f32_json(d.peptide_fdr)),
+            ("protein_fdr", f32_json(self.protein_fdr), f32_json(d.protein_fdr)),
+            ("rt_tolerance", f32_json(self.mbr_rt_tolerance), f32_json(d.mbr_rt_tolerance)),
+            ("mobility_tolerance", f32_json(self.mbr_mobility_tolerance), f32_json(d.mbr_mobility_tolerance)),
+            ("top_runs", json!(self.top_runs), json!(d.top_runs)),
+            ("min_correlation", f32_json(self.min_correlation), f32_json(d.min_correlation)),
+        ] {
+            if value != default {
+                mbr.insert(key.into(), value);
+            }
+        }
+        if !mbr.is_empty() {
+            lfq.insert("mbr".into(), Value::Object(mbr));
+        }
+        let mut proteins = Map::new();
+        for (key, value, default) in [
+            ("maxlfq", json!(self.maxlfq), json!(d.maxlfq)),
+            ("min_ions", json!(self.min_ions), json!(d.min_ions)),
+            ("top_n", json!(self.top_n), json!(d.top_n)),
+            ("min_freq", f32_json(self.min_freq), f32_json(d.min_freq)),
+            ("min_experiments", json!(self.min_experiments), json!(d.min_experiments)),
+            ("uniqueness", json!(self.uniqueness), json!(d.uniqueness)),
+            ("ibaq", json!(self.ibaq), json!(d.ibaq)),
+        ] {
+            if value != default {
+                proteins.insert(key.into(), value);
+            }
+        }
+        if !proteins.is_empty() {
+            lfq.insert("proteins".into(), Value::Object(proteins));
+        }
+        let design: Vec<Value> = self
+            .experiments
+            .iter()
+            .filter(|(_, experiment, _)| !experiment.trim().is_empty())
+            .map(|(file, experiment, replicate)| match replicate {
+                Some(r) => json!({"file": file, "experiment": experiment.trim(), "replicate": r}),
+                None => json!({"file": file, "experiment": experiment.trim()}),
+            })
+            .collect();
+        if !design.is_empty() {
+            quant.insert("experiments".into(), Value::Array(design));
+        }
+    }
+
+    /// Read them back (missing: sage.exe's defaults)
+    fn read(lfq: Option<&Map<String, Value>>, quant: Option<&Map<String, Value>>) -> Self {
+        let d = Self::default();
+        let lv = |k: &str| lfq.and_then(|l| l.get(k));
+        let mbr = lv("mbr").and_then(Value::as_object);
+        let mv = |k: &str| mbr.and_then(|m| m.get(k));
+        let proteins = lv("proteins").and_then(Value::as_object);
+        let pv = |k: &str| proteins.and_then(|m| m.get(k));
+        let experiments = quant
+            .and_then(|q| q.get("experiments"))
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|r| {
+                        let file = r.get("file")?.as_str()?.to_string();
+                        let experiment = r.get("experiment")?.as_str()?.to_string();
+                        let replicate = r.get("replicate").and_then(Value::as_u64).map(|x| x as u32);
+                        Some((file, experiment, replicate))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            detection: lv("peak_detection").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(d.detection),
+            rt_tolerance: f64_or(lv("rt_tolerance"), d.rt_tolerance),
+            mobility_tolerance: f64_or(lv("mobility_tolerance"), d.mobility_tolerance),
+            min_scans: u32_or(lv("min_scans"), d.min_scans),
+            min_isotopes: u32_or(lv("min_isotopes"), d.min_isotopes),
+            intensity: lv("intensity_mode").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(d.intensity),
+            mbr: bool_or(mv("enabled"), d.mbr),
+            ion_fdr: f64_or(mv("ion_fdr"), d.ion_fdr),
+            peptide_fdr: f64_or(mv("peptide_fdr"), d.peptide_fdr),
+            protein_fdr: f64_or(mv("protein_fdr"), d.protein_fdr),
+            mbr_rt_tolerance: f64_or(mv("rt_tolerance"), d.mbr_rt_tolerance),
+            mbr_mobility_tolerance: f64_or(mv("mobility_tolerance"), d.mbr_mobility_tolerance),
+            top_runs: u32_or(mv("top_runs"), d.top_runs),
+            min_correlation: f64_or(mv("min_correlation"), d.min_correlation),
+            normalize: bool_or(lv("normalize"), d.normalize),
+            maxlfq: bool_or(pv("maxlfq"), d.maxlfq),
+            min_ions: u32_or(pv("min_ions"), d.min_ions),
+            top_n: u32_or(pv("top_n"), d.top_n),
+            min_freq: f64_or(pv("min_freq"), d.min_freq),
+            min_experiments: u32_or(pv("min_experiments"), d.min_experiments),
+            uniqueness: pv("uniqueness").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(d.uniqueness),
+            ibaq: bool_or(pv("ibaq"), d.ibaq),
+            exclude_mods: str_or(lv("exclude_mods"), ""),
+            fragpipe_tables: bool_or(lv("fragpipe_tables"), d.fragpipe_tables),
+            msstats: bool_or(lv("msstats"), d.msstats),
+            experiments,
+        }
+    }
+}
+
 /// SILAC: no labels, light + heavy, or light + medium + heavy; or dimethyl
 /// labelling on K and peptide N-termini (light + medium, or all three)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1291,6 +1494,8 @@ pub struct Settings {
     pub lfq_integration: Integration,
     /// Ion mobility tolerance of the MS1 traces, in percent of 1/K0 (timsTOF)
     pub lfq_mobility_pct: f64,
+    /// Each run's own peaks, match-between-runs, proteins (`peak_detection: "features"`)
+    pub ms1: Ms1Quant,
     pub tmt: Tmt,
     pub tmt_level: u8,
     pub tmt_sn: bool,
@@ -1403,6 +1608,7 @@ impl Default for Settings {
             lfq_peak_scoring: PeakScoring::Hybrid,
             lfq_integration: Integration::Sum,
             lfq_mobility_pct: 1.0,
+            ms1: Ms1Quant::default(),
             tmt: Tmt::None,
             tmt_level: 3,
             tmt_sn: false,
@@ -1449,7 +1655,7 @@ const ENZYME_KEYS: &[&str] = &[
     "missed_cleavages", "min_len", "max_len", "cleave_at", "restrict", "c_terminal", "enzymes",
     "semi_enzymatic",
 ];
-const QUANT_KEYS: &[&str] = &["lfq", "tmt", "tmt_settings", "lfq_settings"];
+const QUANT_KEYS: &[&str] = &["lfq", "tmt", "tmt_settings", "lfq_settings", "experiments"];
 const LFQ_KEYS: &[&str] = &[
     "ppm_tolerance",
     "peptide_q_value",
@@ -1459,6 +1665,18 @@ const LFQ_KEYS: &[&str] = &[
     "peak_scoring",
     "integration",
     "mobility_pct_tolerance",
+    "peak_detection",
+    "rt_tolerance",
+    "mobility_tolerance",
+    "min_scans",
+    "min_isotopes",
+    "intensity_mode",
+    "mbr",
+    "normalize",
+    "proteins",
+    "exclude_mods",
+    "fragpipe_tables",
+    "msstats",
 ];
 
 impl Settings {
@@ -1815,6 +2033,7 @@ impl Settings {
         if (self.lfq_mobility_pct - 1.0).abs() > 1e-9 {
             lfq.insert("mobility_pct_tolerance".into(), json!(self.lfq_mobility_pct));
         }
+        self.ms1.write(&mut lfq, &mut quant);
         quant.insert("lfq_settings".into(), Value::Object(lfq));
         if let Some(tmt) = self.tmt.key() {
             quant.insert("tmt".into(), json!(tmt));
@@ -2073,6 +2292,7 @@ impl Settings {
                 .and_then(Integration::from_key)
                 .unwrap_or(d.lfq_integration),
             lfq_mobility_pct: f64_or(lv("mobility_pct_tolerance"), d.lfq_mobility_pct),
+            ms1: Ms1Quant::read(lfq_settings, quant),
             tmt,
             tmt_level: tmt_settings
                 .and_then(|t| t.get("level"))
@@ -2591,6 +2811,50 @@ mod test {
         spelt["quant"]["lfq_settings"]["integration"] = json!("Sum");
         spelt["quant"]["lfq_settings"]["mobility_pct_tolerance"] = json!(1.0);
         assert_eq!(Settings::from_json(&spelt).unwrap().to_json(&[]), defaults);
+    }
+
+    /// Label-free quantification with each run's own peaks: nothing written
+    /// at sage.exe's defaults, changes written as sage.exe reads them (the
+    /// nested objects partially), the experiment design under `quant`
+    #[test]
+    fn ms1_quant_settings() {
+        let defaults = Settings::default().to_json(&[]);
+        let lfq = defaults["quant"]["lfq_settings"].as_object().unwrap();
+        for key in ["peak_detection", "rt_tolerance", "mbr", "proteins", "normalize", "fragpipe_tables", "msstats", "exclude_mods"] {
+            assert!(!lfq.contains_key(key), "{key} written at its default");
+        }
+        assert!(defaults["quant"].get("experiments").is_none());
+
+        let mut s = Settings::default();
+        s.ms1.detection = sage_core::ms1quant::PeakDetection::Xnova25;
+        s.ms1.min_isotopes = 3;
+        s.ms1.intensity = sage_core::ms1quant::IntensityMode::Area;
+        s.ms1.top_runs = 4;
+        s.ms1.min_ions = 3;
+        s.ms1.uniqueness = sage_core::ms1quant::Uniqueness::Unique;
+        s.ms1.msstats = true;
+        s.ms1.exclude_mods = "M15.9949".into();
+        s.ms1.experiments = vec![("a.raw".into(), "A".into(), Some(1)), ("b.raw".into(), String::new(), None)];
+        let v = s.to_json(&[]);
+        let lfq = &v["quant"]["lfq_settings"];
+        assert_eq!(lfq["peak_detection"], json!("xnova25"));
+        assert_eq!(lfq["intensity_mode"], json!("area"));
+        assert_eq!(lfq["mbr"], json!({"top_runs": 4}));
+        assert_eq!(lfq["proteins"], json!({"min_ions": 3, "uniqueness": "unique"}));
+        assert_eq!(lfq["exclude_mods"], json!("M15.9949"));
+        // a run without an experiment is left out
+        assert_eq!(v["quant"]["experiments"], json!([{"file": "a.raw", "experiment": "A", "replicate": 1}]));
+        // sage.exe's types read the partial objects, the rest at its defaults
+        let mbr: sage_core::ms1quant::MbrSettings = serde_json::from_value(lfq["mbr"].clone()).unwrap();
+        assert_eq!((mbr.top_runs, mbr.enabled, mbr.ion_fdr), (4, true, 0.01));
+        let proteins: sage_core::ms1quant::ProteinQuantSettings = serde_json::from_value(lfq["proteins"].clone()).unwrap();
+        assert_eq!((proteins.min_ions, proteins.maxlfq), (3, true));
+        let design: Vec<sage_core::ms1quant::proteins::RunDesign> = serde_json::from_value(v["quant"]["experiments"].clone()).unwrap();
+        assert_eq!(design[0].replicate, Some(1));
+        // read back: the same settings, written the same way
+        let back = Settings::from_json(&v).unwrap();
+        assert_eq!(back.ms1.experiments, vec![("a.raw".to_string(), "A".to_string(), Some(1))]);
+        assert_eq!(back.to_json(&[]), v);
     }
 
     #[test]

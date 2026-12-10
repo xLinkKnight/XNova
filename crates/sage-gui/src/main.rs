@@ -3455,8 +3455,9 @@ fn quant_tab(ui: &mut Ui, s: &mut Settings) {
     heading(ui, "MS1 quantification");
     if s.crosslink.enabled {
         note(ui, "Crosslink search: label-free intensities are written per crosslinked peptide pair to \
-            crosslinks.lfq.tsv; TMT reporter intensities are added as columns of crosslinks.sage.tsv; \
-            SILAC ratios per crosslinked species go to crosslinks.silac.tsv.");
+            crosslinks.lfq.tsv (with each run's own peaks also per linked residue pair and protein pair: \
+            crosslinks_lfq_residue_pairs.tsv, crosslinks_lfq_protein_pairs.tsv); TMT reporter intensities are \
+            added as columns of crosslinks.sage.tsv; SILAC ratios per crosslinked species go to crosslinks.silac.tsv.");
     }
     grid(ui, "quant", |ui| {
         row(ui, "Label-free (LFQ)", "Extract MS1 peak areas across all runs. Needs MS1 spectra in the files.\n\
@@ -3466,6 +3467,45 @@ fn quant_tab(ui: &mut Ui, s: &mut Settings) {
             LFQ needs Predict retention time (Scoring & output tab): sage.exe switches it on.",
             |ui| ui.checkbox(&mut s.lfq, "label-free quantification"));
         if s.lfq {
+            row(ui, "Peak detection", "How each run's MS1 peaks are found.\n\
+                • each run's own peaks (default; IonQuant's approach, Yu et al. 2020, 2021): every identified \
+                ion's peak in the runs that identified it (min scans, min isotopes, apex or area), then \
+                match-between-runs with a controlled FDR for the runs that did not, then normalization; \
+                peptide and protein intensities (MaxLFQ) and FragPipe's tables. Settings below.\n\
+                • XNova 2.5 tracing: every identified precursor traced in every run over one shared peak, as \
+                XNova 2.5 and upstream Sage (no per-run FDR: an absent peptide still gets the noise in its \
+                window). Kept for comparison; MS1 peak tracing settings below.",
+                |ui| {
+                    use sage_core::ms1quant::PeakDetection;
+                    let r = ui.radio_value(&mut s.ms1.detection, PeakDetection::Features, "each run's own peaks");
+                    r | ui.radio_value(&mut s.ms1.detection, PeakDetection::Xnova25, "XNova 2.5 tracing")
+                });
+            row(ui, "Presets", "LFQ-MBR: FragPipe 24's LFQ-MBR workflow (IonQuant's defaults, m/z tolerance \
+                10 ppm, MaxLFQ min ions 1). Defaults: XNova's label-free defaults. Neither changes the experiment \
+                design.",
+                |ui| {
+                    let a = ui.button("LFQ-MBR (FragPipe)");
+                    if a.clicked() {
+                        let design = std::mem::take(&mut s.ms1.experiments);
+                        s.ms1 = settings::Ms1Quant { experiments: design, ..settings::Ms1Quant::lfq_mbr() };
+                        s.lfq_ppm = 10.0;
+                    }
+                    let b = ui.button("Defaults");
+                    if b.clicked() {
+                        let design = std::mem::take(&mut s.ms1.experiments);
+                        s.ms1 = settings::Ms1Quant { experiments: design, ..Default::default() };
+                        let d = Settings::default();
+                        s.lfq_ppm = d.lfq_ppm;
+                        s.lfq_q = d.lfq_q;
+                        s.lfq_combine_charges = d.lfq_combine_charges;
+                        s.lfq_long_form = d.lfq_long_form;
+                        s.lfq_spectral_angle = d.lfq_spectral_angle;
+                        s.lfq_peak_scoring = d.lfq_peak_scoring;
+                        s.lfq_integration = d.lfq_integration;
+                        s.lfq_mobility_pct = d.lfq_mobility_pct;
+                    }
+                    a | b
+                });
             row(ui, "Long-form table", "lfq_long.tsv, next to lfq.tsv: one row per peptide and run, with the \
                 run's intensity, whether that run identified the peptide by MS2 itself (ms2_confirmed; otherwise \
                 the intensity was found by matching between runs), the peak's apex, integration bounds and FWHM \
@@ -3521,6 +3561,10 @@ fn quant_tab(ui: &mut Ui, s: &mut Settings) {
         }
     });
 
+    if s.lfq && s.ms1.detection == sage_core::ms1quant::PeakDetection::Features {
+        features_sections(ui, s);
+    }
+
     heading(ui, "MS1 peak tracing");
     grid(ui, "quant_tracing", |ui| {
         row(ui, "Retention-time alignment", "How the runs' retention times are put on one scale. LFQ, SILAC and \
@@ -3541,15 +3585,17 @@ fn quant_tab(ui: &mut Ui, s: &mut Settings) {
             row(ui, "MS1 tolerance", "Mass tolerance for tracing precursor isotopes in MS1, in ppm. Default 5; \
                 10 for older or lower-resolution instruments.",
                 |ui| theme::number(ui, &mut s.lfq_ppm, 0.5..=50.0, 1.0, |d| d.suffix(" ppm")));
+            let grid_tracing = s.silac != Silac::Off || s.ms1.detection == sage_core::ms1quant::PeakDetection::Xnova25;
+            if grid_tracing {
             row(ui, "Ion mobility tolerance", "Runs with ion mobility (timsTOF) only: how far along ion mobility \
-                each precursor's MS1 signal is traced, in percent of its 1/K0, for LFQ, SILAC and crosslink \
-                quantification. Default 1%; sage.exe warns below 0.05% and above 4%.",
+                each precursor's MS1 signal is traced, in percent of its 1/K0, for SILAC and the XNova 2.5 \
+                tracing. Default 1%; sage.exe warns below 0.05% and above 4%.",
                 |ui| theme::number(ui, &mut s.lfq_mobility_pct, 0.05..=4.0, 0.05, |d| d.suffix(" %").max_decimals(2)));
             row(ui, "Min spectral angle", "Minimum agreement (0 to 1) between the observed and theoretical isotope \
                 envelope for a peak to be integrated. Default 0.7.",
                 |ui| theme::number(ui, &mut s.lfq_spectral_angle, 0.0..=1.0, 0.05, |d| d.max_decimals(2)));
-            row(ui, "Peak scoring", "Which peak of a precursor's MS1 trace is integrated, for LFQ, SILAC and \
-                crosslink quantification. The runs' traces are time-warped onto each other, and every point of \
+            row(ui, "Peak scoring", "Which peak of a precursor's MS1 trace is integrated, for SILAC and the \
+                XNova 2.5 tracing. The runs' traces are time-warped onto each other, and every point of \
                 the window around the expected retention time is scored over all runs together. The best point \
                 whose isotope envelope passes the min spectral angle is the apex; the peak extends to either side \
                 while the score stays above half the apex's (at most a fifth of the window each way).\n\
@@ -3568,14 +3614,15 @@ fn quant_tab(ui: &mut Ui, s: &mut Settings) {
                         })
                         .response
                 });
-            row(ui, "Integration", "How each run's intensity is taken from the chosen peak, for LFQ, SILAC and \
-                crosslink quantification.\n\
+            row(ui, "Integration", "How each run's intensity is taken from the chosen peak, for SILAC and the \
+                XNova 2.5 tracing.\n\
                 • sum over the peak (default): the run's trace summed between the peak's bounds, an area\n\
                 • apex: the run's trace at the peak's apex",
                 |ui| {
                     let r = ui.radio_value(&mut s.lfq_integration, Integration::Sum, Integration::Sum.label());
                     r | ui.radio_value(&mut s.lfq_integration, Integration::Apex, Integration::Apex.label())
                 });
+            }
             row(ui, "Charge states", "On: sum all charge states into one intensity per peptide / crosslink \
                 (default). Off: report each charge state separately.",
                 |ui| ui.checkbox(&mut s.lfq_combine_charges, "combine charge states"));
@@ -3607,6 +3654,165 @@ fn quant_tab(ui: &mut Ui, s: &mut Settings) {
                 files: convert to mzML first), as .raw files read directly have no noise data.",
                 |ui| ui.checkbox(&mut s.tmt_sn, "use S/N"));
         }
+    });
+}
+
+/// The Quantification tab's label-free sections with each run's own peaks
+/// (IonQuant's settings, as FragPipe's Quant (MS1) tab has them)
+fn features_sections(ui: &mut Ui, s: &mut Settings) {
+    let m = &mut s.ms1;
+    heading(ui, "Match between runs");
+    grid(ui, "quant_mbr", |ui| {
+        row(ui, "Match between runs", "Quantify an ion in the runs that did not identify it, from the runs that did \
+            (IonQuant's method, Yu et al. 2021): each run takes as donors the runs that agree with it best (apex \
+            times, intensities and 1/K0 of the ions both detect); a donor's ion is looked for at its time shifted \
+            by the median shift of the ions around it; every transfer has an m/z-shifted decoy; an LDA score, \
+            trained on the run's own identifications, and a mixture model give each transfer a probability and \
+            an FDR. Off: only the runs that identified an ion get its intensity.",
+            |ui| ui.checkbox(&mut m.mbr, "match between runs (MBR)"));
+        if m.mbr {
+            row(ui, "MBR ion FDR", "Transfers are accepted up to this ion-level FDR. Default 0.01 (1%).",
+                |ui| theme::number(ui, &mut m.ion_fdr, 0.001..=1.0, 0.005, |d| d.max_decimals(3)));
+            row(ui, "MBR peptide FDR", "Transfers grouped by peptide sequence in each run, each group judged by its \
+                best transfer. Default 1 (not filtered). Only stricter than the ion FDR when that is set looser.",
+                |ui| theme::number(ui, &mut m.peptide_fdr, 0.001..=1.0, 0.005, |d| d.max_decimals(3)));
+            row(ui, "MBR protein FDR", "Transfers grouped by protein in each run, each group judged by its best \
+                transfer. Default 1 (not filtered). Only stricter than the ion FDR when that is set looser.",
+                |ui| theme::number(ui, &mut m.protein_fdr, 0.001..=1.0, 0.005, |d| d.max_decimals(3)));
+            row(ui, "MBR RT tolerance", "The ions both runs detect within this many minutes of a transfer align it \
+                locally; its window is twice their spread. Default 1 min.",
+                |ui| theme::number(ui, &mut m.mbr_rt_tolerance, 0.05..=10.0, 0.1, |d| d.suffix(" min").max_decimals(2)));
+            row(ui, "MBR IM tolerance", "Runs with ion mobility (timsTOF): the ions within this 1/K0 of a transfer \
+                place it in ion mobility. Default 0.05.",
+                |ui| theme::number(ui, &mut m.mbr_mobility_tolerance, 0.001..=0.5, 0.005, |d| d.max_decimals(3)));
+            row(ui, "MBR top runs", "Donor runs per run. Default 10.",
+                |ui| num(ui, &mut m.top_runs, 1..=1000, 1.0));
+            row(ui, "MBR min correlation", "Minimum agreement between a donor and the run (0 to 1). Default 0.",
+                |ui| theme::number(ui, &mut m.min_correlation, 0.0..=1.0, 0.05, |d| d.max_decimals(2)));
+        }
+    });
+
+    heading(ui, "Peak detection");
+    grid(ui, "quant_features", |ui| {
+        row(ui, "RT tolerance", "An identified ion's peak must have its apex within this many minutes of the \
+            identification. Default 0.4 min.",
+            |ui| theme::number(ui, &mut m.rt_tolerance, 0.05..=10.0, 0.1, |d| d.suffix(" min").max_decimals(2)));
+        row(ui, "IM tolerance", "Runs with ion mobility (timsTOF): the peak's MS1 signal is read within this 1/K0 \
+            of the identification, summed per frame (a volume). Default 0.05.",
+            |ui| theme::number(ui, &mut m.mobility_tolerance, 0.001..=0.5, 0.005, |d| d.max_decimals(3)));
+        row(ui, "Min scans", "MS1 scans in the peak that must carry the monoisotopic peak. Default 3.",
+            |ui| num(ui, &mut m.min_scans, 1..=100, 1.0));
+        row(ui, "Min isotopes", "Isotope peaks (monoisotopic first, each following its trace) a peak needs. \
+            Default 2.", |ui| num(ui, &mut m.min_isotopes, 1..=3, 1.0));
+        row(ui, "Intensity", "How an ion's intensity is taken from its peak:\n\
+            • auto (default): area when the runs sample their peaks well (a median of 6 or more MS1 scans above \
+            half height), apex otherwise; chosen once for all runs, so that ratios compare like with like\n\
+            • apex: the summed isotopes at the apex\n\
+            • area: the summed isotopes integrated over the peak",
+            |ui| {
+                use sage_core::ms1quant::IntensityMode;
+                let a = ui.radio_value(&mut m.intensity, IntensityMode::Auto, "auto");
+                let b = ui.radio_value(&mut m.intensity, IntensityMode::Apex, "apex");
+                a | b | ui.radio_value(&mut m.intensity, IntensityMode::Area, "area")
+            });
+    });
+
+    heading(ui, "Normalization and proteins");
+    grid(ui, "quant_proteins", |ui| {
+        row(ui, "Normalize across runs", "IonQuant's normalization: the run with the most ions is the reference; \
+            every other run is shifted by the median log-ratio of the ions it shares with it, in ten bins by \
+            intensity. The peptide and protein tables are normalized; lfq.tsv keeps the extracted intensities.",
+            |ui| ui.checkbox(&mut m.normalize, "normalize intensities across runs"));
+        row(ui, "MaxLFQ", "MaxLFQ intensities (Cox et al. 2014) for peptides and proteins: the ratios of every \
+            pair of samples from the ions they share, combined by least squares.",
+            |ui| ui.checkbox(&mut m.maxlfq, "MaxLFQ intensity"));
+        if m.maxlfq {
+            row(ui, "MaxLFQ min ions", "Ions two samples must share for their ratio. Default 2, as in IonQuant's \
+                paper and MaxQuant: it keeps a protein seen through a single ion, often a false one, out of a \
+                sample (on PXD014415, yeast proteins in human-only samples: 15 instead of 156). FragPipe's \
+                workflows, and the LFQ-MBR preset, use 1.",
+                |ui| num(ui, &mut m.min_ions, 1..=100, 1.0));
+        }
+        row(ui, "Peptide-protein uniqueness", "Which peptides count for a protein group's intensity:\n\
+            • unique+razor (default): its unique peptides, and each shared peptide for the group with the most \
+            peptides\n\
+            • unique: its unique peptides only\n\
+            • all: every peptide it has",
+            |ui| {
+                use sage_core::ms1quant::Uniqueness;
+                let a = ui.radio_value(&mut m.uniqueness, Uniqueness::UniqueRazor, "unique+razor");
+                let b = ui.radio_value(&mut m.uniqueness, Uniqueness::Unique, "unique");
+                a | b | ui.radio_value(&mut m.uniqueness, Uniqueness::All, "all")
+            });
+        row(ui, "Top N ions", "A protein's intensity: the sum of its N ions found most often (0: all). Default 0.",
+            |ui| num(ui, &mut m.top_n, 0..=1000, 1.0));
+        row(ui, "Min freq", "Share of samples (0 to 1) an ion must be found in to count for its protein's \
+            intensity. Default 0.", |ui| theme::number(ui, &mut m.min_freq, 0.0..=1.0, 0.05, |d| d.max_decimals(2)));
+        row(ui, "Min experiments", "Experiments an ion must be found in to count for its protein's intensity. \
+            Default 1.", |ui| num(ui, &mut m.min_experiments, 1..=1000, 1.0));
+        row(ui, "iBAQ", "Experimental, as IonQuant's: each protein's intensity over its length.",
+            |ui| ui.checkbox(&mut m.ibaq, "iBAQ intensity"));
+        row(ui, "Excluded mods", "Modifications left out of peptide and protein intensities, as IonQuant writes \
+            them: residues and mass, separated by ; (e.g. M15.9949;STY79.96633; n for the N-terminus).",
+            |ui| ui.add(egui::TextEdit::singleline(&mut m.exclude_mods).hint_text("e.g. M15.9949").desired_width(240.0)));
+    });
+
+    heading(ui, "Tables");
+    grid(ui, "quant_tables", |ui| {
+        row(ui, "FragPipe tables", "Also write FragPipe's combined_ion.tsv, combined_modified_peptide.tsv, \
+            combined_peptide.tsv, combined_protein.tsv and experiment_annotation.tsv, with FragPipe's columns, \
+            so that FragPipe-Analyst reads XNova's results. lfq_proteins.tsv (XNova's protein table) is always \
+            written.",
+            |ui| ui.checkbox(&mut m.fragpipe_tables, "write FragPipe's tables"));
+        row(ui, "MSstats", "Also write MSstats.csv: every ion in every run, for MSstats.",
+            |ui| ui.checkbox(&mut m.msstats, "write MSstats.csv"));
+    });
+
+    heading(ui, "Experiment design");
+    let files: Vec<String> = s
+        .spectra
+        .iter()
+        .map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string())
+        .collect();
+    let design = &mut s.ms1.experiments;
+    grid(ui, "quant_design", |ui| {
+        row(ui, "Samples", "Each run's experiment (condition) and replicate. Runs with the same experiment and \
+            replicate are fractions of one sample, summed; a run left empty is a sample of its own, named by its \
+            file. The peptide and protein tables have one column per sample; experiment_annotation.tsv lists them \
+            for FragPipe-Analyst.",
+            |ui| {
+                ui.vertical(|ui| {
+                    if files.is_empty() {
+                        ui.label("Add spectrum files on the Files tab.");
+                    }
+                    egui::Grid::new("design_rows").striped(true).show(ui, |ui| {
+                        if !files.is_empty() {
+                            ui.label(theme::bold("Run"));
+                            ui.label(theme::bold("Experiment"));
+                            ui.label(theme::bold("Replicate"));
+                            ui.end_row();
+                        }
+                        for name in &files {
+                            let at = design.iter().position(|(f, _, _)| f == name);
+                            let (mut experiment, mut replicate) =
+                                at.map_or((String::new(), 0u32), |i| (design[i].1.clone(), design[i].2.unwrap_or(0)));
+                            ui.label(name);
+                            let stem = name.rsplit_once('.').map_or(name.as_str(), |(a, _)| a);
+                            let e = ui.add(egui::TextEdit::singleline(&mut experiment).hint_text(stem).desired_width(160.0));
+                            let r = ui.add(egui::DragValue::new(&mut replicate).range(0..=9999)).on_hover_text("0: none");
+                            if e.changed() || r.changed() {
+                                let entry = (name.clone(), experiment.clone(), (replicate > 0).then_some(replicate));
+                                match at {
+                                    Some(i) => design[i] = entry,
+                                    None => design.push(entry),
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+                })
+                .response
+            });
     });
 }
 

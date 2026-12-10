@@ -451,6 +451,9 @@ fn guide_pictures() {
     // quantification on (the example search itself quantifies nothing)
     let mut with_lfq = s.clone();
     with_lfq.lfq = true;
+    // and with XNova 2.5's tracing, whose rows only it shows
+    let mut xnova25 = with_lfq.clone();
+    xnova25.ms1.detection = sage_core::ms1quant::PeakDetection::Xnova25;
     let pages = [
         (Tab::Files, "files"),
         (Tab::Database, "database"),
@@ -466,7 +469,7 @@ fn guide_pictures() {
         merge(&mut sections, &tab_picture(&images, &format!("tab-{key}"), tab, shown, &sage, true));
         let mut variants = vec![&linear, &other, &disulfide];
         if tab == Tab::Quant {
-            variants.extend([&silac, &dimethyl]);
+            variants.extend([&silac, &dimethyl, &xnova25]);
         }
         for variant in variants {
             merge(&mut sections, &tab_picture(&images, "", tab, variant, &sage, false));
