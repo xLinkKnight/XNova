@@ -230,8 +230,9 @@ impl Sampler {
         // kernel time includes idle time
         let (idle, busy) = (ticks(idle), ticks(kernel) + ticks(user) - ticks(idle));
         let pct = match self.cpu_prev {
+            // f32 rounding can put a fully busy machine a hair over 100
             Some((pi, pb)) if (idle - pi) + (busy - pb) > 0 => {
-                100.0 * (busy - pb) as f32 / ((idle - pi) + (busy - pb)) as f32
+                (100.0 * (busy - pb) as f32 / ((idle - pi) + (busy - pb)) as f32).min(100.0)
             }
             _ => 0.0,
         };

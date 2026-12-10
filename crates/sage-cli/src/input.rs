@@ -377,7 +377,7 @@ impl Input {
                 .into_iter()
                 .filter(|s| !sage_core::crosslink::takes_any_residue(s))
                 .collect::<String>(),
-            None => crosslink.residues.clone(),
+            None => crosslink.link_residues().to_string(),
         };
         let blocked = self
             .database
@@ -393,13 +393,26 @@ impl Input {
                 _ => None,
             })
             .collect::<String>();
-        if !blocked.is_empty() {
+        if !blocked.is_empty() && crosslink.is_disulfide() {
+            log::warn!(
+                "static modification on C: no cysteine can then carry a disulfide. Block the free \
+                 cysteines (NEM, IAA) before digestion and search the block as a variable \
+                 modification on C"
+            );
+        } else if !blocked.is_empty() {
             log::warn!(
                 "static modification(s) on crosslink-reactive residue(s) `{}`: these residues can't \
                  carry a crosslink. For isobaric labels (TMT) applied after crosslinking, make the \
                  label on these residues a variable modification instead (keep it static on the \
                  peptide N-terminus, `^`)",
                 blocked
+            );
+        }
+        if crosslink.is_disulfide() && crosslink.disulfide_etd {
+            log::info!(
+                "disulfide search for ETD and EThcD spectra (disulfide_etd): pairs are found from the two \
+                 peptides ETD releases when it breaks the S-S bond. For ETD or EThcD data only: HCD and CID \
+                 spectra seldom show them, and most disulfides would be missed"
             );
         }
         if self.quant.as_ref().and_then(|q| q.lfq).unwrap_or(false) {
@@ -423,10 +436,12 @@ impl Input {
             }
         }
 
-        // Crosslinked partners can be small; the linear default (500 Da) would hide them
+        // Crosslinked partners can be small; the linear default (500 Da) would hide them.
+        // A disulfide's can be smaller still: NISTmAb's CH2 bond is often to CK (249 Da)
         if self.database.peptide_min_mass.is_none() {
-            log::info!("crosslink search: setting `database.peptide_min_mass` to 350 Da");
-            self.database.peptide_min_mass = Some(350.0);
+            let least = if crosslink.is_disulfide() { 200.0 } else { 350.0 };
+            log::info!("crosslink search: setting `database.peptide_min_mass` to {least} Da");
+            self.database.peptide_min_mass = Some(least);
         }
 
         // A crosslinked lysine is not cleaved by trypsin, so linked peptides contain

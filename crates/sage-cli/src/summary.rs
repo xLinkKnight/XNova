@@ -495,7 +495,7 @@ fn crosslinker(list: &mut List, mut xl: Map<String, Value>) {
         }
         let sites = match s.hetero_sites() {
             Some((s1, s2)) => format!("site 1: {}; site 2: {}", site_text(&s1), site_text(&s2)),
-            None => site_text(&format!("{}{}", s.residues, if s.protein_nterm { "[" } else { "" })),
+            None => site_text(&s.link_site_spec()),
         };
         list.item("reacts with", sites);
         let ions = s.linker_ions();
@@ -518,6 +518,22 @@ fn crosslinker(list: &mut List, mut xl: Map<String, Value>) {
     }
     for key in ["residues", "protein_nterm", "site1", "site2", "diagnostic_ions", "diagnostic_scoring"] {
         take(&mut xl, key);
+    }
+    // a disulfide's own options; other reagents ignore them
+    let cleaved = take(&mut xl, "cleaved_disulfide_ions");
+    let etd = take(&mut xl, "disulfide_etd");
+    if reagent == Some(Reagent::Disulfide) {
+        if let Some(v) = cleaved {
+            list.item("ions of a broken S-S bond", yes(Some(v)));
+        }
+        if let Some(v) = etd {
+            list.item("ETD/EThcD search (released peptides)", yes(Some(v)));
+        }
+    }
+    // absent: on for disulfides only
+    let isotopes = take(&mut xl, "fragment_isotopes").and_then(|v| v.as_bool()).or(typed.as_ref().map(|s| s.is_disulfide()));
+    if let Some(on) = isotopes {
+        list.item("isotope peaks of heavy fragments", (if on { "matched too" } else { "not matched" }).into());
     }
     let flag = |xl: &mut Map<String, Value>, key: &str| take(xl, key).map(|v| yes(Some(v)));
     if let Some(v) = flag(&mut xl, "allow_cterm_residue") {

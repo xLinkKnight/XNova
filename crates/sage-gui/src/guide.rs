@@ -425,7 +425,7 @@ fn guide_pictures() {
 
     // the settings tabs: a picture of the example's, and every option shown
     // with other settings too (a linear search with TMT and LFQ, a
-    // non-cleavable multivalent crosslinker, two databases)
+    // non-cleavable multivalent crosslinker, two databases, disulfides)
     let mut linear = s.clone();
     linear.crosslink.enabled = false;
     linear.tmt = Tmt::Tmt16;
@@ -436,6 +436,10 @@ fn guide_pictures() {
     other.crosslink.valency = 3;
     other.database_1 = dir.join("complex1.fasta").to_string_lossy().into_owned();
     other.database_2 = dir.join("complex2.fasta").to_string_lossy().into_owned();
+    let mut disulfide = s.clone();
+    disulfide.crosslink.reagent = Reagent::Disulfide;
+    disulfide.crosslink.cysteine_sites();
+    disulfide.crosslink.disulfide_etd = true;
     let pages = [
         (Tab::Files, "files"),
         (Tab::Database, "database"),
@@ -447,7 +451,7 @@ fn guide_pictures() {
     for (tab, key) in pages {
         let mut sections = Sections::new();
         merge(&mut sections, &tab_picture(&images, &format!("tab-{key}"), tab, &s, &sage, true));
-        for variant in [&linear, &other] {
+        for variant in [&linear, &other, &disulfide] {
             merge(&mut sections, &tab_picture(&images, "", tab, variant, &sage, false));
         }
         fill(&docs.join(format!("{key}.md")), key, &tables(&sections));

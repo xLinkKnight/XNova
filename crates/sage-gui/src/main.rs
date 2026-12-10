@@ -3612,6 +3612,48 @@ const NEW_VERSIONS_TIP: &str = "When sage-gui starts, at most once a day, it can
     version number and nothing about your searches or files; nothing is downloaded. \"Don't check\" \
     holds for this version: the next version you install asks again.";
 
+const DISULFIDE_NOTE: &str = "Disulfides: block the free cysteines before digestion (N-ethylmaleimide or \
+    iodoacetamide, without reduction) and search the block as a variable modification on C, never a fixed one \
+    (Modifications tab); a fixed one leaves no cysteine to link. Digest at pH 6.5 or below, or with pepsin, so \
+    that the bonds do not reshuffle; trypsin with Glu-C or Asp-N cuts disulfide-rich proteins better. Acquire \
+    HCD (NCE about 27) on charges 3 to 7, and 2 for loop-links. Two copies of one peptide joined by two \
+    bonds (an antibody hinge) need Multivalent crosslinks. Linked species are often large: on NISTmAb, \
+    peptides of 2 to 80 residues up to 8,000 Da with 3 missed cleavages (Database & enzyme tab), isotope \
+    errors -1 to 1 and fragment charges up to 4 (Tolerances & spectra tab) found the most.";
+
+const FRAGMENT_ISOTOPES_TIP: &str = "Also match a fragment ion at the isotope peaks its isotope envelope makes about \
+    as tall as its monoisotopic peak, or taller: one more from 0.9 kDa, two from 2.8 kDa, three from 4.6 kDa. A \
+    linked fragment carries the whole other peptide and often weighs several kDa; in spectra with few peaks, \
+    or centroided at modest resolution, its monoisotopic peak is often missing, and deisotoping cannot recover \
+    it. Each ion still counts once. Ticked by default for disulfides only (see CROSSLINKING.md, Disulfide \
+    bonds); not yet measured for other reagents.";
+
+const DISULFIDE_IONS_TIP: &str = "HCD and CID seldom break a disulfide: most fragments keep the bond and carry \
+    the other peptide, and that is how the search finds a pair. When the bond does break, it leaves its two \
+    cysteines as a thiol (+0) and a thioaldehyde (-2.016 Da), when S-S breaks, or as a persulfide (+31.972 Da) \
+    and a dehydroalanine (-33.988 Da), when C-S breaks (Dong et al. 2021, NISTmAb). On: the fragments of each \
+    peptide that hold its cysteine in one of these forms (pb and py ions, as pLink-SS scores them) count with \
+    its other matched ions in its score, for targets and decoys alike; none is required. A loop-link's ring, \
+    once open, gives ions that hold one cysteine. The peptides released whole (P, P-2H, P+S, P-H2S) are \
+    looked for as diagnostic ions either way. Off by default: these ions are weak, and on the NISTmAb runs of \
+    PXD023358 matching them cost 6% (Lumos) and 24% (Q Exactive) of the crosslink matches at 1% FDR, though on \
+    the Lumos runs they found one bond more (CH1, a 7.9 kDa species: 20 matches).";
+
+const DISULFIDE_ETD_TIP: &str = "For ETD or EThcD spectra only. ETD breaks a disulfide before the backbone \
+    and releases both peptides, one with a thiol, the other with a thiyl radical (1.008 Da lighter), \
+    usually among the most intense peaks. On: each pair is found from a released peptide's peak, its \
+    partner's mass following from the precursor, as SlinkS does (Liu, van Breukelen & Heck 2014); the \
+    partner's own released peak is counted (stub_peaks) but not required, and a pair needs no linked ions. \
+    Each pair is then scored on its fragments, with the cysteine carrying the partner or a form the broken \
+    bond leaves: set the fragment ions to c and z for ETD, or b, y, c and z for EThcD (Database & enzyme \
+    tab). Loop-links release nothing and are searched as before. HCD or CID data: leave it off; their bond \
+    seldom breaks, and most disulfides would be missed. Not tested on real ETD data yet. Off by default.";
+
+const DISULFIDE_ETD_WARNING: &str = "ETD / EThcD disulfide search on: for ETD or EThcD spectra only. Pairs \
+    are found from the two peptides ETD releases when it breaks the S-S bond; HCD and CID spectra seldom \
+    show them, and most disulfides would be missed. Fragment ions: c and z for ETD; b, y, c and z for \
+    EThcD (Database & enzyme tab).";
+
 fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: &mut library::Editor) {
     heading(ui, "Crosslinking (XL-MS)");
     ui.checkbox(&mut s.crosslink.enabled, theme::bold("Search for crosslinked peptides"))
@@ -3623,6 +3665,9 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
             Details: CROSSLINKING.md");
     note(ui, "Recommended settings: 2 missed cleavages, deisotoping on, precursor charge 3 to 6 \
         (Database & enzyme tab).");
+    if s.crosslink.reagent == Reagent::Disulfide {
+        note(ui, DISULFIDE_NOTE);
+    }
 
     // two crosslink databases: no loop-links (each is within one protein)
     let two_databases = s.two_databases();
@@ -3646,6 +3691,9 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
                 (Site 1), the diazirine, once UV light makes it a carbene, any residue (Site 2)\n\
                 • TG2 (transglutaminase 2): enzymatic, -17.02655 Da (the NH3 released when the isopeptide bond \
                 forms); links a lysine (Site 1) to a glutamine (Site 2)\n\
+                • Disulfide bond (S-S): -2.01565 Da (the two hydrogens lost), cysteine to cysteine, no linker \
+                atoms. Searched as non-cleavable: HCD and CID break the bond seldom, and the ions of a broken bond \
+                count as extra evidence (Broken-bond ions). For ETD or EThcD spectra, tick ETD / EThcD spectra.\n\
                 MS-cleavable reagents use a fast doublet search that scales to whole proteomes.",
                 |ui| {
                     let before = xl.reagent;
@@ -3669,6 +3717,13 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
                         } else if before.sites().is_some() && xl.reagent != Reagent::Custom {
                             xl.two_sites = false;
                         }
+                        // a disulfide links cysteines; leaving it for a preset restores the amines
+                        if xl.reagent == Reagent::Disulfide {
+                            xl.cysteine_sites();
+                        } else if before == Reagent::Disulfide && xl.reagent != Reagent::Custom && xl.reagent.sites().is_none() {
+                            xl.residues = "K".into();
+                            xl.protein_nterm = true;
+                        }
                         xl.reset_stubs();
                         // a preset brings its diagnostic ions; a saved crosslinker (custom) its own
                         if xl.reagent != Reagent::Custom {
@@ -3685,23 +3740,35 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
                     Enter the stub masses under 'Cleavable linker fragments' below.",
                     |ui| ui.checkbox(&mut xl.custom_cleavable, "cleavable linker with stub masses"));
             }
+            let disulfide = xl.reagent == Reagent::Disulfide;
             row(ui, "Reactive groups", "Same: both ends of the linker react with the same residues \
                 (homobifunctional NHS esters such as DSS, BS3, DSSO, DSBU).\n\
                 Different: each end reacts with another group (heterobifunctional or zero-length reagents \
                 such as EDC and DMTMM, which join an amine to a carboxyl). Every link then joins a \
-                Site 1 group to a Site 2 group; K-K or D-E links are never reported.", |ui| {
-                let r = ui.radio_value(&mut xl.two_sites, false, "same at both ends");
-                r | ui.radio_value(&mut xl.two_sites, true, "different at each end (Site 1 / Site 2)")
+                Site 1 group to a Site 2 group; K-K or D-E links are never reported.\n\
+                A disulfide always joins two cysteines.", |ui| {
+                ui.add_enabled_ui(!disulfide, |ui| {
+                    let r = ui.radio_value(&mut xl.two_sites, false, "same at both ends");
+                    r | ui.radio_value(&mut xl.two_sites, true, "different at each end (Site 1 / Site 2)")
+                })
+                .inner
             });
             if xl.two_sites {
                 site_row(ui, "Site 1", "first", &mut xl.site1);
                 site_row(ui, "Site 2", "second", &mut xl.site2);
             } else {
                 row(ui, "Reactive residues", "Amino acids the linker reacts with. NHS esters (DSS, BS3, DSSO, DSBU): K, \
-                    or KSTY to include the weaker side reactions.",
-                    |ui| ui.add(TextEdit::singleline(&mut xl.residues).desired_width(100.0)));
-                row(ui, "Protein N-terminus", "Allow links to the protein N-terminal amine (NHS esters react with it).",
-                    |ui| ui.checkbox(&mut xl.protein_nterm, "link protein N-termini"));
+                    or KSTY to include the weaker side reactions. A disulfide: C, always.",
+                    |ui| ui.add_enabled(!disulfide, TextEdit::singleline(&mut xl.residues).desired_width(100.0)));
+                row(ui, "Protein N-terminus", "Allow links to the protein N-terminal amine (NHS esters react with it). \
+                    Never for a disulfide.",
+                    |ui| ui.add_enabled(!disulfide, egui::Checkbox::new(&mut xl.protein_nterm, "link protein N-termini")));
+            }
+            if disulfide {
+                row(ui, "Broken-bond ions", DISULFIDE_IONS_TIP,
+                    |ui| ui.checkbox(&mut xl.cleaved_disulfide_ions, "also match the ions of a broken S-S bond (pb, py)"));
+                row(ui, "ETD / EThcD spectra", DISULFIDE_ETD_TIP,
+                    |ui| ui.checkbox(&mut xl.disulfide_etd, "find each pair from the two peptides ETD releases"));
             }
             let applies = xl.favor_lysine_applies();
             row(ui, "Favor K", "When a K (or the protein N-terminus) and an S, T or Y explain a spectrum equally \
@@ -3720,8 +3787,18 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
                     r
                 });
             row(ui, "Peptide C-terminal residue", "Allow a link on a peptide's last residue when it is not the \
-                protein C-terminus. Normally off: a crosslinked lysine blocks trypsin cleavage.",
-                |ui| ui.checkbox(&mut xl.allow_cterm_residue, "allow"));
+                protein C-terminus. Normally off: a crosslinked lysine blocks trypsin cleavage. A disulfide blocks \
+                no protease, and always allows it.",
+                |ui| {
+                    if disulfide {
+                        let mut on = true;
+                        let r = ui.add_enabled(false, egui::Checkbox::new(&mut on, "allow"));
+                        ui.label(RichText::new("always, for a disulfide").weak());
+                        r
+                    } else {
+                        ui.checkbox(&mut xl.allow_cterm_residue, "allow")
+                    }
+                });
             let cleavable = xl.is_cleavable();
             row(ui, "Loop-links", "Also search links with both ends on the same peptide. Not searched for \
                 MS-cleavable reagents, nor in a two-database crosslink search (Files tab).", |ui| {
@@ -3828,8 +3905,21 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
             }
             row(ui, "Min peaks per chain", "Each of the two peptides needs at least this many matched fragments. Default 3.",
                 |ui| num(ui, &mut xl.min_chain_peaks, 1..=20, 1.0));
-            row(ui, "Min linked ions per chain", "Non-cleavable linkers: each peptide needs at least this many matched                 fragments that carry the linker (ions containing the link site; for loop-links, both sites). They are                 the direct evidence of the link: without them, a correct peptide carrying any modification of about                 the linker's mass, or a strong peptide paired with a barely matched partner, is reported as a                 crosslink. Default 2; 0 turns the check off. MS-cleavable linkers rely on their stub doublets instead.",
+            row(ui, "Min linked ions per chain", "Non-cleavable linkers: each peptide needs at least this many matched \
+                fragments that carry the linker (ions containing the link site; for loop-links, both sites). They are \
+                the direct evidence of the link: without them, a correct peptide carrying any modification of about \
+                the linker's mass, or a strong peptide paired with a barely matched partner, is reported as a \
+                crosslink. Default 2; 0 turns the check off. MS-cleavable linkers rely on their stub doublets instead, \
+                and disulfide pairs searched for ETD on their released peptides.",
                 |ui| ui.add_enabled_ui(!cleavable, |ui| num(ui, &mut xl.min_linked_peaks, 0..=20, 1.0)).inner);
+            row(ui, "Heavy fragments", FRAGMENT_ISOTOPES_TIP, |ui| {
+                let mut on = xl.fragment_isotopes_on();
+                let r = ui.checkbox(&mut on, "also match their isotope peaks");
+                if r.changed() {
+                    xl.fragment_isotopes = Some(on);
+                }
+                r
+            });
             row(ui, "Linear search", "Before the crosslink search, also run an ordinary linear peptide search on \
                 the same spectra and database, giving the usual bottom-up results next to crosslinks.sage.tsv: \
                 results.sage.tsv (PSMs, with peptide, protein and protein-group FDR), peptides.sage.tsv and \
@@ -3887,6 +3977,11 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
             ui.label(RichText::new(format!("⚠ {}", settings::multivalent_warning(xl.valency))).color(warn));
             ui.add_space(4.0);
         }
+        if xl.reagent == Reagent::Disulfide && xl.disulfide_etd {
+            let warn = theme::status_of(ui).warn;
+            ui.label(RichText::new(format!("⚠ {DISULFIDE_ETD_WARNING}")).color(warn));
+            ui.add_space(4.0);
+        }
 
         if xl.is_cleavable() {
             stub_masses(ui, xl);
@@ -3897,6 +3992,8 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
         heading(ui, "Non-cleavable search engine");
         if xl.is_cleavable() {
             note(ui, "MS-cleavable reagents always use the CPU doublet search; these settings are ignored.");
+        } else if xl.reagent == Reagent::Disulfide && xl.disulfide_etd {
+            note(ui, "The ETD / EThcD disulfide search always runs on the CPU; these settings are ignored.");
         }
         grid(ui, "xl_backend", |ui| {
             row(ui, "Backend", "How non-cleavable crosslinks are searched:\n\
@@ -5099,6 +5196,67 @@ mod screenshots {
         let names: Vec<&str> = xl.diagnostic_ions.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["KQ", "KQ-NH3", "P", "P-NH3"]);
         assert!((xl.linker_mass() + 17.026549).abs() < 1e-6);
+    }
+
+    /// The disulfide preset from the Reagent menu: cysteines at both ends, its
+    /// guidance, its two options and the ETD search's warning; an NHS ester
+    /// chosen after it brings the amines back
+    #[test]
+    fn disulfide_preset() {
+        use egui_kittest::kittest::Queryable;
+        let state: std::rc::Rc<std::cell::RefCell<(Settings, library::Library, library::Editor)>> = Default::default();
+        state.borrow_mut().0.crosslink.enabled = true;
+        let mut harness = library_harness(state.clone(), true);
+        harness.run();
+        // the menu may still be open from the last pick: a click on it would close it
+        let pick = |harness: &mut Harness<'static>, reagent: Reagent| {
+            if harness.query_by_label(reagent.label()).is_none() {
+                harness.get_all_by_role(egui::accesskit::Role::ComboBox).next().expect("the Reagent menu").click();
+                harness.run();
+            }
+            harness.get_by_label(reagent.label()).click();
+            harness.run();
+        };
+        pick(&mut harness, Reagent::Disulfide);
+        {
+            let xl = &state.borrow().0.crosslink;
+            assert_eq!(xl.reagent, Reagent::Disulfide);
+            assert!(!xl.two_sites);
+            assert_eq!((xl.residues.as_str(), xl.protein_nterm), ("C", false));
+            assert!(!xl.cleaved_disulfide_ions && !xl.disulfide_etd);
+            let names: Vec<&str> = xl.diagnostic_ions.iter().map(|i| i.name.as_str()).collect();
+            assert_eq!(names, ["P", "P-2H", "P+S", "P-H2S", "P-H"]);
+        }
+        assert!(harness.query_by_label_contains("block the free cysteines").is_some());
+        assert!(harness.query_by_label_contains("always, for a disulfide").is_some());
+        // the ETD search, and the warning that it is for ETD or EThcD spectra only
+        let warning = "ETD / EThcD disulfide search on: for ETD or EThcD spectra only";
+        assert!(harness.query_by_label_contains(warning).is_none());
+        harness.get_by_label("find each pair from the two peptides ETD releases").click();
+        harness.run();
+        assert!(state.borrow().0.crosslink.disulfide_etd);
+        assert!(harness.query_by_label_contains(warning).is_some());
+        assert!(harness.query_by_label_contains("The ETD / EThcD disulfide search always runs on the CPU").is_some());
+        harness.get_by_label("also match the ions of a broken S-S bond (pb, py)").click();
+        harness.run();
+        assert!(state.borrow().0.crosslink.cleaved_disulfide_ions);
+        // heavy fragments' isotope peaks: matched for disulfides unless unticked
+        assert!(state.borrow().0.crosslink.fragment_isotopes_on());
+        harness.get_by_label("also match their isotope peaks").click();
+        harness.run();
+        assert_eq!(state.borrow().0.crosslink.fragment_isotopes, Some(false));
+        if let Some(dir) = std::env::var_os("SAGE_GUI_FIGURES").map(std::path::PathBuf::from) {
+            harness.run_steps(30);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("disulfide.png");
+            harness.render().expect("render").save(&path).unwrap();
+            println!("{}", path.display());
+        }
+        // back to DSS: lysines and protein N-termini again
+        pick(&mut harness, Reagent::Dss);
+        let xl = &state.borrow().0.crosslink;
+        assert_eq!((xl.residues.as_str(), xl.protein_nterm), ("K", true));
+        assert!(harness.query_by_label_contains(warning).is_none());
     }
 
     /// The crosslinker menus: SDA brings its two ends, and a monolink is added

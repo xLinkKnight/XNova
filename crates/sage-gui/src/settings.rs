@@ -307,11 +307,12 @@ pub enum Reagent {
     Tbdspp,
     Sda,
     Tg2,
+    Disulfide,
     Custom,
 }
 
 impl Reagent {
-    pub const ALL: [Reagent; 16] = [
+    pub const ALL: [Reagent; 17] = [
         Reagent::Dss,
         Reagent::Bs3,
         Reagent::Dsg,
@@ -327,6 +328,7 @@ impl Reagent {
         Reagent::Tbdspp,
         Reagent::Sda,
         Reagent::Tg2,
+        Reagent::Disulfide,
         Reagent::Custom,
     ];
 
@@ -347,6 +349,7 @@ impl Reagent {
             Reagent::Tbdspp => "tbdspp",
             Reagent::Sda => "sda",
             Reagent::Tg2 => "tg2",
+            Reagent::Disulfide => "disulfide",
             Reagent::Custom => "custom",
         }
     }
@@ -368,6 +371,7 @@ impl Reagent {
             Reagent::Tbdspp => "TBDSPP / tBu-PhoX (209.972 Da once TFA has removed the tBu groups)",
             Reagent::Sda => "SDA / sulfo-SDA (82.042 Da, photo-crosslinker: amine to any residue)",
             Reagent::Tg2 => "TG2 / transglutaminase 2 (-17.027 Da, enzymatic: lysine to glutamine)",
+            Reagent::Disulfide => "Disulfide bond (S-S, -2.016 Da, cysteine to cysteine)",
             Reagent::Custom => "Custom mass",
         }
     }
@@ -390,6 +394,7 @@ impl Reagent {
             Reagent::Phox | Reagent::Tbdspp => Some(209.97181),
             Reagent::Sda => Some(82.04186),
             Reagent::Tg2 => Some(-17.026549),
+            Reagent::Disulfide => Some(-2.01565),
             Reagent::Custom => None,
         }
     }
@@ -418,7 +423,7 @@ impl Reagent {
             Reagent::Dspu => Some("DSPU"),
             Reagent::Clixlink => Some("cliXlink"),
             Reagent::Phox | Reagent::Tbdspp => Some("PhoX/TBDSPP"),
-            Reagent::Edc | Reagent::Dmtmm | Reagent::Sda | Reagent::Tg2 | Reagent::Custom => None,
+            Reagent::Edc | Reagent::Dmtmm | Reagent::Sda | Reagent::Tg2 | Reagent::Disulfide | Reagent::Custom => None,
         }
     }
 
@@ -574,6 +579,15 @@ pub struct Crosslink {
     pub diagnostic_ions: Vec<LinkerIon>,
     /// Add the bonus of each diagnostic ion found to its match's FDR score
     pub diagnostic_scoring: bool,
+    /// Disulfides: also match the ions of a broken S-S bond (Sage's
+    /// `cleaved_disulfide_ions`, off by default)
+    pub cleaved_disulfide_ions: bool,
+    /// Disulfides: ETD/EThcD spectra, pairs found from their released
+    /// peptides (Sage's `disulfide_etd`, off by default)
+    pub disulfide_etd: bool,
+    /// Match heavy fragments at their isotope peaks too (Sage's
+    /// `fragment_isotopes`); `None`: Sage's default, on for disulfides only
+    pub fragment_isotopes: Option<bool>,
 }
 
 impl Default for Crosslink {
@@ -616,6 +630,9 @@ impl Default for Crosslink {
             valency: 2,
             diagnostic_ions: Reagent::Dss.linker_ions(),
             diagnostic_scoring: sage_core::crosslink::CrosslinkSettings::default().diagnostic_scoring,
+            cleaved_disulfide_ions: sage_core::crosslink::CrosslinkSettings::default().cleaved_disulfide_ions,
+            disulfide_etd: false,
+            fragment_isotopes: None,
         }
     }
 }
@@ -629,6 +646,20 @@ impl Crosslink {
     /// Mass the linker adds to the peptide pair (Da)
     pub fn linker_mass(&self) -> f64 {
         self.reagent.mass().unwrap_or(self.custom_mass)
+    }
+
+    /// Are heavy fragments matched at their isotope peaks too? The choice
+    /// made, else Sage's default: for disulfides only
+    pub fn fragment_isotopes_on(&self) -> bool {
+        self.fragment_isotopes.unwrap_or(self.reagent == Reagent::Disulfide)
+    }
+
+    /// A disulfide links cysteines to each other: set the sites to C, both
+    /// ends alike, no protein N-terminus
+    pub fn cysteine_sites(&mut self) {
+        self.two_sites = false;
+        self.residues = "C".into();
+        self.protein_nterm = false;
     }
 
     /// `precursor_lists`, one path per line, blank lines left out
@@ -728,7 +759,18 @@ impl Crosslink {
                 m.insert("cleavable".into(), self.stubs_json());
             }
         }
-        if self.two_sites {
+        if self.reagent == Reagent::Disulfide {
+            // cysteine to cysteine, whatever the fields say (as Sage reads it)
+            m.insert("residues".into(), json!("C"));
+            m.insert("protein_nterm".into(), json!(false));
+            // only when not Sage's defaults
+            if self.cleaved_disulfide_ions {
+                m.insert("cleaved_disulfide_ions".into(), json!(true));
+            }
+            if self.disulfide_etd {
+                m.insert("disulfide_etd".into(), json!(true));
+            }
+        } else if self.two_sites {
             m.insert("site1".into(), json!(self.site1.to_spec()));
             m.insert("site2".into(), json!(self.site2.to_spec()));
         } else {
@@ -785,6 +827,10 @@ impl Crosslink {
         }
         if self.diagnostic_scoring != sage_core::crosslink::CrosslinkSettings::default().diagnostic_scoring {
             m.insert("diagnostic_scoring".into(), json!(self.diagnostic_scoring));
+        }
+        // only once chosen (absent, Sage decides by the reagent)
+        if let Some(on) = self.fragment_isotopes {
+            m.insert("fragment_isotopes".into(), json!(on));
         }
         Value::Object(m)
     }
@@ -844,6 +890,12 @@ impl Crosslink {
             c.site1 = s1;
             c.site2 = s2;
         }
+        if c.reagent == Reagent::Disulfide {
+            c.cysteine_sites();
+        }
+        c.cleaved_disulfide_ions = bool_or(v.get("cleaved_disulfide_ions"), c.cleaved_disulfide_ions);
+        c.fragment_isotopes = v.get("fragment_isotopes").and_then(Value::as_bool);
+        c.disulfide_etd = bool_or(v.get("disulfide_etd"), c.disulfide_etd);
         c.favor_lysine = bool_or(v.get("favor_lysine"), c.favor_lysine);
         c.allow_cterm_residue = bool_or(v.get("allow_cterm_residue"), c.allow_cterm_residue);
         c.loop_links = bool_or(v.get("loop_links"), c.loop_links);
@@ -2366,6 +2418,36 @@ mod test {
     use super::*;
     use std::path::PathBuf;
 
+    /// The disulfide preset: cysteines, whatever the fields held, and its own
+    /// options only where they differ from Sage's defaults; Sage reads it
+    #[test]
+    fn disulfide_settings() {
+        let mut s = Settings::default();
+        s.crosslink.enabled = true;
+        s.crosslink.reagent = Reagent::Disulfide;
+        // fields left from an NHS ester: written as cysteines all the same
+        s.crosslink.residues = "KSTY".into();
+        let v = s.to_json(&[]);
+        assert_eq!(v["crosslink"]["reagent"], json!("disulfide"));
+        assert_eq!((&v["crosslink"]["residues"], &v["crosslink"]["protein_nterm"]), (&json!("C"), &json!(false)));
+        assert!(v["crosslink"].get("cleaved_disulfide_ions").is_none() && v["crosslink"].get("disulfide_etd").is_none());
+        s.crosslink.cleaved_disulfide_ions = true;
+        s.crosslink.disulfide_etd = true;
+        let v = s.to_json(&[]);
+        assert_eq!(v["crosslink"]["cleaved_disulfide_ions"], json!(true));
+        assert_eq!(v["crosslink"]["disulfide_etd"], json!(true));
+        let core: sage_core::crosslink::CrosslinkSettings = serde_json::from_value(v["crosslink"].clone()).unwrap();
+        assert!(core.validate().is_ok() && core.is_disulfide() && core.disulfide_etd && core.cleaved_disulfide_ions);
+        let back = Settings::from_json(&v).unwrap().crosslink;
+        assert_eq!((back.reagent, back.residues.as_str(), back.protein_nterm), (Reagent::Disulfide, "C", false));
+        assert!(back.disulfide_etd && back.cleaved_disulfide_ions);
+        assert_eq!(Reagent::Disulfide.mass(), Some(-2.01565));
+        assert_eq!(Reagent::Disulfide.core(), Some(sage_core::crosslink::Reagent::Disulfide));
+        // other reagents write neither option
+        let dss = Settings { crosslink: Crosslink { enabled: true, ..Default::default() }, ..Default::default() };
+        assert!(dss.to_json(&[])["crosslink"].get("disulfide_etd").is_none());
+    }
+
     #[test]
     fn mod_targets() {
         for ok in ["C", "M", "^", "^Q", "$", "$K", "[", "[M", "]"] {
@@ -3174,7 +3256,7 @@ P1	3	S	UNIMOD:21
         for r in Reagent::ALL {
             let Some(linker) = r.mass() else { continue };
             let found = QUENCH.iter().filter(|q| MONOLINKS.iter().any(|m| (m.mass - linker - **q).abs() < 1e-5)).count();
-            let none = matches!(r, Reagent::Edc | Reagent::Dmtmm | Reagent::Sda | Reagent::Tg2);
+            let none = matches!(r, Reagent::Edc | Reagent::Dmtmm | Reagent::Sda | Reagent::Tg2 | Reagent::Disulfide);
             assert_eq!(found, if none { 0 } else { 3 }, "{r:?}");
             // its row in the menu holds them
             let row: Vec<&Preset> = MONOLINKS.iter().filter(|m| Some(monolink_group_of(m)) == r.monolink_group()).collect();

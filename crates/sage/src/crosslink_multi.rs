@@ -293,11 +293,11 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                     }
                 }
             }
-            let tally = match_ions(query, &all, max_fragment_charge, tol);
+            let tally = match_ions(query, &all, max_fragment_charge, tol, self.fragment_isotopes);
             if tally.matched() < min_peaks {
                 return;
             }
-            let linked = match_ions(query, &shifted, max_fragment_charge, tol).matched();
+            let linked = match_ions(query, &shifted, max_fragment_charge, tol, self.fragment_isotopes).matched();
             if linked < min_linked {
                 return;
             }
@@ -366,14 +366,14 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                     }
                 }
             }
-            let tally = match_ions(query, &all, max_fragment_charge, tol);
+            let tally = match_ions(query, &all, max_fragment_charge, tol, self.fragment_isotopes);
             if tally.matched() < min_peaks {
                 return;
             }
             let score = tally.score(self.scorer.score_type);
             let amines = amine_ends(favor, peptide, ends, chosen);
             if best.as_ref().is_none_or(|b| score > b.0 || (score == b.0 && amines > b.1)) {
-                let linked = match_ions(query, &stubbed, max_fragment_charge, tol).matched();
+                let linked = match_ions(query, &stubbed, max_fragment_charge, tol, self.fragment_isotopes).matched();
                 best = Some((score, amines, CleavedFit { tally, linked, sites: chosen.to_vec(), doublet }));
             }
         };

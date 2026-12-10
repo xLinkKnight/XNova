@@ -203,10 +203,37 @@ pub enum Reagent {
     /// ε-(γ-glutamyl)lysine isopeptide bond, and releases NH3: no linker atoms,
     /// -17.0265 Da, always lysine to glutamine
     Tg2,
+    /// A disulfide bond: two cysteines joined by their sulfur atoms, two
+    /// hydrogens lost (-2.01565 Da). Always cysteine to cysteine, never a
+    /// terminus, whatever `residues` and `protein_nterm` say. HCD and CID
+    /// break it seldom and weakly, so it is searched as non-cleavable (the
+    /// ions of a broken bond can be matched too:
+    /// [`CrosslinkSettings::cleaved_disulfide_ions`]); ETD breaks it first
+    /// ([`CrosslinkSettings::disulfide_etd`])
+    Disulfide,
 }
 
 /// Zero-length amide bond formation releases one water
 const ZERO_LENGTH: f32 = -18.010565;
+
+/// A disulfide bond: two hydrogens lost (H-2)
+pub const DISULFIDE: f32 = -2.01565;
+
+/// A hydrogen atom
+const HYDROGEN: f32 = 1.007825;
+
+/// What a cysteine of a disulfide carries, against its free thiol, once the
+/// bond broke in HCD or CID (Lu et al., Nat Methods 2015, pLink-SS; Dong et
+/// al., J Proteome Res 2021, NISTmAb): an S-S cleavage leaves a thiol (+0)
+/// on one cysteine and a thioaldehyde (-2H) on the other, a C-S cleavage a
+/// persulfide (+S) and a dehydroalanine (-H2S). Each pair sums to the bond.
+pub const CLEAVED_CYSTEINE: [f32; 4] = [0.0, -2.01565, 31.97207, -33.98772];
+
+/// What a cysteine of a disulfide carries once ETD broke the bond: the
+/// electron it takes leaves a thiol (+0) on one cysteine and a thiyl radical
+/// (-H) on the other. Together they hold one hydrogen more than the bond,
+/// from the electron and a proton.
+pub const RELEASED_CYSTEINE: [f32; 2] = [0.0, -HYDROGEN];
 
 /// What a diazirine's carbene reacts with: every amino acid
 pub const SDA_CARBENE: &str = "ACDEFGHIKLMNPQRSTVWY";
@@ -256,9 +283,9 @@ impl AmineFavor {
         let mut favor = Self::default();
         match settings.hetero_sites() {
             None => {
-                if amine(&settings.residues) {
+                if amine(settings.link_residues()) {
                     favor.roles = SITE1 | SITE2;
-                    if settings.protein_nterm {
+                    if settings.links_protein_nterm() {
                         favor.nterm = SITE1 | SITE2;
                     }
                 }
@@ -329,6 +356,7 @@ impl Reagent {
             Reagent::Sda => 82.04186,
             // isopeptide bond: NH3 released
             Reagent::Tg2 => -AMMONIA,
+            Reagent::Disulfide => DISULFIDE,
         }
     }
 
@@ -350,6 +378,7 @@ impl Reagent {
             Reagent::Tbdspp => "TBDSPP",
             Reagent::Sda => "SDA",
             Reagent::Tg2 => "TG2",
+            Reagent::Disulfide => "disulfide",
         }
     }
 
@@ -437,6 +466,7 @@ impl Reagent {
                 (213.04596, "tagged sulfenic acid"),
             ]),
             Reagent::Tg2 => isopeptide_ions(),
+            Reagent::Disulfide => released_peptide_ions(),
             Reagent::Edc | Reagent::Dmtmm | Reagent::Sda => Vec::new(),
         };
         // A bonus only where it was measured to help (CROSSLINKING.md,
@@ -484,6 +514,27 @@ fn isopeptide_ions() -> Vec<LinkerIon> {
         ion("KQ-NH3", kq - AMMONIA, LinkerIonKind::Ion, "KQ - NH3, C10H15N2O2+"),
         ion("P", 0.0, LinkerIonKind::Partner, "a peptide released whole by the isopeptide bond breaking (the lysine peptide)"),
         ion("P-NH3", -AMMONIA, LinkerIonKind::Partner, "a peptide released by the isopeptide bond breaking, less NH3 (the glutamine peptide)"),
+    ]
+}
+
+/// A disulfide's p ions (pLink-SS): each peptide released whole when the bond
+/// breaks, its cysteine in one of the forms of [`CLEAVED_CYSTEINE`] (HCD,
+/// CID) or [`RELEASED_CYSTEINE`] (ETD). No low-mass ion is known to mark a
+/// disulfide.
+fn released_peptide_ions() -> Vec<LinkerIon> {
+    let ion = |name: &str, mass: f32, description: &str| LinkerIon {
+        name: name.into(),
+        mass,
+        kind: LinkerIonKind::Partner,
+        bonus: 0.0,
+        description: description.into(),
+    };
+    vec![
+        ion("P", 0.0, "a peptide released whole, its cysteine a thiol (S-S broken: HCD, CID, ETD)"),
+        ion("P-2H", CLEAVED_CYSTEINE[1], "a peptide released whole, its cysteine a thioaldehyde (S-S broken: HCD, CID)"),
+        ion("P+S", CLEAVED_CYSTEINE[2], "a peptide released whole, its cysteine a persulfide (C-S broken: HCD, CID)"),
+        ion("P-H2S", CLEAVED_CYSTEINE[3], "a peptide released whole, its cysteine a dehydroalanine (C-S broken: HCD, CID)"),
+        ion("P-H", RELEASED_CYSTEINE[1], "a peptide released whole, its cysteine a thiyl radical (S-S broken: ETD)"),
     ]
 }
 
@@ -651,8 +702,9 @@ impl PrecursorSource {
 #[serde(deny_unknown_fields)]
 pub struct CrosslinkSettings {
     /// Reagent preset (`dss`, `bs3`, `dsg`, `bs2g`, `dsso`, `dsbu`, `dsau`,
-    /// `dspu`, `edc`, `dmtmm`, `clixlink`, `phox`, `tbdspp`, `sda`). Sets the
-    /// linker mass and, for cleavable reagents, the stub masses. Default DSS/BS3.
+    /// `dspu`, `edc`, `dmtmm`, `clixlink`, `phox`, `tbdspp`, `sda`, `tg2`,
+    /// `disulfide`). Sets the linker mass and, for cleavable reagents, the
+    /// stub masses. Default DSS/BS3.
     #[serde(default)]
     pub reagent: Option<Reagent>,
     /// Mass added to the *pair* of peptides when the linker bridges them.
@@ -663,7 +715,8 @@ pub struct CrosslinkSettings {
     /// they replace its preset stubs; not allowed with a non-cleavable one.
     #[serde(default)]
     pub cleavable: Option<CleavableStubs>,
-    /// Residues the linker can react with (both ends alike)
+    /// Residues the linker can react with (both ends alike). A `disulfide`
+    /// always links cysteines, whatever this says.
     #[serde(default = "default_residues")]
     pub residues: String,
     /// Heterobifunctional chemistry: what the *first* end reacts with, as
@@ -677,12 +730,14 @@ pub struct CrosslinkSettings {
     /// (EDC/DMTMM: `"DE]"`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site2: Option<String>,
-    /// Allow the linker to react with the protein N-terminal amine
+    /// Allow the linker to react with the protein N-terminal amine (never a
+    /// `disulfide`)
     #[serde(default = "default_true")]
     pub protein_nterm: bool,
     /// Allow linking the C-terminal residue of a peptide that is not at the
     /// protein C-terminus. Normally false: a crosslinked K/R is not cleaved
     /// by trypsin, so it can't be the C-terminal residue of an internal peptide.
+    /// A `disulfide` blocks no protease, and always allows it.
     #[serde(default)]
     pub allow_cterm_residue: bool,
     /// When a K (or the free protein N-terminus) and an S, T or Y explain a
@@ -785,6 +840,48 @@ pub struct CrosslinkSettings {
     /// On unless set to `false`.
     #[serde(default = "default_true")]
     pub diagnostic_scoring: bool,
+    /// Disulfides (`reagent` `disulfide`): also match the ions of a bond that
+    /// broke in the collision cell, as pLink-SS does: the fragments of each
+    /// peptide (every ion type searched) that hold its cysteine, without the
+    /// partner and in one of the forms of [`CLEAVED_CYSTEINE`] (pb and py
+    /// ions; with `disulfide_etd` also [`RELEASED_CYSTEINE`]). They count
+    /// with each peptide's other matched ions in its score, for targets and
+    /// decoys alike, and none is required. A loop-link's ring, once open,
+    /// gives ions that hold one of its cysteines. They are fragments of one
+    /// peptide, matched at their monoisotopic peak. Off by default: these
+    /// ions are weak (1-5% of the intensity in NIST's NISTmAb spectra), and
+    /// on the NISTmAb runs of PRIDE PXD023358 matching them cost 6% (three
+    /// Lumos runs) and 24% (three Q Exactive runs) of the crosslink-spectrum
+    /// matches at 1% FDR, though on the Lumos runs they found the CH1 bond
+    /// (20 matches), whose 7.9 kDa species the default misses. Other
+    /// reagents ignore it.
+    #[serde(default)]
+    pub cleaved_disulfide_ions: bool,
+    /// Disulfides in ETD or EThcD spectra (`reagent` `disulfide` only): ETD
+    /// breaks the S-S bond before the backbone and releases both peptides,
+    /// one with a thiol, the other with a thiyl radical ([`RELEASED_CYSTEINE`]),
+    /// as SlinkS uses them (Liu, van Breukelen & Heck, Mol Cell Proteomics
+    /// 2014). Each pair is then found from a released peptide's peak, its
+    /// partner's mass following from the precursor, and the partner's own
+    /// released peak counts as evidence (`stub_peaks`); a pair needs no
+    /// linked ions (`min_linked_peaks`). Loop-links release nothing and are
+    /// searched as before. For ETD and EThcD spectra only: HCD and CID break
+    /// the bond seldom, and most disulfides would be missed. Off by default.
+    #[serde(default)]
+    pub disulfide_etd: bool,
+    /// Also match a heavy fragment ion at the isotope peaks its averagine
+    /// envelope makes about as tall as its monoisotopic peak, or taller (up
+    /// to [`fragment_isotope_steps`]: one from 0.9 kDa, two from 2.8 kDa,
+    /// three from 4.6 kDa). In spectra with few centroids, or centroided at
+    /// modest resolution, a fragment of several kDa often lacks its
+    /// monoisotopic peak, and deisotoping cannot recover it: it joins a peak
+    /// to the next lighter one only when that one is taller. Each ion still
+    /// counts once, with its most intense peak. Absent: on for `disulfide`
+    /// (NIST's NISTmAb species weigh 2 to 8 kDa, and the monoisotopic peaks
+    /// of their linked fragments held 3-40% of the intensity their isotope
+    /// peaks held), off for other reagents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment_isotopes: Option<bool>,
     /// The precursors each MS2 spectrum is searched at, see
     /// [`PrecursorSource`]: `ms1` (the default: the instrument's, and the
     /// isotope envelopes XNova finds inside the isolation window of its MS1
@@ -842,6 +939,9 @@ impl Default for CrosslinkSettings {
             min_linked_peaks: default_linked_peaks(),
             diagnostic_ions: None,
             diagnostic_scoring: true,
+            cleaved_disulfide_ions: false,
+            disulfide_etd: false,
+            fragment_isotopes: None,
             precursors: PrecursorSource::Ms1,
             precursor_lists: Vec::new(),
             labels: Vec::new(),
@@ -867,6 +967,62 @@ impl CrosslinkSettings {
 
     pub fn is_cleavable(&self) -> bool {
         self.stubs().is_some()
+    }
+
+    /// Is the reagent a disulfide bond?
+    pub fn is_disulfide(&self) -> bool {
+        self.reagent == Some(Reagent::Disulfide)
+    }
+
+    /// The residues both ends of a homobifunctional linker react with:
+    /// `residues`, or a disulfide's cysteines
+    pub fn link_residues(&self) -> &str {
+        if self.is_disulfide() {
+            "C"
+        } else {
+            &self.residues
+        }
+    }
+
+    /// Does a homobifunctional linker take the protein N-terminal amine?
+    /// `protein_nterm`, and never for a disulfide
+    pub fn links_protein_nterm(&self) -> bool {
+        self.protein_nterm && !self.is_disulfide()
+    }
+
+    /// [`Self::link_residues`] in Sage's site notation, with `[` when the
+    /// linker takes the protein N-terminus
+    pub fn link_site_spec(&self) -> String {
+        let mut spec = self.link_residues().to_string();
+        if self.links_protein_nterm() {
+            spec.push('[');
+        }
+        spec
+    }
+
+    /// Are heavy fragments also matched at their isotope peaks
+    /// (`fragment_isotopes`; absent, only for disulfides)?
+    pub fn matches_fragment_isotopes(&self) -> bool {
+        self.fragment_isotopes.unwrap_or(self.is_disulfide())
+    }
+
+    /// The forms a disulfide's cysteine may take in a fragment once the bond
+    /// broke, besides carrying its partner: with `disulfide_etd`, those ETD
+    /// leaves ([`RELEASED_CYSTEINE`]); with `cleaved_disulfide_ions`, those
+    /// HCD and CID leave ([`CLEAVED_CYSTEINE`]). Empty for other reagents.
+    pub fn cleaved_cysteine_forms(&self) -> Vec<f32> {
+        let mut forms: Vec<f32> = Vec::new();
+        if !self.is_disulfide() {
+            return forms;
+        }
+        let etd = if self.disulfide_etd { &RELEASED_CYSTEINE[..] } else { &[] };
+        let hcd = if self.cleaved_disulfide_ions { &CLEAVED_CYSTEINE[..] } else { &[] };
+        for &form in etd.iter().chain(hcd) {
+            if !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+        forms
     }
 
     /// The diagnostic ions: `diagnostic_ions`, or else the reagent's (DSS/BS3
@@ -920,6 +1076,9 @@ impl CrosslinkSettings {
                 "crosslink: set either `reagent`, or a custom `mass` (+ `cleavable`), not both"
                     .into(),
             );
+        }
+        if self.disulfide_etd && !self.is_disulfide() {
+            return Err("crosslink.disulfide_etd searches disulfides: it needs `reagent` `disulfide`".into());
         }
         // `cleavable` may override the stub masses of an MS-cleavable preset
         if self.cleavable.is_some() && self.reagent.is_some_and(|r| r.stubs().is_none()) {
@@ -1039,6 +1198,7 @@ impl CrosslinkSettings {
             Reagent::Phox | Reagent::Tbdspp => (8, 0), // C8H3O5P
             Reagent::Sda => (5, 0),                  // C5H6O
             Reagent::Tg2 => (0, 0),                  // -NH3
+            Reagent::Disulfide => (0, 0),            // -H2
         }
     }
 
@@ -1067,6 +1227,8 @@ impl CrosslinkSettings {
             (Some(Reagent::Sda), _) => "Formula:C5H6O".into(),
             // isopeptide bond: one NH3 lost
             (Some(Reagent::Tg2), _) => "Formula:H-3N-1".into(),
+            // two hydrogens lost (PSI-MOD's L-cystine cross-link, MOD:00034)
+            (Some(Reagent::Disulfide), _) => "Formula:H-2".into(),
             (None, Some(mass)) => format!("{mass:+}"),
         }
     }
@@ -1112,7 +1274,7 @@ impl CrosslinkSettings {
     /// (see [`CrosslinkSettings::allow_cterm_residue`]).
     pub fn link_site_roles(&self, peptide: &Peptide) -> Vec<(usize, u8)> {
         let Some((site1, site2)) = self.hetero_sites() else {
-            let sites = self.sites_of(peptide, self.residues.as_bytes(), self.protein_nterm, false);
+            let sites = self.sites_of(peptide, self.link_residues().as_bytes(), self.links_protein_nterm(), false);
             return sites.into_iter().map(|s| (s, SITE1 | SITE2)).collect();
         };
         let mut roles = std::collections::BTreeMap::<usize, u8>::new();
@@ -1137,8 +1299,11 @@ impl CrosslinkSettings {
             if !residues.contains(aa) || blocked {
                 continue;
             }
+            // a disulfide blocks no protease: a cysteine ends a peptide only
+            // where the enzyme rules let a cleavage follow it
             if i + 1 == n
                 && !self.allow_cterm_residue
+                && !self.is_disulfide()
                 && !matches!(peptide.position, Position::Cterm | Position::Full)
             {
                 continue;
@@ -1364,7 +1529,8 @@ pub struct CrosslinkMatch {
     pub pairs_scored: u32,
     /// MS-cleavable linkers: number of stub-peptide (doublet) peaks supporting
     /// the pair: 2 of the peptide the doublet was found for, and up to 3 of
-    /// its partner (short, long and alternative stub)
+    /// its partner (short, long and alternative stub). Disulfides searched
+    /// for ETD (`disulfide_etd`): its peptides seen released, 1 or 2.
     pub stub_peaks: u8,
     /// The crosslinker's diagnostic ions found in the spectrum: bit `i` for
     /// the `i`-th of [`CrosslinkSettings::linker_ions`]. Set for the matches
@@ -1391,8 +1557,9 @@ pub struct CrosslinkMatch {
     /// Pairs: their standard deviation; NaN with fewer than two
     pub partner_sd: f32,
     /// MS-cleavable pairs: the share of the spectrum's peak intensity in the
-    /// stub-peptide peaks of both peptides (0 to 1); NaN for other matches.
-    /// Reported, not scored.
+    /// stub-peptide peaks of both peptides (0 to 1); disulfide pairs searched
+    /// for ETD, in their released peptides; NaN for other matches. Reported,
+    /// not scored.
     pub stub_intensity: f32,
     /// Pairs: what the partner's evidence ([`partner_terms`]) adds to
     /// [`rank_score`]. Set by the FDR when it ranks the pairs by it
@@ -1616,6 +1783,55 @@ pub fn cleaved_loop_ions(
     (all, ring)
 }
 
+/// Theoretical (neutral) ions of `peptide` that hold residue `site`, once
+/// with each of `forms` added: a disulfide's fragments whose cysteine lost its
+/// partner when the bond broke (pb and py ions, see
+/// [`CrosslinkSettings::cleaved_cysteine_forms`])
+pub fn site_form_ions(peptide: &Peptide, mods: &Modifications, kinds: &[Kind], site: usize, forms: &[f32]) -> Vec<(Kind, f32)> {
+    let mut ions = Vec::new();
+    for &kind in kinds {
+        let n_terminal = matches!(kind, Kind::A | Kind::B | Kind::C);
+        for (idx, ion) in IonSeries::new(peptide, kind, mods).enumerate() {
+            let holds = if n_terminal { idx >= site } else { idx < site };
+            if holds {
+                ions.extend(forms.iter().map(|form| (kind, ion.monoisotopic_mass + form)));
+            }
+        }
+    }
+    ions
+}
+
+/// Theoretical (neutral) ions of a disulfide loop-link whose bond broke,
+/// between cysteines `first < second`, besides those [`chain_ions`] gives
+/// the intact ring: a backbone cleavage inside the opened ring separates
+/// fragments, which hold one cysteine in one of `forms`; and fragments
+/// holding both cysteines carry each of `both` (an ETD-opened ring: the
+/// thiol and the thiyl radical, a hydrogen more than the bond).
+pub fn opened_ring_ions(
+    peptide: &Peptide,
+    mods: &Modifications,
+    kinds: &[Kind],
+    first: usize,
+    second: usize,
+    forms: &[f32],
+    both: &[f32],
+) -> Vec<(Kind, f32)> {
+    let mut ions = Vec::new();
+    for &kind in kinds {
+        let n_terminal = matches!(kind, Kind::A | Kind::B | Kind::C);
+        let holds = |site: usize, idx: usize| if n_terminal { idx >= site } else { idx < site };
+        for (idx, ion) in IonSeries::new(peptide, kind, mods).enumerate() {
+            let shifts = match (holds(first, idx), holds(second, idx)) {
+                (false, false) => continue,
+                (true, true) => both,
+                _ => forms,
+            };
+            ions.extend(shifts.iter().map(|s| (kind, ion.monoisotopic_mass + s)));
+        }
+    }
+    ions
+}
+
 fn frag_charge_bound(max_fragment_charge: Option<u8>, precursor_charge: u8) -> u8 {
     // Same rule as the linear search in `scoring.rs`
     precursor_charge
@@ -1623,23 +1839,45 @@ fn frag_charge_bound(max_fragment_charge: Option<u8>, precursor_charge: u8) -> u
         .max(2)
 }
 
+/// Expected +1 Da isotopes per Da of a fragment (averagine; see
+/// [`crate::precursor_finder::averagine`])
+const ISOTOPES_PER_DA: f32 = 5.4138e-4;
+
+/// The isotope peaks a heavy fragment of neutral `mass` is also matched at
+/// (`fragment_isotopes`): those of its averagine envelope up to its most
+/// intense, at most 5. The envelope's +1 isotopes are a Poisson count of
+/// mean `5.4138e-4 x mass`, whose mode is the mean rounded down; up to the
+/// mean rounded: none below 924 Da, one to 2,770, two to 4,617, three to
+/// 6,465.
+pub fn fragment_isotope_steps(mass: f32) -> usize {
+    ((mass * ISOTOPES_PER_DA).round().max(0.0) as usize).min(5)
+}
+
+/// The most intense peak of an ion of neutral `mass` at `charge`, and which
+/// isotope peak it is (0: the monoisotopic): at its monoisotopic m/z, and
+/// with `isotopes` at those of its first [`fragment_isotope_steps`] isotope
+/// peaks too
+fn ion_peak(query: &ProcessedSpectrum, mass: f32, charge: u8, tolerance: Tolerance, isotopes: bool) -> Option<(usize, usize)> {
+    let steps = if isotopes { fragment_isotope_steps(mass) } else { 0 };
+    (0..=steps)
+        .filter_map(|k| {
+            let mz = (mass + k as f32 * NEUTRON) / charge as f32;
+            select_most_intense_peak(&query.masses, &query.intensities, mz, tolerance, None).map(|i| (i, k))
+        })
+        .max_by(|a, b| query.intensities[a.0].total_cmp(&query.intensities[b.0]))
+}
+
 fn match_ions(
     query: &ProcessedSpectrum,
     ions: &[(Kind, f32)],
     max_fragment_charge: u8,
     tolerance: Tolerance,
+    isotopes: bool,
 ) -> Tally {
     let mut tally = Tally::default();
     for &(kind, mass) in ions {
         for charge in 1..max_fragment_charge {
-            let mz = mass / charge as f32;
-            if let Some(idx) = select_most_intense_peak(
-                &query.masses,
-                &query.intensities,
-                mz,
-                tolerance,
-                None,
-            ) {
+            if let Some((idx, _)) = ion_peak(query, mass, charge, tolerance, isotopes) {
                 let intensity = query.intensities[idx];
                 match kind {
                     Kind::A | Kind::B | Kind::C => {
@@ -1707,42 +1945,102 @@ pub struct CrosslinkScorer<'a, 'db> {
     pub(crate) amine_favor: AmineFavor,
     /// The crosslinker's diagnostic ions ([`CrosslinkSettings::linker_ions`])
     linker_ions: Vec<LinkerIon>,
+    /// A disulfide's cysteine in fragments once the bond broke
+    /// ([`CrosslinkSettings::cleaved_cysteine_forms`]); empty otherwise
+    cleaved: Vec<f32>,
+    /// What fragments holding both cysteines of an opened disulfide
+    /// loop-link carry besides the bond's own mass: ETD's thiol and thiyl
+    /// radical (`disulfide_etd`)
+    ring_both: Vec<f32>,
+    /// Disulfides: which peptides have a cysteine that can link, by
+    /// database index. Only these take part in the seed search: most
+    /// peptides have no cysteine, and would take the seats of those that do.
+    linkable: Option<Vec<bool>>,
+    /// Match heavy fragments at their isotope peaks too
+    /// ([`CrosslinkSettings::matches_fragment_isotopes`])
+    fragment_isotopes: bool,
 }
 
 impl<'a, 'db> CrosslinkScorer<'a, 'db> {
     pub fn new(scorer: &'a Scorer<'db>, settings: &'a CrosslinkSettings) -> Self {
+        let etd = settings.is_disulfide() && settings.disulfide_etd;
         Self {
             scorer,
             settings,
             kernel: None,
             amine_favor: AmineFavor::of(settings),
             linker_ions: settings.linker_ions().into_iter().take(32).collect(),
+            cleaved: settings.cleaved_cysteine_forms(),
+            ring_both: if etd { vec![RELEASED_CYSTEINE[0] + RELEASED_CYSTEINE[1]] } else { Vec::new() },
+            linkable: settings
+                .is_disulfide()
+                .then(|| scorer.db.peptides.par_iter().map(|p| !settings.link_sites(p).is_empty()).collect()),
+            fragment_isotopes: settings.matches_fragment_isotopes(),
         }
     }
 
-    /// The diagnostic ions of match `m` in `query`: bit `i` for the `i`-th of
+    /// The matched fragments of chain `p`, linked at `site` to a partner
+    /// `partner` Da heavy: those of [`chain_ions`] (heavy ones at their
+    /// isotope peaks too, with `fragment_isotopes`), and for a disulfide the
+    /// fragments whose cysteine lost the partner ([`site_form_ions`]). These
+    /// are fragments of one peptide, light, and are matched at their
+    /// monoisotopic peak: their isotope peaks only add chance matches.
+    fn pair_chain_tally(&self, query: &ProcessedSpectrum, p: &Peptide, site: usize, partner: f32, max_fc: u8) -> Tally {
+        let db = self.scorer.db;
+        let tol = self.scorer.fragment_tol;
+        let shift = partner + self.settings.linker_mass();
+        let ions = chain_ions(p, &db.modifications, &db.ion_kinds, Link::Single { site, shift });
+        let tally = match_ions(query, &ions, max_fc, tol, self.fragment_isotopes);
+        if self.cleaved.is_empty() {
+            return tally;
+        }
+        let cleaved = site_form_ions(p, &db.modifications, &db.ion_kinds, site, &self.cleaved);
+        tally.combine(&match_ions(query, &cleaved, max_fc, tol, false))
+    }
+
+    /// The fragments of a disulfide loop-link that only an opened ring gives
+    /// ([`opened_ring_ions`]); empty for other reagents
+    fn ring_ions(&self, p: &Peptide, first: usize, second: usize) -> Vec<(Kind, f32)> {
+        if self.cleaved.is_empty() && self.ring_both.is_empty() {
+            return Vec::new();
+        }
+        let db = self.scorer.db;
+        opened_ring_ions(p, &db.modifications, &db.ion_kinds, first, second, &self.cleaved, &self.ring_both)
+    }
+
     /// [`CrosslinkMatch::stub_intensity`]: of an MS-cleavable pair, the share
     /// of the spectrum's peak intensity in the peaks of either peptide with
     /// any stub of the linker's arms, at charges 1 to the precursor's minus one
     /// (the stub-peptide ions are charge-reduced precursors, found as the
-    /// search finds the doublets); each peak counts once. NaN for other matches.
+    /// search finds the doublets); of a disulfide pair searched for ETD
+    /// (`disulfide_etd`), in its two released peptides, each with a thiol or
+    /// a thiyl radical. Each peak counts once. NaN for other matches.
     pub fn stub_intensity(&self, query: &ProcessedSpectrum, m: &CrosslinkMatch) -> f32 {
-        let (LinkKind::Inter, Some(beta), Some(stubs)) = (m.kind, m.beta, self.settings.stubs()) else {
+        let (LinkKind::Inter, Some(beta)) = (m.kind, m.beta) else {
             return f32::NAN;
+        };
+        // what each peptide carries once the linker broke: an MS-cleavable
+        // linker's stubs, or what ETD leaves on a disulfide's cysteines
+        let forms: Vec<f32> = match self.settings.stubs() {
+            Some(stubs) => stubs.arms().iter().flat_map(ArmStubs::all).collect(),
+            None if self.settings.is_disulfide() && self.settings.disulfide_etd => RELEASED_CYSTEINE.to_vec(),
+            None => return f32::NAN,
         };
         let total: f32 = query.intensities.iter().sum();
         if total <= 0.0 {
             return f32::NAN;
         }
         let db = self.scorer.db;
-        let arms = stubs.arms();
         let windows: Vec<(f32, f32)> = [m.alpha, beta]
             .iter()
             .flat_map(|&p| {
                 let mass = db[p].monoisotopic;
-                arms.iter()
-                    .flat_map(move |arm| [arm.short, arm.long].into_iter().chain(arm.alt.iter().copied()).map(move |s| mass + s))
-                    .collect::<Vec<_>>()
+                forms.iter().map(move |s| mass + s)
+            })
+            // a heavy peptide's isotope peaks too (`fragment_isotopes`)
+            .flat_map(|stubbed| {
+                let steps = if self.fragment_isotopes { fragment_isotope_steps(stubbed) } else { 0 };
+                (0..=steps).map(move |k| stubbed + k as f32 * NEUTRON)
             })
             .map(|stubbed| self.scorer.fragment_tol.bounds(stubbed))
             .collect();
@@ -1762,6 +2060,7 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
         stubbed / total
     }
 
+    /// The diagnostic ions of match `m` in `query`: bit `i` for the `i`-th of
     /// [`CrosslinkSettings::linker_ions`]. Ions at a fixed m/z come from the
     /// raw peaks ([`ProcessedSpectrum::markers`], looked up before the
     /// top-N cut); the peaks of the pair (the other peptide plus a mass, for
@@ -1785,9 +2084,7 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                 }
                 LinkerIonKind::Partner => others.iter().any(|&other| {
                     (1..max_fc).any(|z| {
-                        let mz = (other + ion.mass) / z as f32;
-                        select_most_intense_peak(&query.masses, &query.intensities, mz, self.scorer.fragment_tol, None)
-                            .is_some()
+                        ion_peak(query, other + ion.mass, z, self.scorer.fragment_tol, self.fragment_isotopes).is_some()
                     })
                 }),
             };
@@ -1830,11 +2127,13 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
             }
         }
 
+        let linkable = |ix: u32| self.linkable.as_ref().is_none_or(|l| l[ix as usize]);
         let mut hits = counts
             .iter()
             .enumerate()
             .filter(|(_, &c)| c >= MIN_SEED_PEAKS)
             .map(|(i, &c)| (c, (i + candidates.pre_idx_lo) as u32))
+            .filter(|&(_, ix)| linkable(ix))
             .collect::<Vec<_>>();
 
         let k = self.settings.candidates.min(hits.len());
@@ -1863,26 +2162,13 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
         sites_b: &[(usize, u8)],
         max_fragment_charge: u8,
     ) -> Option<PairEval> {
-        let db = self.scorer.db;
-        let kinds = &db.ion_kinds;
-        let linker = self.settings.linker_mass();
-        let tol = self.scorer.fragment_tol;
         let min_peaks = self.settings.min_chain_peaks;
 
         let tallies = |p: &Peptide, other: &Peptide, sites: &[(usize, u8)]| {
             sites
                 .iter()
                 .map(|&(site, roles)| {
-                    let ions = chain_ions(
-                        p,
-                        &db.modifications,
-                        kinds,
-                        Link::Single {
-                            site,
-                            shift: other.monoisotopic + linker,
-                        },
-                    );
-                    (site, roles, match_ions(query, &ions, max_fragment_charge, tol))
+                    (site, roles, self.pair_chain_tally(query, p, site, other.monoisotopic, max_fragment_charge))
                 })
                 .filter(|(_, _, t)| t.matched() >= min_peaks)
                 .collect::<Vec<_>>()
@@ -1949,7 +2235,11 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                         shift: self.settings.linker_mass(),
                     },
                 );
-                let tally = match_ions(query, &ions, max_fragment_charge, self.scorer.fragment_tol);
+                let tol = self.scorer.fragment_tol;
+                // a disulfide's ring may open: fragments of one peptide, at their
+                // monoisotopic peak (see `pair_chain_tally`)
+                let tally = match_ions(query, &ions, max_fragment_charge, tol, self.fragment_isotopes)
+                    .combine(&match_ions(query, &self.ring_ions(a, first, second), max_fragment_charge, tol, false));
                 if tally.matched() < self.settings.min_chain_peaks {
                     continue;
                 }
@@ -1984,8 +2274,9 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
         spectra: &[&ProcessedSpectrum],
         done: &(dyn Fn(&ProcessedSpectrum) + Sync),
     ) -> Vec<Vec<CrosslinkMatch>> {
+        // the doublet search and the ETD disulfide search use no chain kernel
         let kernel = match self.kernel {
-            Some(kernel) if kernel.batches() && !self.settings.is_cleavable() => kernel,
+            Some(kernel) if kernel.batches() && !self.settings.is_cleavable() && !self.settings.disulfide_etd => kernel,
             _ => {
                 return crate::parallel::par_map_in_order(spectra, |query| {
                     let found = self.score(query);
@@ -2090,6 +2381,9 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
 
         if cfg.is_cleavable() {
             return self.score_cleavable(query);
+        }
+        if cfg.is_disulfide() && cfg.disulfide_etd {
+            return self.score_released(query);
         }
         if let Some(kernel) = self.kernel {
             return self.score_reflect(query, kernel);
@@ -2478,7 +2772,13 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                 (m.alpha_linked, m.beta_linked) = self.linked_peaks(query, m);
             }
             let min = self.settings.min_linked_peaks;
-            found.retain(|m| m.alpha_linked >= min && (m.beta.is_none() || m.beta_linked >= min));
+            // ETD disulfides: a pair is evidenced by its released peptides instead
+            let released = self.settings.is_disulfide() && self.settings.disulfide_etd;
+            found.retain(|m| match m.beta {
+                Some(_) if released => true,
+                Some(_) => m.alpha_linked >= min && m.beta_linked >= min,
+                None => m.alpha_linked >= min,
+            });
         }
         // multivalent species compete with the pairs and loop-links for the spectrum
         // (their linked ions are checked per peptide while scoring)
@@ -2545,11 +2845,13 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
     /// libraries): every backbone ion of both peptides, at each charge the
     /// search matches, at its most intense peak within the fragment tolerance.
     /// Ions containing a link site carry the partner peptide and the linker
-    /// or, for MS-cleavable linkers, one of the linker's stubs; of these
-    /// forms the one with the most intense peak is kept. Loop-links: ions
-    /// containing both sites carry the linker (cleavable: or both arms'
-    /// stubs), ions containing one site exist only for cleavable linkers (with
-    /// a stub).
+    /// or, for MS-cleavable linkers, one of the linker's stubs (a disulfide's
+    /// cysteine: a form its broken bond leaves, see
+    /// [`CrosslinkSettings::cleaved_cysteine_forms`]); of these forms the one
+    /// with the most intense peak is kept. Loop-links: ions containing both
+    /// sites carry the linker (cleavable: or both arms' stubs; an ETD-opened
+    /// disulfide: a hydrogen more), ions containing one site exist only for
+    /// cleavable linkers (with a stub) and disulfides (with a form).
     pub fn annotate(&self, query: &ProcessedSpectrum, m: &CrosslinkMatch) -> Vec<LinkedFragment> {
         let db = self.scorer.db;
         let mods = &db.modifications;
@@ -2586,33 +2888,43 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                         .iter()
                         .filter(|&&site| if n_terminal { idx >= site } else { idx < site })
                         .count();
+                    // a disulfide's cysteine may also have lost its partner
+                    let cleaved = self.cleaved.iter().copied();
                     let shifts: Vec<f32> = match (sites.len(), inside) {
                         (_, 0) => vec![0.0],
-                        (1, _) => std::iter::once(partner + linker).chain(stubs.iter().copied()).collect(),
-                        (_, 1) => stubs.clone(),
-                        _ => std::iter::once(linker).chain(loop_both.iter().copied()).collect(),
+                        (1, _) => std::iter::once(partner + linker).chain(stubs.iter().copied()).chain(cleaved).collect(),
+                        (_, 1) => stubs.iter().copied().chain(cleaved).collect(),
+                        _ => std::iter::once(linker)
+                            .chain(loop_both.iter().copied())
+                            .chain(self.ring_both.iter().copied())
+                            .collect(),
                     };
                     let number = if n_terminal { idx + 1 } else { len.saturating_sub(1 + idx) };
                     for charge in 1..max_fc {
-                        let mut best: Option<(usize, f32)> = None;
+                        let mut best: Option<(usize, f32, usize)> = None;
                         for &shift in &shifts {
-                            let mz = (ion.monoisotopic_mass + shift) / charge as f32;
-                            if let Some(peak) =
-                                select_most_intense_peak(&query.masses, &query.intensities, mz, tol, None)
+                            // a disulfide's broken-bond forms at their monoisotopic
+                            // peak only, as they are scored (`pair_chain_tally`)
+                            let broken = inside > 0 && (self.cleaved.contains(&shift) || self.ring_both.contains(&shift));
+                            let isotopes = self.fragment_isotopes && !broken;
+                            if let Some((peak, isotope)) =
+                                ion_peak(query, ion.monoisotopic_mass + shift, charge, tol, isotopes)
                             {
-                                if best.map_or(true, |(b, _)| query.intensities[peak] > query.intensities[b]) {
-                                    best = Some((peak, shift));
+                                if best.map_or(true, |(b, _, _)| query.intensities[peak] > query.intensities[b]) {
+                                    best = Some((peak, shift, isotope));
                                 }
                             }
                         }
-                        if let Some((peak, shift)) = best {
+                        if let Some((peak, shift, isotope)) = best {
                             let fragment_charge = query.charges[peak].max(charge);
                             out.push(LinkedFragment {
                                 peptide: which,
                                 kind,
                                 number: number as u16,
                                 charge: fragment_charge,
-                                mz: (ion.monoisotopic_mass + shift) / fragment_charge as f32 + crate::mass::PROTON,
+                                // the peak matched: the monoisotopic one, or an isotope peak of a heavy ion
+                                mz: (ion.monoisotopic_mass + shift + isotope as f32 * NEUTRON) / fragment_charge as f32
+                                    + crate::mass::PROTON,
                                 intensity: query.intensities[peak],
                                 linked: shift != 0.0,
                                 shift,
@@ -2640,14 +2952,22 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
         let max_fc = frag_charge_bound(self.scorer.max_fragment_charge, m.charge);
         let count = |peptide: &Peptide, link: Link| {
             let ions = linked_ions(peptide, &db.modifications, &db.ion_kinds, link);
-            match_ions(query, &ions, max_fc, self.scorer.fragment_tol).matched()
+            match_ions(query, &ions, max_fc, self.scorer.fragment_tol, self.fragment_isotopes).matched()
         };
         let linker = self.settings.linker_mass();
         let a = &db[m.alpha];
         match m.beta {
             None => {
-                let link = Link::Loop { first: m.alpha_site as usize, second: m.beta_site as usize, shift: linker };
-                (count(a, link), 0)
+                let (first, second) = (m.alpha_site as usize, m.beta_site as usize);
+                let link = Link::Loop { first, second, shift: linker };
+                let mut linked = count(a, link);
+                // ETD opens a disulfide's ring before the backbone breaks:
+                // its ring ions are the link's evidence too
+                if self.settings.disulfide_etd {
+                    let ring = self.ring_ions(a, first, second);
+                    linked += match_ions(query, &ring, max_fc, self.scorer.fragment_tol, false).matched();
+                }
+                (linked, 0)
             }
             Some(beta) => {
                 let b = &db[beta];
@@ -2720,7 +3040,7 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                     }
                 }
             }
-            let tally = match_ions(query, &ions, max_fragment_charge, self.scorer.fragment_tol);
+            let tally = match_ions(query, &ions, max_fragment_charge, self.scorer.fragment_tol, self.fragment_isotopes);
             if tally.matched() < self.settings.min_chain_peaks {
                 continue;
             }
@@ -2773,11 +3093,11 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
                         &arms[arm_second],
                         self.settings.linker_mass(),
                     );
-                    let tally = match_ions(query, &all, max_fragment_charge, tol);
+                    let tally = match_ions(query, &all, max_fragment_charge, tol, self.fragment_isotopes);
                     if tally.matched() < self.settings.min_chain_peaks {
                         continue;
                     }
-                    let ring_matched = match_ions(query, &ring, max_fragment_charge, tol).matched();
+                    let ring_matched = match_ions(query, &ring, max_fragment_charge, tol, self.fragment_isotopes).matched();
                     if ring_matched < self.settings.min_linked_peaks {
                         continue;
                     }
@@ -2790,6 +3110,169 @@ impl<'a, 'db> CrosslinkScorer<'a, 'db> {
             }
         }
         best
+    }
+
+    /// Disulfides in ETD and EThcD spectra (`disulfide_etd`), found as SlinkS
+    /// finds them (Liu, van Breukelen & Heck, Mol Cell Proteomics 2014).
+    ///
+    /// 1. ETD breaks the S-S bond before the backbone and releases both
+    ///    peptides, charge-reduced: one with a thiol, the other with a thiyl
+    ///    radical ([`RELEASED_CYSTEINE`]). Each peak, at each charge below
+    ///    the precursor's, is tried as either.
+    /// 2. A released peptide's mass gives peptide A, and the precursor that
+    ///    of its partner: `m(B) = M - m(A) - linker`, in a window as wide as
+    ///    the precursor tolerance plus A's peak. B's own released peak counts
+    ///    as evidence (`stub_peaks`: 1, or 2 with it) and is not required: a
+    ///    2+ precursor releases only one charged peptide.
+    /// 3. Each pair is scored as the non-cleavable search scores it
+    ///    ([`Self::score_pair`]): a fragment that holds a cysteine carries
+    ///    the partner, or a form the broken bond leaves
+    ///    ([`CrosslinkSettings::cleaved_cysteine_forms`]). It needs no
+    ///    linked ions (`min_linked_peaks`): the released peptides are its
+    ///    evidence of the link.
+    ///
+    /// Loop-links release nothing: they are searched as the non-cleavable
+    /// search does, with the opened ring's ions as their linked ions.
+    fn score_released(&self, query: &ProcessedSpectrum) -> Vec<CrosslinkMatch> {
+        let sc = self.scorer;
+        let cfg = self.settings;
+        let db = sc.db;
+        let hypotheses = self.precursor_charges(query);
+        if hypotheses.is_empty() || db.peptides.is_empty() {
+            return Vec::new();
+        }
+        let min_peptide_mass = db.peptides[0].monoisotopic;
+        let linker = cfg.linker_mass();
+        let [thiol, thiyl] = RELEASED_CYSTEINE;
+
+        let mut found: Vec<CrosslinkMatch> = Vec::new();
+        let mut pairs_scored = 0u32;
+        for (precursor, mass, charge, iso_lo, iso_hi) in hypotheses {
+            let max_fc = frag_charge_bound(sc.max_fragment_charge, charge);
+            // the released peptides share the precursor's charges less the one
+            // the electron neutralised
+            let peaks = neutral_candidates(query, charge.saturating_sub(1).max(1));
+            let has_peak = |target: f32| -> bool {
+                let (lo, hi) = sc.fragment_tol.bounds(target);
+                let i = peaks.partition_point(|&x| x < lo);
+                i < peaks.len() && peaks[i] <= hi
+            };
+            // a heavy peptide's isotope peaks count too (`fragment_isotopes`)
+            let steps = |mass: f32| if self.fragment_isotopes { fragment_isotope_steps(mass) } else { 0 };
+            let released = |p: &Peptide| {
+                RELEASED_CYSTEINE.iter().any(|&form| {
+                    let mass = p.monoisotopic + form;
+                    (0..=steps(mass)).any(|k| has_peak(mass + k as f32 * NEUTRON))
+                })
+            };
+            // each pair and loop-link once per precursor hypothesis
+            let mut seen: HashSet<(u32, u32)> = HashSet::new();
+            for iso in iso_lo..=iso_hi {
+                let m = mass - iso as f32 * NEUTRON;
+                let (plo, phi) = sc.precursor_tol.bounds(m);
+
+                // loop-links: one peptide plus the bond explains the precursor
+                if cfg.loop_links && !db.two_databases() {
+                    let start = db.peptides.partition_point(|p| p.monoisotopic < plo - linker);
+                    for (offset, a) in db.peptides[start..]
+                        .iter()
+                        .take_while(|p| p.monoisotopic <= phi - linker)
+                        .take(MAX_PARTNERS_PER_SEED)
+                        .enumerate()
+                    {
+                        let ix = (start + offset) as u32;
+                        let sites = cfg.link_site_roles(a);
+                        if sites.len() < 2 || !seen.insert((ix, u32::MAX)) {
+                            continue;
+                        }
+                        pairs_scored += 1;
+                        if let Some((score, first, second, tally)) = self.score_loop(query, a, &sites, max_fc) {
+                            let calc = a.monoisotopic + linker;
+                            found.push(CrosslinkMatch {
+                                psm_id: CSM_COUNTER.fetch_add(1, Ordering::Relaxed),
+                                spec_id: query.id.clone(),
+                                file_id: query.file_id,
+                                kind: LinkKind::Loop,
+                                class: PairClass::of(a.decoy, a.decoy),
+                                alpha: PeptideIx(ix),
+                                beta: None,
+                                alpha_site: first as u16,
+                                beta_site: second as u16,
+                                intra_protein: true,
+                                charge,
+                                precursor,
+                                rt: query.scan_start_time,
+                                expmass: mass,
+                                calcmass: calc,
+                                precursor_ppm: ppm_delta(mass, iso, calc),
+                                isotope_error: iso as f32 * NEUTRON,
+                                hyperscore: score,
+                                alpha_score: score,
+                                alpha_matched: tally.matched(),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+
+                // pairs: a released peptide, either way round (and with a heavy
+                // one, the peak one of its isotope peaks), and its partner
+                for &peak in &peaks {
+                    for (form, isotope) in [thiol, thiyl].into_iter().flat_map(|f| (0..=steps(peak)).map(move |k| (f, k))) {
+                        let mass_a = peak - isotope as f32 * NEUTRON - form;
+                        let mass_b = m - mass_a - linker;
+                        if mass_a < min_peptide_mass || mass_b < min_peptide_mass {
+                            continue;
+                        }
+                        // B's mass is as uncertain as the precursor and A's peak
+                        let (flo, fhi) = sc.fragment_tol.bounds(peak);
+                        let fa = (fhi - flo) / 2.0;
+                        let (b_lo, b_hi) = (plo - mass_a - linker - fa, phi - mass_a - linker + fa);
+                        for ix_a in self.peptides_with_mass(mass_a) {
+                            let a = &db.peptides[ix_a];
+                            let sites_a = cfg.link_site_roles(a);
+                            if sites_a.is_empty() {
+                                continue;
+                            }
+                            let start = db.peptides.partition_point(|p| p.monoisotopic < b_lo);
+                            for (offset, b) in db.peptides[start..]
+                                .iter()
+                                .take_while(|p| p.monoisotopic <= b_hi)
+                                .take(MAX_PARTNERS_PER_SEED)
+                                .enumerate()
+                            {
+                                let ix_b = start + offset;
+                                let (pa, pb) = (PeptideIx(ix_a as u32), PeptideIx(ix_b as u32));
+                                // the pair must fit the precursor
+                                let calc = a.monoisotopic + b.monoisotopic + linker;
+                                if calc < plo || calc > phi || !db.may_crosslink(pa, pb) {
+                                    continue;
+                                }
+                                let key = (pa.0.min(pb.0), pa.0.max(pb.0));
+                                if !seen.insert(key) {
+                                    continue;
+                                }
+                                let sites_b = cfg.link_site_roles(b);
+                                if sites_b.is_empty() {
+                                    continue;
+                                }
+                                pairs_scored += 1;
+                                let Some(eval) = self.score_pair(query, a, b, &sites_a, &sites_b, max_fc) else {
+                                    continue;
+                                };
+                                let pair = self.inter_match(query, pa, pb, &eval, charge, mass, iso);
+                                found.push(CrosslinkMatch {
+                                    precursor,
+                                    stub_peaks: released(a) as u8 + released(b) as u8,
+                                    ..pair
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.finalize(query, found, pairs_scored)
     }
 
     /// Search for an MS-cleavable crosslink (DSSO, DSBU, ...).
@@ -3183,6 +3666,16 @@ pub fn make_kernel(
             log::info!(
                 "crosslink backend `{:?}` does not apply to MS-cleavable reagents; \
                  using the CPU doublet search",
+                settings.backend
+            );
+        }
+        return Ok(None);
+    }
+    if settings.is_disulfide() && settings.disulfide_etd {
+        if settings.backend != Backend::Cpu {
+            log::info!(
+                "crosslink backend `{:?}` does not apply to the ETD disulfide search (disulfide_etd); \
+                 using the CPU search of the released peptides",
                 settings.backend
             );
         }
@@ -7471,5 +7964,271 @@ mod test {
         assert_eq!(links, 2, "first two CSMs describe the same crosslink");
         assert_eq!(m[0].crosslink_q, m[1].crosslink_q);
         assert!(m[3].spectrum_q >= m[0].spectrum_q);
+    }
+
+    fn disulfide() -> CrosslinkSettings {
+        CrosslinkSettings { reagent: Some(Reagent::Disulfide), ..Default::default() }
+    }
+
+    /// Two cysteine peptides and the distractors (which have no cysteine)
+    fn disulfide_fixture() -> (IndexedDatabase, Peptide, Peptide) {
+        let a = peptide("GLECVSTAAMQR", "PROT_A", Position::Internal);
+        let b = peptide("TDYHFPNEWCLIR", "PROT_B", Position::Internal);
+        let mut targets = distractors(400);
+        targets.push(a.clone());
+        targets.push(b.clone());
+        (database(targets), a, b)
+    }
+
+    fn pair_of(db: &IndexedDatabase, hit: &CrosslinkMatch) -> Vec<(String, usize)> {
+        let seq = |ix: PeptideIx| String::from_utf8(db[ix].sequence.to_vec()).unwrap();
+        let mut found = vec![(seq(hit.alpha), hit.alpha_site as usize), (seq(hit.beta.unwrap()), hit.beta_site as usize)];
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn disulfide_preset_links_cysteines() {
+        let cfg = disulfide();
+        assert!(cfg.validate().is_ok());
+        assert!((cfg.linker_mass() - DISULFIDE).abs() < 1e-6);
+        assert!(!cfg.is_cleavable() && !cfg.is_heterobifunctional());
+        // cysteines, whatever `residues` (K by default) and `protein_nterm` say
+        assert_eq!((cfg.link_residues(), cfg.links_protein_nterm()), ("C", false));
+        assert_eq!(cfg.link_site_spec(), "C");
+        // a protein N-terminal peptide: neither its K nor its N-terminus, but
+        // every cysteine, its last residue too (a disulfide blocks no protease)
+        let p = peptide("KCAGCEC", "P", Position::Nterm);
+        assert_eq!(cfg.link_sites(&p), vec![1, 4, 6]);
+        assert!(!AmineFavor::of(&cfg).any());
+        assert_eq!(cfg.proforma_linker(), "Formula:H-2");
+        assert_eq!(cfg.linker_composition(), (0, 0));
+        // the peptides a broken bond releases, as the pair's diagnostic ions
+        let ions = cfg.linker_ions();
+        let names: Vec<&str> = ions.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["P", "P-2H", "P+S", "P-H2S", "P-H"]);
+        assert!(ions.iter().all(|i| i.kind == LinkerIonKind::Partner && i.bonus == 0.0));
+        // each cleavage's two forms make up the bond; ETD's hold a hydrogen more
+        assert!((CLEAVED_CYSTEINE[0] + CLEAVED_CYSTEINE[1] - DISULFIDE).abs() < 1e-4);
+        assert!((CLEAVED_CYSTEINE[2] + CLEAVED_CYSTEINE[3] - DISULFIDE).abs() < 1e-4);
+        assert!((RELEASED_CYSTEINE[0] + RELEASED_CYSTEINE[1] - DISULFIDE - HYDROGEN).abs() < 1e-4);
+        // the forms the scoring matches: none by default (the intact bond's ions
+        // only), the broken bond's on request, ETD's with the ETD search
+        assert!(cfg.cleaved_cysteine_forms().is_empty());
+        let on = CrosslinkSettings { cleaved_disulfide_ions: true, ..disulfide() };
+        assert_eq!(on.cleaved_cysteine_forms(), CLEAVED_CYSTEINE.to_vec());
+        let etd = CrosslinkSettings { disulfide_etd: true, ..disulfide() };
+        assert!(etd.validate().is_ok());
+        assert_eq!(etd.cleaved_cysteine_forms(), RELEASED_CYSTEINE.to_vec());
+        let both = CrosslinkSettings { disulfide_etd: true, cleaved_disulfide_ions: true, ..disulfide() };
+        assert_eq!(both.cleaved_cysteine_forms(), vec![0.0, -HYDROGEN, -2.01565, 31.97207, -33.98772]);
+        // other reagents: none of it, and no ETD search
+        assert!(CrosslinkSettings::default().cleaved_cysteine_forms().is_empty());
+        let err = CrosslinkSettings { disulfide_etd: true, ..Default::default() }.validate().unwrap_err();
+        assert!(err.contains("disulfide"), "{err}");
+        // the configuration
+        let read: CrosslinkSettings = serde_json::from_str(r#"{"reagent": "disulfide", "disulfide_etd": true}"#).unwrap();
+        assert_eq!(read.reagent, Some(Reagent::Disulfide));
+        assert!(read.disulfide_etd && !read.cleaved_disulfide_ions);
+    }
+
+    #[test]
+    fn broken_bond_ions_add_to_a_disulfide_pair() {
+        let (db, a, b) = disulfide_fixture();
+        let sc = scorer(&db);
+        let kinds = [Kind::B, Kind::Y];
+        // the intact pair's fragments, and those of each peptide whose cysteine
+        // kept a thioaldehyde or a persulfide when the bond broke
+        let mut ions = chain_ions(&a, &db.modifications, &kinds, Link::Single { site: 3, shift: b.monoisotopic + DISULFIDE });
+        ions.extend(chain_ions(&b, &db.modifications, &kinds, Link::Single { site: 9, shift: a.monoisotopic + DISULFIDE }));
+        let broken = [CLEAVED_CYSTEINE[1], CLEAVED_CYSTEINE[2]];
+        ions.extend(site_form_ions(&a, &db.modifications, &kinds, 3, &broken));
+        ions.extend(site_form_ions(&b, &db.modifications, &kinds, 9, &broken));
+        let query = spectrum(a.monoisotopic + b.monoisotopic + DISULFIDE, 3, &ions);
+
+        let search = |cfg: &CrosslinkSettings| {
+            let hits = CrosslinkScorer::new(&sc, cfg).score(&query);
+            assert_eq!(hits.len(), 1, "{hits:?}");
+            assert_eq!(pair_of(&db, &hits[0]), vec![("GLECVSTAAMQR".to_string(), 3), ("TDYHFPNEWCLIR".to_string(), 9)]);
+            hits.into_iter().next().unwrap()
+        };
+        let cfg = CrosslinkSettings { cleaved_disulfide_ions: true, ..disulfide() };
+        let on = search(&cfg);
+        let off = search(&disulfide());
+        assert!(
+            on.alpha_matched + on.beta_matched > off.alpha_matched + off.beta_matched + 10,
+            "on {} + {}, off {} + {}",
+            on.alpha_matched,
+            on.beta_matched,
+            off.alpha_matched,
+            off.beta_matched
+        );
+        assert!(on.hyperscore > off.hyperscore);
+        // the intact ions are the linked ones either way
+        assert_eq!(on.alpha_linked + on.beta_linked, off.alpha_linked + off.beta_linked);
+        // the annotated fragments show the broken bond's forms
+        let fragments = CrosslinkScorer::new(&sc, &cfg).annotate(&query, &on);
+        for form in broken {
+            assert!(fragments.iter().any(|f| (f.shift - form).abs() < 1e-4), "no fragment with {form}");
+        }
+    }
+
+    /// An ETD spectrum of a disulfide-linked pair: the two released peptides
+    /// (A with a thiol, B with a thiyl radical, at charges 1 and 2), and each
+    /// peptide's fragments with its cysteine in that form; no fragment keeps
+    /// the bond
+    fn etd_spectrum(db: &IndexedDatabase, a: &Peptide, b: &Peptide, released: bool) -> ProcessedSpectrum {
+        let kinds = [Kind::B, Kind::Y];
+        let [thiol, thiyl] = RELEASED_CYSTEINE;
+        let mut ions = chain_ions(a, &db.modifications, &kinds, Link::Single { site: 3, shift: thiol });
+        ions.extend(chain_ions(b, &db.modifications, &kinds, Link::Single { site: 9, shift: thiyl }));
+        if released {
+            ions.push((Kind::Y, a.monoisotopic + thiol));
+            ions.push((Kind::Y, b.monoisotopic + thiyl));
+        }
+        spectrum(a.monoisotopic + b.monoisotopic + DISULFIDE, 3, &ions)
+    }
+
+    #[test]
+    fn etd_finds_a_disulfide_from_its_released_peptides() {
+        let (db, a, b) = disulfide_fixture();
+        let sc = scorer(&db);
+        let query = etd_spectrum(&db, &a, &b, true);
+        let etd = CrosslinkSettings { disulfide_etd: true, ..disulfide() };
+        let hits = CrosslinkScorer::new(&sc, &etd).score(&query);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let hit = &hits[0];
+        assert_eq!(hit.kind, LinkKind::Inter);
+        assert_eq!(hit.class, PairClass::TT);
+        assert_eq!(pair_of(&db, hit), vec![("GLECVSTAAMQR".to_string(), 3), ("TDYHFPNEWCLIR".to_string(), 9)]);
+        assert!(hit.precursor_ppm.abs() < 1.0, "ppm {}", hit.precursor_ppm);
+        // both released peptides seen; no fragment kept the bond
+        assert_eq!(hit.stub_peaks, 2);
+        assert_eq!((hit.alpha_linked, hit.beta_linked), (0, 0));
+        assert!(hit.stub_intensity > 0.0 && hit.stub_intensity < 1.0, "{}", hit.stub_intensity);
+        // the released peptides are diagnostic ions too: P (thiol) and P-H (thiyl)
+        let names: Vec<String> = etd.linker_ions().into_iter().map(|i| i.name).collect();
+        let bit = |name: &str| 1u32 << names.iter().position(|n| n == name).unwrap();
+        assert_ne!(hit.diagnostic & bit("P"), 0);
+        assert_ne!(hit.diagnostic & bit("P-H"), 0);
+
+        // the HCD search needs fragments that keep the bond
+        let hcd = CrosslinkScorer::new(&sc, &disulfide()).score(&query);
+        assert!(hcd.iter().all(|m| m.kind != LinkKind::Inter), "{hcd:?}");
+        // and the ETD search a released peptide
+        let unreleased = etd_spectrum(&db, &a, &b, false);
+        let none = CrosslinkScorer::new(&sc, &etd).score(&unreleased);
+        assert!(none.iter().all(|m| m.kind != LinkKind::Inter), "{none:?}");
+    }
+
+    #[test]
+    fn opened_ring_ions_hold_one_cysteine() {
+        let p = peptide("AGCPPCAGK", "P", Position::Internal);
+        let mods = Modifications::default();
+        let forms = CLEAVED_CYSTEINE;
+        let both = [DISULFIDE + HYDROGEN];
+        let ions = opened_ring_ions(&p, &mods, &[Kind::B], 2, 5, &forms, &both);
+        // b3 to b5 hold the first cysteine only, b6 to b8 both
+        let plain: Vec<f32> = IonSeries::new(&p, Kind::B, &mods).map(|i| i.monoisotopic_mass).collect();
+        assert_eq!(ions.len(), 3 * forms.len() + 3 * both.len());
+        assert!(ions.iter().any(|&(_, m)| (m - (plain[2] + CLEAVED_CYSTEINE[1])).abs() < 1e-3));
+        assert!(ions.iter().any(|&(_, m)| (m - (plain[5] + DISULFIDE + HYDROGEN)).abs() < 1e-3));
+        assert!(ions.iter().all(|&(_, m)| (m - plain[0]).abs() > 1.0 && (m - plain[1]).abs() > 1.0));
+        // y ions: y4 to y6 (residues 3 to 8 and up) hold the second only
+        let y = opened_ring_ions(&p, &mods, &[Kind::Y], 2, 5, &forms, &[]);
+        assert_eq!(y.len(), 3 * forms.len());
+    }
+
+    #[test]
+    fn etd_opens_a_disulfide_loop() {
+        // a loop-link between C5 and C15 (0-based 4 and 14), with flanking sequence
+        let l = peptide("AEFGCDSTWKLMNPCSTVKGYEDFAR", "PROT_L", Position::Internal);
+        let mut targets = distractors(400);
+        targets.push(l.clone());
+        let db = database(targets);
+        let sc = scorer(&db);
+        let kinds = [Kind::B, Kind::Y];
+        // the ring opened by ETD: no fragment carries the intact bond; those
+        // inside the ring hold one cysteine (a thiol or a thiyl radical), those
+        // holding both carry a hydrogen more than the bond
+        let [thiol, thiyl] = RELEASED_CYSTEINE;
+        // the ions outside the ring
+        let mut ions: Vec<(Kind, f32)> = Vec::new();
+        for kind in kinds {
+            for (idx, ion) in IonSeries::new(&l, kind, &db.modifications).enumerate() {
+                if (kind == Kind::B && idx < 4) || (kind == Kind::Y && idx >= 14) {
+                    ions.push((kind, ion.monoisotopic_mass));
+                }
+            }
+        }
+        ions.extend(opened_ring_ions(&l, &db.modifications, &kinds, 4, 14, &[thiol, thiyl], &[thiol + thiyl]));
+        let query = spectrum(l.monoisotopic + DISULFIDE, 3, &ions);
+        let etd = CrosslinkSettings { disulfide_etd: true, ..disulfide() };
+        let hits = CrosslinkScorer::new(&sc, &etd).score(&query);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].kind, LinkKind::Loop);
+        assert_eq!((hits[0].alpha_site, hits[0].beta_site), (4, 14));
+        assert!(hits[0].alpha_linked >= etd.min_linked_peaks, "{:?}", hits[0]);
+        // the HCD search wants fragments that keep the bond (without isotope
+        // peaks: an opened ring's ions, a hydrogen heavier, sit within 5 mDa
+        // of the intact ring's second isotope peaks)
+        let hcd = CrosslinkSettings { fragment_isotopes: Some(false), ..disulfide() };
+        let hcd = CrosslinkScorer::new(&sc, &hcd).score(&query);
+        assert!(hcd.is_empty(), "{hcd:?}");
+    }
+
+    #[test]
+    fn heavy_fragments_reach_their_most_intense_isotope() {
+        // up to the averagine envelope's mode: none below 924 Da, one to 2,770, ...
+        assert_eq!(fragment_isotope_steps(500.0), 0);
+        assert_eq!(fragment_isotope_steps(920.0), 0);
+        assert_eq!(fragment_isotope_steps(930.0), 1);
+        assert_eq!(fragment_isotope_steps(2700.0), 1);
+        assert_eq!(fragment_isotope_steps(2800.0), 2);
+        assert_eq!(fragment_isotope_steps(5000.0), 3);
+        assert_eq!(fragment_isotope_steps(50_000.0), 5);
+        // on for disulfides unless set, off for other reagents unless set
+        assert!(disulfide().matches_fragment_isotopes());
+        assert!(!CrosslinkSettings::default().matches_fragment_isotopes());
+        assert!(!CrosslinkSettings { fragment_isotopes: Some(false), ..disulfide() }.matches_fragment_isotopes());
+        assert!(CrosslinkSettings { fragment_isotopes: Some(true), ..Default::default() }.matches_fragment_isotopes());
+        let read: CrosslinkSettings = serde_json::from_str(r#"{"reagent": "dss", "fragment_isotopes": true}"#).unwrap();
+        assert_eq!(read.fragment_isotopes, Some(true));
+    }
+
+    #[test]
+    fn a_disulfide_pair_without_its_heavy_monoisotopic_peaks() {
+        // a spectrum whose linked fragments (each carries the other peptide,
+        // so all weigh over 1.2 kDa) show only their most intense isotope peak
+        let (db, a, b) = disulfide_fixture();
+        let sc = scorer(&db);
+        let kinds = [Kind::B, Kind::Y];
+        let mut ions = Vec::new();
+        for (p, site, other) in [(&a, 3, &b), (&b, 9, &a)] {
+            let plain = chain_ions(p, &db.modifications, &kinds, Link::Single { site, shift: 0.0 });
+            let linked = chain_ions(p, &db.modifications, &kinds, Link::Single { site, shift: other.monoisotopic + DISULFIDE });
+            for (plain, linked) in plain.into_iter().zip(linked) {
+                if plain == linked {
+                    ions.push(plain);
+                } else {
+                    let (kind, mass) = linked;
+                    ions.push((kind, mass + fragment_isotope_steps(mass) as f32 * NEUTRON));
+                }
+            }
+        }
+        let query = spectrum(a.monoisotopic + b.monoisotopic + DISULFIDE, 3, &ions);
+        let on = CrosslinkScorer::new(&sc, &disulfide()).score(&query);
+        assert_eq!(on.len(), 1, "{on:?}");
+        assert_eq!(pair_of(&db, &on[0]), vec![("GLECVSTAAMQR".to_string(), 3), ("TDYHFPNEWCLIR".to_string(), 9)]);
+        assert!(on[0].alpha_linked >= 2 && on[0].beta_linked >= 2, "{:?}", on[0]);
+        // the annotated fragments are the isotope peaks matched
+        let fragments = CrosslinkScorer::new(&sc, &disulfide()).annotate(&query, &on[0]);
+        let linked: Vec<&LinkedFragment> = fragments.iter().filter(|f| f.linked).collect();
+        assert!(!linked.is_empty());
+        assert!(linked.iter().all(|f| query.masses.iter().any(|&m| (f.mz - PROTON - m).abs() < 0.02)), "{linked:?}");
+        // without them, no linked fragment is seen and the pair is not reported
+        let off = CrosslinkSettings { fragment_isotopes: Some(false), ..disulfide() };
+        let hits = CrosslinkScorer::new(&sc, &off).score(&query);
+        assert!(hits.iter().all(|m| m.kind != LinkKind::Inter), "{hits:?}");
     }
 }

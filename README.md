@@ -33,7 +33,7 @@ Download `XNova-vX.Y.Z-windows-x64.zip` from the [latest release](https://github
 
 ## What XNova does
 
-- **Crosslink searches** with non-cleavable (DSS, BS3, DSG, BS2G, PhoX, TBDSPP), MS-cleavable (DSSO, DSBU, DSAU, DSPU, cliXlink) and zero-length or heterobifunctional reagents (EDC, DMTMM, SDA, TG2), from purified complexes to whole proteomes: [how it searches](docs/features.md#the-sage-algorithm-adapted-to-crosslinks), [the crosslinkers](docs/features.md#non-cleavable-and-ms-cleavable-crosslinkers-with-asymmetric-handling), [multivalent crosslinks](docs/features.md#multivalent-crosslinks).
+- **Crosslink searches** with non-cleavable (DSS, BS3, DSG, BS2G, PhoX, TBDSPP), MS-cleavable (DSSO, DSBU, DSAU, DSPU, cliXlink) and zero-length or heterobifunctional reagents (EDC, DMTMM, SDA, TG2), and disulfide bonds, from purified complexes to whole proteomes: [how it searches](docs/features.md#the-sage-algorithm-adapted-to-crosslinks), [the crosslinkers](docs/features.md#non-cleavable-and-ms-cleavable-crosslinkers-with-asymmetric-handling), [multivalent crosslinks](docs/features.md#multivalent-crosslinks).
 - **Thermo `.raw`, mzML, MGF and Bruker timsTOF `.d` files**, read directly, with ion mobility: [data](docs/features.md#thermo-and-bruker-data-with-ion-mobility).
 - **CPU and GPU search backends:** [backends](docs/features.md#cpu-reflect-and-gpu-backends).
 - **Quantification**, also of crosslinks: label-free, TMT and SILAC: [quantification](docs/features.md#label-free-and-isobaric-quantification), [isotope incorporation](docs/features.md#isotope-incorporation-searches).

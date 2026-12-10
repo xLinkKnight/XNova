@@ -63,8 +63,8 @@ fn reagent_cv(ctx: &ExportContext) -> String {
         (Some(Reagent::Dsso), _) => ("XLMOD", "XLMOD:02126", "DSSO"),
         (Some(Reagent::Dsbu), _) => ("XLMOD", "XLMOD:02120", "BuUrBu"),
         // not in XLMOD (nor Unimod): named, with their masses in the cleavage
-        // terms (TG2's isopeptide bond has neither)
-        (Some(r @ (Reagent::Dsau | Reagent::Dspu | Reagent::Tg2)), _) => {
+        // terms (TG2's isopeptide bond and a disulfide bond have neither)
+        (Some(r @ (Reagent::Dsau | Reagent::Dspu | Reagent::Tg2 | Reagent::Disulfide)), _) => {
             return ms("MS:1001460", "unknown modification", Some(r.name()))
         }
         (Some(Reagent::Dmtmm), _) => ("XLMOD", "XLMOD:02208", "DMTMM"),
@@ -262,10 +262,7 @@ fn now() -> String {
 /// Sage site notation
 fn end_sites(ctx: &ExportContext) -> (String, String) {
     ctx.settings.hetero_sites().unwrap_or_else(|| {
-        let mut s = ctx.settings.residues.clone();
-        if ctx.settings.protein_nterm {
-            s.push('[');
-        }
+        let s = ctx.settings.link_site_spec();
         (s.clone(), s)
     })
 }

@@ -824,7 +824,7 @@ impl Runner {
             let name = xl.reagent.map(|r| r.name().to_string()).unwrap_or_else(|| "custom crosslinker".into());
             let sites = match xl.hetero_sites() {
                 Some((s1, s2)) => format!("{} to {}", crate::summary::site_text(&s1), crate::summary::site_text(&s2)),
-                None => format!("{}{}", xl.residues, if xl.protein_nterm { " and protein N-termini" } else { "" }),
+                None => format!("{}{}", xl.link_residues(), if xl.links_protein_nterm() { " and protein N-termini" } else { "" }),
             };
             // favor_lysine, said where an end chooses between K and S/T/Y
             let on = sage_core::crosslink::CrosslinkSettings { favor_lysine: true, ..xl.clone() };
@@ -833,8 +833,15 @@ impl Runner {
                 (true, false) => "; K not favoured on equal scores",
                 _ => "",
             };
+            let disulfide = match (xl.is_disulfide(), xl.cleaved_disulfide_ions, xl.disulfide_etd) {
+                (false, ..) => "",
+                (true, true, false) => "; ions of a broken S-S bond scored",
+                (true, false, false) => "; ions of a broken S-S bond not scored",
+                (true, true, true) => "; ETD/EThcD search of the released peptides; ions of a broken S-S bond scored",
+                (true, false, true) => "; ETD/EThcD search of the released peptides",
+            };
             info!(
-                "crosslinker: {} ({:.4} Da{}) on {}; loop-links {}; multivalent {}{}",
+                "crosslinker: {} ({:.4} Da{}) on {}; loop-links {}; multivalent {}{}{}",
                 name,
                 xl.linker_mass(),
                 if xl.is_cleavable() { ", MS-cleavable" } else { "" },
@@ -844,7 +851,8 @@ impl Runner {
                     Some(v) if v >= 2 => format!("up to {v} linkers"),
                     _ => "off".into(),
                 },
-                ties
+                ties,
+                disulfide
             );
             match xl.precursors {
                 sage_core::crosslink::PrecursorSource::Instrument => {}

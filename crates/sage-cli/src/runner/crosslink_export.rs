@@ -444,6 +444,8 @@ fn proxl_linker(settings: &CrosslinkSettings) -> (&'static str, Option<&'static 
         Some(Reagent::Sda) => ("sda", Some("C5H6O"), Some(3.9)),
         // an isopeptide bond, as zero-length as EDC's amide
         Some(Reagent::Tg2) => ("tg2", None, Some(0.0)),
+        // a bond between two cysteines, no linker atoms
+        Some(Reagent::Disulfide) => ("disulfide", None, Some(0.0)),
         None if settings.mass.is_some() => ("custom", None, None),
         None => ("dss", Some("C8H10O2"), Some(11.4)),
     }
@@ -629,10 +631,7 @@ pub fn proxl_xml(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> Option<Stri
     }
     x.push_str("</crosslink_masses><linked_ends>");
     let (site1, site2) = ctx.settings.hetero_sites().unwrap_or_else(|| {
-        let mut s = ctx.settings.residues.clone();
-        if ctx.settings.protein_nterm {
-            s.push('[');
-        }
+        let s = ctx.settings.link_site_spec();
         (s.clone(), s)
     });
     x.push_str(&linked_end(&site1));

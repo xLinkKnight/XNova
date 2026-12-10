@@ -10,6 +10,9 @@ before. Two strategies are used, chosen by the reagent:
 * **Zero-length / heterobifunctional** reagents (**EDC**, **DMTMM**, **SDA**, the
   enzyme **TG2**, custom `site1`/`site2`): ends that react with different groups - see
   [Heterobifunctional and zero-length reagents](#heterobifunctional-and-zero-length-reagents-edc-dmtmm-sda-tg2).
+* **Disulfide bonds** (`"reagent": "disulfide"`): cysteine to cysteine, searched as
+  non-cleavable with the ions of a broken bond, or from the peptides ETD releases - see
+  [Disulfide bonds](#disulfide-bonds).
 
 ```json
 {
@@ -30,7 +33,7 @@ before. Two strategies are used, chosen by the reagent:
 
 | key | default | meaning |
 |---|---|---|
-| `reagent` | none | preset: `dss`, `bs3`, `dsg`, `bs2g`, `dsso`, `dsbu`, `dsau`, `dspu`, `clixlink`, `phox`, `tbdspp`, `edc`, `dmtmm`, `sda`, `tg2`. Sets the linker mass (and stub masses for cleavable reagents, sites for EDC/DMTMM/SDA/TG2, and the diagnostic ions) |
+| `reagent` | none | preset: `dss`, `bs3`, `dsg`, `bs2g`, `dsso`, `dsbu`, `dsau`, `dspu`, `clixlink`, `phox`, `tbdspp`, `edc`, `dmtmm`, `sda`, `tg2`, `disulfide`. Sets the linker mass (and stub masses for cleavable reagents, sites for EDC/DMTMM/SDA/TG2, cysteines for a disulfide, and the diagnostic ions) |
 | `mass` | `138.06808` | custom reagents only (not with `reagent`): mass added to the *pair* of peptides; may be negative down to -20 for zero-length couplings (-18.010565) |
 | `cleavable` | none | MS-cleavable stub masses: `{"short": .., "long": .., "alt": [..]}`; `short + long` must equal the linker mass. An asymmetric linker adds its second arm as `"other": {"short": .., "long": .., "alt": [..]}`; then each arm's short stub + the other arm's long stub must equal the linker mass. Required for custom cleavable reagents; with a cleavable preset it replaces the preset stubs |
 | `backend` | `"cpu"` | non-cleavable search algorithm / hardware: `cpu`, `reflect`, `gpu`, `auto` - see [Choosing a backend](#choosing-a-backend) |
@@ -48,10 +51,13 @@ before. Two strategies are used, chosen by the reagent:
 | `retention_time` | `true` | after the FDR, check each two-peptide match's retention time against a model of the pair's retention time learned from the confident pairs; a match more than 5 robust standard deviations off keeps its row with q = 1, see [FDR](#fdr-of-crosslink-searches). `false`: no check |
 | `precursors` | `"ms1"` | the precursors each MS2 spectrum is searched at, see [Precursors](#precursors): `ms1` the instrument's and those XNova finds in the MS1 scans; `instrument` the instrument's only; `file` the instrument's and those of `precursor_lists` |
 | `precursor_lists` | none | `precursors` `"file"`: another program's lists (PepPre, Crux Bullseye, or a table), as files or folders |
-| `residues` | `"K"` | residues the linker reacts with (e.g. `"KST"`) |
-| `protein_nterm` | `true` | allow linking the protein N-terminal amine |
+| `residues` | `"K"` | residues the linker reacts with (e.g. `"KST"`); a `disulfide` always links C |
+| `protein_nterm` | `true` | allow linking the protein N-terminal amine (never a `disulfide`) |
 | `site1`, `site2` | none | heterobifunctional chemistry, set both: what each end reacts with, as residue letters plus `[` (protein N-terminus) and `]` (protein C-terminus). Replaces `residues` / `protein_nterm`; overrides a reagent's sites |
-| `allow_cterm_residue` | `false` | allow linking a peptide's C-terminal residue when it is not the protein C-terminus |
+| `allow_cterm_residue` | `false` | allow linking a peptide's C-terminal residue when it is not the protein C-terminus (a `disulfide` always may: it blocks no protease) |
+| `cleaved_disulfide_ions` | `true` | `disulfide`: also match each peptide's fragments whose cysteine lost its partner (a thiol, thioaldehyde, persulfide or dehydroalanine; pLink-SS's pb and py ions), see [Disulfide bonds](#disulfide-bonds) |
+| `disulfide_etd` | `false` | `disulfide`, **ETD or EThcD spectra only**: find each pair from the two peptides ETD releases when it breaks the bond, see [ETD and EThcD](#etd-and-ethcd-the-released-peptides) |
+| `fragment_isotopes` | on for `disulfide`, else off | also match a heavy fragment at the isotope peaks its envelope makes about as tall as its monoisotopic peak, or taller, see [Heavy fragments](#heavy-fragments-their-isotope-peaks) |
 | `favor_lysine` | `true` | when a K (or the free protein N-terminus) and an S, T or Y explain a spectrum equally well, link the K, see [Ties between link sites](#ties-between-link-sites). `false`: the residue nearer the peptide's N-terminus |
 | `loop_links` | `true` | also search loop-links (both ends of the linker on one peptide) |
 | `multivalent` | off | also search species held together by 2 up to this many linkers (`2`–`4`), see [Multivalent crosslinks](#multivalent-crosslinks). Non-cleavable and MS-cleavable linkers; the search space grows steeply, so use it with small protein sets |
@@ -415,6 +421,184 @@ enters cells (Jiang et al., Angew. Chem. 2022, doi:10.1002/anie.202113937). The
 TFA step before IMAC removes them and leaves PhoX's crosslink, so both presets add
 **209.97181 Da** (C8H3O5P; Unimod's "Xlink:DSPP[210]", UNIMOD:2058). Neither is
 MS-cleavable.
+
+## Disulfide bonds
+
+```json
+"crosslink": { "reagent": "disulfide" }
+```
+
+A disulfide bond joins two cysteines by their sulfur atoms and loses two
+hydrogens: **-2.01565 Da** (H-2), with no linker atoms (ProForma
+`Formula:H-2`). The preset always links a cysteine to a cysteine, whatever
+`residues` and `protein_nterm` say, and never a terminus; a cysteine may be a
+peptide's last residue, as a disulfide blocks no protease. Loop-links are
+bonds within one peptide (CxxC motifs), and the multivalent search finds two or
+three peptides joined by two bonds, such as an antibody's hinge: two copies of
+one peptide joined twice (`"multivalent": 2`).
+
+Only peptides with a cysteine that can link take part in the seed search (most
+peptides have none, and would take the seats of those that do), and heavy
+fragments are matched at their isotope peaks too (see
+[Heavy fragments](#heavy-fragments-their-isotope-peaks)).
+
+**Sample preparation** (Lu et al., Nat Methods 2015, pLink-SS; Liu et al., Mol
+Cell Proteomics 2014, SlinkS; Dong et al., J Proteome Res 2021, NISTmAb):
+- Do not reduce. Block the free cysteines (N-ethylmaleimide, or iodoacetamide)
+  and search the block as a **variable** modification on C. A fixed
+  modification on C leaves no cysteine to link; sage.exe warns about it.
+- Digest at pH 6.5 or below, or with pepsin at low pH, so that the bonds do
+  not reshuffle; disulfide-rich proteins digest better with a second protease
+  (Glu-C, Asp-N).
+
+**Search settings.** Disulfide-linked species are often large: NIST's native
+NISTmAb species range from a 19-residue peptide bonded to `CK` to a 61-residue,
+6.4 kDa peptide bonded to a 14-residue one (7.9 kDa), at charges 3 to 8. On
+NISTmAb these settings found the most (see the results below):
+- peptides of 2 to 80 residues, 200 to 8,000 Da, up to 3 missed cleavages
+  (sage.exe sets `peptide_min_mass` to 200 Da for disulfides when it is not set,
+  350 Da for other reagents);
+- precursor charges 2 to 8 and isotope errors -1 to 1: the instrument often
+  records a heavier isotope of these species, and XNova's MS1 finder often puts
+  their monoisotopic peak one too low;
+- fragment charges up to 4 (`max_fragment_charge`): some precursors were
+  recorded at charges up to 14, and fragments tried at every charge below
+  that let long random pairs match nearly every peak.
+
+### HCD and CID: non-cleavable
+
+HCD and CID seldom break a disulfide. Most fragments keep the bond and carry
+the other peptide (71% of the product-ion intensity in NIST's spectra), and
+that is how the search finds a pair, as for any non-cleavable linker. When the
+bond does break, it leaves its two cysteines as
+
+| bond broken | one cysteine | the other |
+|---|---|---|
+| S-S | thiol (+0) | thioaldehyde (-2.01565 Da) |
+| C-S | persulfide (+31.97207 Da) | dehydroalanine (-33.98772 Da) |
+
+The peptides released whole in these forms (pLink-SS's p ions) are the preset's
+diagnostic ions `P`, `P-2H`, `P+S` and `P-H2S`, shown in the `diagnostic_ions`
+column and the annotated spectra, and not scored. No low-mass ion is known to
+mark a disulfide.
+
+`cleaved_disulfide_ions` also matches each peptide's fragments that hold its
+cysteine in one of these forms, without the partner (pLink-SS's pb and py
+ions), at their monoisotopic peak, counted with its other matched ions; a
+loop-link's ring, once open, gives fragments that hold one cysteine. None is
+required, and the linked ions (`min_linked_peaks`) are still the intact ones.
+**It is off by default**: these ions are weak (1-5% of the product-ion intensity
+in NIST's spectra), and on NISTmAb they cost crosslink matches (below; 13% and
+18% more when they were also matched at their isotope peaks). On the Lumos runs
+they did find one bond the default misses, CH1 (20 matches): its 7.9 kDa species
+links a 14-residue peptide to a 6.4 kDa one, whose intact fragments are too
+heavy to match well, while the short peptide's own fragments are light. Scoring
+the released peptides instead, with a bonus of 3 each, was worse too (450
+against 503 matches on the Q Exactive runs, and 3 entrapment matches against 1).
+
+### Results on NISTmAb
+
+PRIDE PXD023358 (Dong et al. 2021): non-reduced NISTmAb, one run of each tryptic
+digestion time (15 minutes, 2 hours, 18 hours) on two instruments.
+- **Orbitrap Fusion Lumos** (2018; free cysteines blocked with NEM; HCD 24, MS2
+  at 30,000 resolution): 184,857 MS2 spectra.
+- **Q Exactive** (2014; IAA without reduction; HCD 24, MS2 at 17,500 resolution
+  and often only 20 to 100 centroids): 104,223 MS2 spectra.
+
+The FASTA held NIST's heavy chain, light chain and porcine trypsin, and ten
+shuffled twins of each (entrapment: a match to a twin is false). Settings as
+above; the cysteine block and Met oxidation variable. Crosslink-spectrum
+matches at 1% FDR (CSM and crosslink q-values):
+
+| | Lumos | Q Exactive |
+|---|---|---|
+| without isotope peaks (`"fragment_isotopes": false`) | 1,438 | 48 |
+| heavy fragments at their isotope peaks (the default) | **3,353** | **503** |
+| ... and `cleaved_disulfide_ions` | 3,163 | 382 |
+| entrapment matches, default | 0 | 1 |
+| scans NIST annotated too, and on which it gave the same peptides | 1,799, 99.4% | 273, 98.5% |
+
+- **Native bonds found:** on the Lumos runs four of the five NIST annotated
+  there (VH, CH2, CH3, CL); on the Q Exactive runs the same four and the hinge,
+  as two copies of its peptide joined twice (C229-C229' and C232-C232'). Also
+  found, on both, bonds between other cysteines that NIST reports as reshuffled
+  in these samples (55 matches on the older Q Exactive runs, 5 on the Lumos
+  runs).
+- **Missed:** CH1, whose species weighs 7.9 kDa (83 of NIST's scans of the
+  Lumos runs; with `cleaved_disulfide_ions`, 20 matches), and the bond between
+  the heavy and the light chain (2).
+- **Time:** the crosslink search took 456 s for the three Lumos runs and 103 s
+  for the three Q Exactive runs on 16 threads (without isotope peaks: 462 s and
+  58 s).
+
+### ETD and EThcD: the released peptides
+
+```json
+"crosslink": { "reagent": "disulfide", "disulfide_etd": true }
+```
+
+**For ETD or EThcD spectra only.** Electron transfer breaks the S-S bond before
+the backbone and releases both peptides, charge-reduced and usually among the
+most intense peaks: one with a thiol, the other with a thiyl radical (1.00783
+Da lighter); together they hold one hydrogen more than the bond (the electron
+and a proton). With `disulfide_etd` each pair is found from them, as SlinkS
+does (Liu, van Breukelen & Heck, Mol Cell Proteomics 2014):
+
+1. Every peak, at every charge below the precursor's, is tried as a released
+   peptide in either form (a heavy one also as one of its isotope peaks); its
+   mass gives peptide A, and the precursor that of its partner,
+   `m(B) = M - m(A) + 2.01565`, in a window as wide as the precursor tolerance
+   plus A's peak.
+2. The partner's own released peak counts as evidence (`stub_peaks`: 1, or 2
+   with it) and is not required: a 2+ precursor releases only one charged
+   peptide.
+3. Each pair is scored on its fragments: a fragment holding a cysteine carries
+   the partner, or the thiol or the thiyl radical (and, with
+   `cleaved_disulfide_ions`, the forms HCD leaves, for EThcD's supplemental
+   activation). It needs no linked ions: the released peptides are its
+   evidence of the link. `stub_intensity` is the share of the spectrum's
+   intensity in the two released peptides, and the diagnostic ions `P` and
+   `P-H` mark them in the annotated spectra.
+
+Set the fragment ions to c and z for ETD, or b, y, c and z for EThcD. Loop-links
+release nothing: they are searched as in HCD, and the opened ring's fragments
+(one cysteine with a thiol or a thiyl radical; both, a hydrogen more than the
+bond) count as their linked ions. The ETD search always runs on the CPU;
+`backend` does not apply. sage.exe says in its log that the mode is for ETD and
+EThcD spectra, and sage-gui shows a warning while it is ticked: in HCD or CID
+spectra the bond seldom breaks, the released peptides are weak, and most
+disulfides would be missed.
+
+**Not yet tested on real ETD or EThcD data**; its unit tests build such spectra.
+
+## Heavy fragments: their isotope peaks
+
+```json
+"crosslink": { "fragment_isotopes": true }
+```
+
+A linked fragment carries the whole other peptide and often weighs several kDa.
+The monoisotopic peak of such an ion is not its tallest (from about 1.8 kDa the
+next isotope peak is taller), and in spectra with few centroids, or centroided
+at modest resolution, it is often missing. Deisotoping cannot recover it: Sage
+joins an isotope peak to the next lighter one only when that one is taller.
+On a NISTmAb Q Exactive scan of the CH2 bond (5+), the true pair's
+monoisotopic ions held 18% of the spectrum's intensity, and with their first
+three isotope peaks, 73%.
+
+With `fragment_isotopes` an ion of neutral mass `m` is also matched at the
+isotope peaks its averagine envelope makes about as tall as its monoisotopic
+peak, or taller: up to `round(5.4138e-4 x m)` of them (none below 924 Da, one
+to 2,770 Da, two to 4,617 Da, three to 6,465 Da, at most five). Each ion still
+counts once, with its most intense peak, and the annotated spectra label the
+peak matched. The released peptides of the ETD search and the partner-carrying
+diagnostic ions are matched so too. A disulfide's broken-bond forms are
+fragments of one peptide, light, and are matched at their monoisotopic peak
+only.
+
+Absent, it is on for `disulfide` (where it found 2.3 and 10.5 times as many
+matches on NISTmAb, above) and off for other reagents: not yet measured on
+their data.
 
 ## MS-cleavable linkers (DSSO, DSBU, DSAU, DSPU, cliXlink)
 
