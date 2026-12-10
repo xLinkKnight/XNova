@@ -134,7 +134,7 @@ fn fill_between(page: &Path, start: &str, end: &str, content: &str) {
 
 /// The guide's pages in order, with their titles in the navigation line at
 /// the top of each page
-const PAGES: [(&str, &str); 12] = [
+const PAGES: [(&str, &str); 13] = [
     ("README.md", "Guide"),
     ("files.md", "Files"),
     ("database.md", "Database & enzyme"),
@@ -142,6 +142,7 @@ const PAGES: [(&str, &str); 12] = [
     ("spectra.md", "Tolerances & spectra"),
     ("scoring.md", "Scoring & output"),
     ("crosslinking.md", "Crosslinking"),
+    ("quantification.md", "Quantification"),
     ("progress.md", "Progress"),
     ("annotated-spectra.md", "Annotated spectra"),
     ("raw-data-viewer.md", "Raw-data viewer"),
@@ -322,6 +323,7 @@ fn tab_picture(images: &Path, name: &str, tab: Tab, s: &Settings, sage: &str, sa
                 Tab::Spectra => spectra_tab(ui, &mut app.s),
                 Tab::Scoring => scoring_tab(ui, &mut app.s),
                 Tab::Crosslink => crosslink_tab(ui, &mut app.s, &mut app.library, &mut app.library_ed),
+                Tab::Quant => quant_tab(ui, &mut app.s),
                 _ => unreachable!("settings tabs only"),
             }
             shot.items = stop_noting();
@@ -425,7 +427,8 @@ fn guide_pictures() {
 
     // the settings tabs: a picture of the example's, and every option shown
     // with other settings too (a linear search with TMT and LFQ, a
-    // non-cleavable multivalent crosslinker, two databases, disulfides)
+    // non-cleavable multivalent crosslinker, two databases, disulfides;
+    // on the Quantification tab also SILAC and dimethyl labels)
     let mut linear = s.clone();
     linear.crosslink.enabled = false;
     linear.tmt = Tmt::Tmt16;
@@ -440,6 +443,14 @@ fn guide_pictures() {
     disulfide.crosslink.reagent = Reagent::Disulfide;
     disulfide.crosslink.cysteine_sites();
     disulfide.crosslink.disulfide_etd = true;
+    let mut silac = s.clone();
+    silac.silac = Silac::Triplex;
+    let mut dimethyl = s.clone();
+    dimethyl.silac = Silac::DimethylTriplex;
+    // the Quantification tab's picture: the example with label-free
+    // quantification on (the example search itself quantifies nothing)
+    let mut with_lfq = s.clone();
+    with_lfq.lfq = true;
     let pages = [
         (Tab::Files, "files"),
         (Tab::Database, "database"),
@@ -447,11 +458,17 @@ fn guide_pictures() {
         (Tab::Spectra, "spectra"),
         (Tab::Scoring, "scoring"),
         (Tab::Crosslink, "crosslinking"),
+        (Tab::Quant, "quantification"),
     ];
     for (tab, key) in pages {
         let mut sections = Sections::new();
-        merge(&mut sections, &tab_picture(&images, &format!("tab-{key}"), tab, &s, &sage, true));
-        for variant in [&linear, &other, &disulfide] {
+        let shown = if tab == Tab::Quant { &with_lfq } else { &s };
+        merge(&mut sections, &tab_picture(&images, &format!("tab-{key}"), tab, shown, &sage, true));
+        let mut variants = vec![&linear, &other, &disulfide];
+        if tab == Tab::Quant {
+            variants.extend([&silac, &dimethyl]);
+        }
+        for variant in variants {
             merge(&mut sections, &tab_picture(&images, "", tab, variant, &sage, false));
         }
         fill(&docs.join(format!("{key}.md")), key, &tables(&sections));

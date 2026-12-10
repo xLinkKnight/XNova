@@ -1,5 +1,5 @@
 <!-- nav -->
-[Guide](README.md) · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · **What XNova does** · [Benchmarks](benchmark.md)
+[Guide](README.md) · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · **What XNova does** · [Benchmarks](benchmark.md)
 <!-- /nav -->
 
 # What XNova does
@@ -63,7 +63,7 @@ The GPU code uses [wgpu](https://wgpu.rs), so it runs on DirectX 12 (Windows), V
 
 ### Label-free and isobaric quantification
 
-Sage's quantification works on crosslinks too, and the linear search quantifies peptides and proteins as usual:
+Sage's quantification works on crosslinks too, and the linear search quantifies peptides and proteins as usual. In `sage-gui` it is all on the [Quantification](quantification.md) tab:
 
 * **Label-free (MS1):** `crosslinks.lfq.tsv` gives each crosslinked species (peptide pair or loop-linked peptide) its intensity in every run. Species are traced in MS1 at every charge state over their first three isotopes, using the isotope envelope of both peptides plus the linker (and ion mobility on timsTOF data). Runs are aligned on shared crosslinks, peaks are integrated as in Sage's linear LFQ, decoy traces give each MS1 peak a q-value, and species identified in one run are quantified in the others (match-between-runs).
 * **Isobaric (TMT):** reporter ions are read from each crosslink match's MS2 spectrum, or from the SPS-MS3 scan that names it as precursor, and added to `crosslinks.sage.tsv`. Labelling usually follows crosslinking, so a linked lysine carries no label: set TMT on lysine as a variable modification, and XNova links only the unlabelled form (it warns when a static modification blocks the reactive residues).

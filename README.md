@@ -25,8 +25,9 @@ Download `XNova-vX.Y.Z-windows-x64.zip` from the [latest release](https://github
 | [Database & enzyme](docs/database.md) | the digestion, peptides, charges and decoys |
 | [Modifications](docs/modifications.md) | fixed and variable modifications, Unimod and saved modifications |
 | [Tolerances & spectra](docs/spectra.md) | mass tolerances and how spectra are read |
-| [Scoring & output](docs/scoring.md) | scoring and FDR, quantification, output files and spectral libraries |
+| [Scoring & output](docs/scoring.md) | scoring and FDR, output files, spectral libraries and quality control |
 | [Crosslinking](docs/crosslinking.md) | the crosslinker, its stubs and diagnostic ions, and the crosslink search |
+| [Quantification](docs/quantification.md) | label-free, SILAC, dimethyl and TMT quantification |
 | [Progress](docs/progress.md) | a search as it runs, its log and its report |
 | [Annotated spectra](docs/annotated-spectra.md) | annotated spectra, crosslink plots, protein networks, FDR figures and xiVIEW |
 | [Raw-data viewer](docs/raw-data-viewer.md) | timsTOF and Thermo runs, with every match on its raw data |

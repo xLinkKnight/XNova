@@ -23,7 +23,10 @@ mod xiview;
 
 use eframe::egui::{self, Color32, ComboBox, Response, RichText, TextEdit, Ui};
 use runner::{Job, Status, Step};
-use settings::{Backend, ModKind, Modification, PrecursorSource, Reagent, Settings, Silac, TolUnit, Tolerance, Tmt};
+use settings::{
+    Backend, Integration, ModKind, Modification, PeakScoring, PrecursorSource, Reagent, Settings, Silac, TolUnit,
+    Tolerance, Tmt,
+};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -195,6 +198,8 @@ enum Tab {
     Spectra,
     Scoring,
     Crosslink,
+    /// Label-free, SILAC / dimethyl and TMT quantification
+    Quant,
     /// Shown once a search has been started
     Progress,
     /// Annotated spectra of the results
@@ -202,13 +207,14 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [(Tab, &'static str); 8] = [
+    const ALL: [(Tab, &'static str); 9] = [
         (Tab::Files, "Files"),
         (Tab::Database, "Database & enzyme"),
         (Tab::Modifications, "Modifications"),
         (Tab::Spectra, "Tolerances & spectra"),
         (Tab::Scoring, "Scoring & output"),
         (Tab::Crosslink, "Crosslinking"),
+        (Tab::Quant, "Quantification"),
         (Tab::Progress, "Progress"),
         (Tab::Viewer, "Annotated spectra"),
     ];
@@ -1343,6 +1349,7 @@ impl SageGui {
                     Tab::Spectra => spectra_tab(ui, &mut self.s),
                     Tab::Scoring => scoring_tab(ui, &mut self.s),
                     Tab::Crosslink => crosslink_tab(ui, &mut self.s, &mut self.library, &mut self.library_ed),
+                    Tab::Quant => quant_tab(ui, &mut self.s),
                     Tab::Progress => self.progress_tab(ui),
                     Tab::Viewer => {
                         // the folder shown, else the output folder
@@ -2522,7 +2529,7 @@ const TMT_RAW: &str = "TMT with Thermo .raw files read directly: reporter ions a
 /// TMT signal-to-noise with Thermo .raw files read directly
 const TMT_SN_RAW: &str = "TMT signal-to-noise needs the noise arrays of a converted mzML, which Thermo .raw \
     files read directly do not have: choose \"convert to mzML first\" with ThermoRawFileParser under \
-    Files > Programs (sage-gui asks it for its noise data), or turn S/N off (Scoring & output).";
+    Files > Programs (sage-gui asks it for its noise data), or turn S/N off (Quantification tab).";
 
 fn spectrum_kind(path: &str) -> (&'static str, &'static str) {
     let lower = path.to_ascii_lowercase();
@@ -3321,9 +3328,12 @@ fn spectra_tab(ui: &mut Ui, s: &mut Settings) {
             |ui| optional(ui, &mut s.max_peaks, 150, "automatic (150; 300 for DSSO/DSBU)", 10..=5000, 10.0));
         row(ui, "Min matched peaks", "A PSM needs at least this many matched b/y (etc.) ions. Default 4.",
             |ui| num(ui, &mut s.min_matched_peaks, 1..=50, 1.0));
-        row(ui, "timsTOF ion mobility", "How scan numbers of Bruker timsTOF data become 1/K0 (precursor mobility,             MS1 traces for LFQ and SILAC):
-            • calibrated (default): each frame's calibration in analysis.tdf (TimsCalibration), as Bruker's software             reports it
-            • linear: a straight line between the acquisition limits, as XNova 1.2 and earlier and upstream Sage             report it (off by up to about 0.02 1/K0)",
+        row(ui, "timsTOF ion mobility", "How scan numbers of Bruker timsTOF data become 1/K0 (precursor mobility, \
+            MS1 traces for LFQ and SILAC):\n\
+            • calibrated (default): each frame's calibration in analysis.tdf (TimsCalibration), as Bruker's software \
+            reports it\n\
+            • linear: a straight line between the acquisition limits, as XNova 1.2 and earlier and upstream Sage \
+            report it (off by up to about 0.02 1/K0)",
             |ui| {
                 let r = ui.radio_value(&mut s.linear_mobility, false, "calibrated (instrument model)");
                 r | ui.radio_value(&mut s.linear_mobility, true, "linear")
@@ -3347,125 +3357,13 @@ fn scoring_tab(ui: &mut Ui, s: &mut Settings) {
             e.g. 5 when rescoring with Percolator or mokapot. In crosslink searches only each spectrum's best \
             match takes part in the FDR; the others get q-values of 1.", |ui| num(ui, &mut s.report_psms, 1..=100, 1.0));
         row(ui, "Predict retention time", "Fit a retention time model and use the RT error as a feature for \
-            rescoring (recommended). Required for LFQ.", |ui| ui.checkbox(&mut s.predict_rt, "predict RT"));
+            rescoring (recommended). Required for LFQ: sage.exe switches it on when LFQ is on. How the runs' \
+            retention times are aligned is set on the Quantification tab.",
+            |ui| ui.checkbox(&mut s.predict_rt, "predict RT"));
         row(ui, "Protein grouping", "Group proteins that share the same peptide evidence (parsimony).",
             |ui| ui.checkbox(&mut s.protein_grouping, "group proteins"));
         row(ui, "Grouping peptide FDR", "Peptide q-value cutoff used when building protein groups. Default 0.01 (1%).",
             |ui| theme::number(ui, &mut s.protein_grouping_peptide_fdr, 0.0..=1.0, 0.01, |d| d.max_decimals(3)));
-    });
-
-    heading(ui, "Quantification");
-    if s.crosslink.enabled {
-        note(ui, "Crosslink search: label-free intensities are written per crosslinked peptide pair to \
-            crosslinks.lfq.tsv; TMT reporter intensities are added as columns of crosslinks.sage.tsv; \
-            SILAC ratios per crosslinked species go to crosslinks.silac.tsv.");
-    }
-    grid(ui, "quant", |ui| {
-        row(ui, "Label-free (LFQ)", "Extract MS1 peak areas across all runs. Needs MS1 spectra in the files.\n\
-            • Linear search: per peptide, in lfq.tsv\n\
-            • Crosslink search: per crosslinked peptide pair (link-site isomers can't be told apart in MS1), \
-            in crosslinks.lfq.tsv. Runs are aligned on crosslinks identified in several runs.",
-            |ui| ui.checkbox(&mut s.lfq, "label-free quantification"));
-        row(ui, "Retention-time alignment", "How the runs' retention times are put on one scale (LFQ, SILAC and             crosslink quantification trace each peptide around its aligned time; the aligned time is also a             rescoring feature):
-            • nonlinear (default): the median time of each peptide shared by several runs; landmarks that disagree             are rejected by a robust fit, then a smooth monotone warp follows local gradient changes. Runs with             fewer than 16 shared peptides keep the robust straight line.
-            • linear: one straight line per run, as XNova 1.2 and earlier and upstream Sage.",
-            |ui| {
-                let r = ui.radio_value(&mut s.linear_alignment, false, "nonlinear");
-                r | ui.radio_value(&mut s.linear_alignment, true, "linear")
-            });
-        if s.lfq || s.silac != Silac::Off {
-            row(ui, "LFQ q-value cutoff", "Only peptides (or crosslinks, by crosslink q-value) at or below this \
-                q-value are quantified, by LFQ and SILAC. Default 0.01 (1% FDR).",
-                |ui| theme::number(ui, &mut s.lfq_q, 0.0..=1.0, 0.01, |d| d.max_decimals(3)));
-            row(ui, "MS1 tolerance", "Mass tolerance for tracing precursor isotopes in MS1, in ppm. Default 5; \
-                10 for older or lower-resolution instruments.",
-                |ui| theme::number(ui, &mut s.lfq_ppm, 0.5..=50.0, 1.0, |d| d.suffix(" ppm")));
-            row(ui, "Min spectral angle", "Minimum agreement (0 to 1) between the observed and theoretical isotope \
-                envelope for a peak to be integrated. Default 0.7.",
-                |ui| theme::number(ui, &mut s.lfq_spectral_angle, 0.0..=1.0, 0.05, |d| d.max_decimals(2)));
-            row(ui, "Charge states", "On: sum all charge states into one intensity per peptide / crosslink \
-                (default). Off: report each charge state separately.",
-                |ui| ui.checkbox(&mut s.lfq_combine_charges, "combine charge states"));
-        }
-        if s.lfq {
-            row(ui, "Long-form table", "lfq_long.tsv, next to lfq.tsv: one row per peptide and run, with the \
-                run's intensity, whether that run identified the peptide by MS2 itself (ms2_confirmed; otherwise \
-                the intensity was found by matching between runs), the peak's apex, integration bounds and FWHM \
-                in the run's own retention times, its isotope spectral angle, and a row-level extraction q-value \
-                from a decoy traced the same way in the same run (a diagnostic of each run's extraction, not a \
-                calibrated match-between-runs FDR). Default on; switch off for very large studies \
-                (peptides × runs rows).",
-                |ui| ui.checkbox(&mut s.lfq_long_form, "write lfq_long.tsv"));
-        }
-        row(ui, "TMT", "Isobaric labelling kit used. Reporter ions are integrated into tmt.tsv \
-            (crosslink searches: columns tmt_1 … of crosslinks.sage.tsv).\n\
-            Add the matching TMT modifications on the Modifications tab: Fixed on the peptide N-terminus (^). \
-            On K: Fixed for linear searches, but Variable for crosslink searches, since a crosslinked lysine \
-            carries no label and a fixed label would block every lysine link.",
-            |ui| {
-                ComboBox::from_id_salt("tmt")
-                    .selected_text(s.tmt.label())
-                    .show_ui(ui, |ui| {
-                        for t in Tmt::ALL {
-                            ui.selectable_value(&mut s.tmt, t, t.label());
-                        }
-                    })
-                    .response
-            });
-        if s.tmt != Tmt::None {
-            row(ui, "TMT MS level", "MS level of the reporter ions: 2 for MS2 methods, 3 for SPS-MS3 (default 3).",
-                |ui| num(ui, &mut s.tmt_level, 2..=3, 1.0));
-            row(ui, "Signal-to-noise", "Report reporter signal-to-noise instead of intensity. Needs mzML files with \
-                noise arrays: convert Thermo .raw files first with ThermoRawFileParser (Files > Programs > Thermo .raw \
-                files: convert to mzML first), as .raw files read directly have no noise data.",
-                |ui| ui.checkbox(&mut s.tmt_sn, "use S/N"));
-        }
-        row(ui, "SILAC / dimethyl", "Stable isotope labels in cell culture. Every peptide is searched light and in each \
-            labelled channel, with all of its K and R labelled (no mixed states), so the search takes 2 or 3 times \
-            as long. A labelled lysine still crosslinks.\n\
-            Dimethyl labelling (Boersema et al. 2009): light +28.0313 (CH2O), medium +32.0564 (CD2O) and heavy \
-            +36.0757 (13CD2O with NaBD3CN) on every K and peptide N-terminus. The light label is added as a fixed \
-            modification (leave it out of the Modifications tab); an acetylated protein N-terminus stays \
-            unlabelled. A dimethylated lysine does not crosslink.\n\
-            Each identified peptide (and crosslinked species) is traced in MS1 in every channel at once, over one \
-            shared peak, with the MS1 tolerance and spectral angle above: silac.sage.tsv (intensities and ratios \
-            to light per run), silac_proteins.sage.tsv (median ratio of each protein's unique peptides) and \
-            crosslinks.silac.tsv. results.sage.tsv and crosslinks.sage.tsv get a silac_channel column.",
-            |ui| {
-                ComboBox::from_id_salt("silac")
-                    .selected_text(s.silac.label())
-                    .show_ui(ui, |ui| {
-                        for x in Silac::ALL {
-                            ui.selectable_value(&mut s.silac, x, x.label());
-                        }
-                    })
-                    .response
-            });
-        if s.silac.is_dimethyl() {
-            let labels = if s.silac == Silac::DimethylTriplex {
-                "light +28.0313, medium +32.0564, heavy +36.0757 Da on K and the N-terminus"
-            } else {
-                "light +28.0313, medium +32.0564 Da on K and the N-terminus"
-            };
-            row(ui, "Dimethyl labels", "Dimethyl (UNIMOD:36), Dimethyl:2H(4) (UNIMOD:199) and \
-                Dimethyl:2H(6)13C(2) (UNIMOD:330).", |ui| ui.label(labels));
-        }
-        if s.silac == Silac::Triplex {
-            row(ui, "Medium labels", "Label masses of the medium channel on K and R (Da); 0: not labelled.",
-                |ui| silac_labels(ui, "silac_medium", &mut s.silac_medium));
-        }
-        if s.silac.is_residue_silac() {
-            row(ui, "Heavy labels", "Label masses of the heavy channel on K and R (Da); 0: not labelled.",
-                |ui| silac_labels(ui, "silac_heavy", &mut s.silac_heavy));
-        }
-        if s.silac != Silac::Off {
-            if s.crosslink.enabled {
-                row(ui, "Mixed crosslinks", "Off (default): a crosslink joins peptides of one channel, since they \
-                    come from the same cells. On: also light-heavy crosslinks, e.g. when lysates were mixed before \
-                    crosslinking.",
-                    |ui| ui.checkbox(&mut s.silac_mixed, "crosslinks between channels"));
-            }
-        }
     });
 
     heading(ui, "Extra output");
@@ -3525,7 +3423,12 @@ fn scoring_tab(ui: &mut Ui, s: &mut Settings) {
             Writes diagnostic_ions.tsv (file, scan, ion, m/z, relative intensity) and each ion's share of MS2 \
             spectra per file. A configuration file may list its own ions instead.",
             |ui| ui.checkbox(&mut s.diagnostic_ions, if custom { "search MS2 spectra for the configuration's diagnostic ions" } else { "search MS2 spectra for diagnostic ions" }));
-        row(ui, "Entrapment proteins", "Estimate how many false discoveries the reported FDR lets through. Add             proteins that cannot be in the sample (another species' proteome, or shuffled sequences) to the FASTA             with this tag in their accession (e.g. >ENTRAP_sp|P12345|...). Every discovery that maps only to them is             false: entrapment.tsv gives, at 1% and 5% FDR, for PSMs, peptides, proteins and crosslink-spectrum             matches, a lower bound and the combined estimate of Wen et al. 2025 (the database ratio is taken from             the search). Leave empty for a normal search.",
+        row(ui, "Entrapment proteins", "Estimate how many false discoveries the reported FDR lets through. Add \
+            proteins that cannot be in the sample (another species' proteome, or shuffled sequences) to the FASTA \
+            with this tag in their accession (e.g. >ENTRAP_sp|P12345|...). Every discovery that maps only to them is \
+            false: entrapment.tsv gives, at 1% and 5% FDR, for PSMs, peptides, proteins and crosslink-spectrum \
+            matches, a lower bound and the combined estimate of Wen et al. 2025 (the database ratio is taken from \
+            the search). Leave empty for a normal search.",
             |ui| ui.add(TextEdit::singleline(&mut s.entrapment_tag).hint_text("tag, e.g. ENTRAP_").desired_width(140.0)));
         row(ui, "Site localization", "Localize variable modifications (phospho, acetyl, ...) on the best PSM of every \
             spectrum: each modification is moved over the residues that could carry it, and over decoy residues \
@@ -3543,6 +3446,167 @@ fn scoring_tab(ui: &mut Ui, s: &mut Settings) {
                 .on_hover_text("Residues used as decoy sites, e.g. A (default) or AL.");
                 r
             });
+    });
+}
+
+/// The Quantification tab: label-free, SILAC / dimethyl and TMT
+/// quantification, and how MS1 peaks are traced for them
+fn quant_tab(ui: &mut Ui, s: &mut Settings) {
+    heading(ui, "MS1 quantification");
+    if s.crosslink.enabled {
+        note(ui, "Crosslink search: label-free intensities are written per crosslinked peptide pair to \
+            crosslinks.lfq.tsv; TMT reporter intensities are added as columns of crosslinks.sage.tsv; \
+            SILAC ratios per crosslinked species go to crosslinks.silac.tsv.");
+    }
+    grid(ui, "quant", |ui| {
+        row(ui, "Label-free (LFQ)", "Extract MS1 peak areas across all runs. Needs MS1 spectra in the files.\n\
+            • Linear search: per peptide, in lfq.tsv\n\
+            • Crosslink search: per crosslinked peptide pair (link-site isomers can't be told apart in MS1), \
+            in crosslinks.lfq.tsv. Runs are aligned on crosslinks identified in several runs.\n\
+            LFQ needs Predict retention time (Scoring & output tab): sage.exe switches it on.",
+            |ui| ui.checkbox(&mut s.lfq, "label-free quantification"));
+        if s.lfq {
+            row(ui, "Long-form table", "lfq_long.tsv, next to lfq.tsv: one row per peptide and run, with the \
+                run's intensity, whether that run identified the peptide by MS2 itself (ms2_confirmed; otherwise \
+                the intensity was found by matching between runs), the peak's apex, integration bounds and FWHM \
+                in the run's own retention times, its isotope spectral angle, and a row-level extraction q-value \
+                from a decoy traced the same way in the same run (a diagnostic of each run's extraction, not a \
+                calibrated match-between-runs FDR). Default on; switch off for very large studies \
+                (peptides × runs rows).",
+                |ui| ui.checkbox(&mut s.lfq_long_form, "write lfq_long.tsv"));
+        }
+        row(ui, "SILAC / dimethyl", "Stable isotope labels in cell culture. Every peptide is searched light and in each \
+            labelled channel, with all of its K and R labelled (no mixed states), so the search takes 2 or 3 times \
+            as long. A labelled lysine still crosslinks.\n\
+            Dimethyl labelling (Boersema et al. 2009): light +28.0313 (CH2O), medium +32.0564 (CD2O) and heavy \
+            +36.0757 (13CD2O with NaBD3CN) on every K and peptide N-terminus. The light label is added as a fixed \
+            modification (leave it out of the Modifications tab); an acetylated protein N-terminus stays \
+            unlabelled. A dimethylated lysine does not crosslink.\n\
+            Each identified peptide (and crosslinked species) is traced in MS1 in every channel at once, over one \
+            shared peak, with the MS1 peak tracing settings below: silac.sage.tsv (intensities and ratios \
+            to light per run), silac_proteins.sage.tsv (median ratio of each protein's unique peptides) and \
+            crosslinks.silac.tsv. results.sage.tsv and crosslinks.sage.tsv get a silac_channel column.",
+            |ui| {
+                ComboBox::from_id_salt("silac")
+                    .selected_text(s.silac.label())
+                    .show_ui(ui, |ui| {
+                        for x in Silac::ALL {
+                            ui.selectable_value(&mut s.silac, x, x.label());
+                        }
+                    })
+                    .response
+            });
+        if s.silac.is_dimethyl() {
+            let labels = if s.silac == Silac::DimethylTriplex {
+                "light +28.0313, medium +32.0564, heavy +36.0757 Da on K and the N-terminus"
+            } else {
+                "light +28.0313, medium +32.0564 Da on K and the N-terminus"
+            };
+            row(ui, "Dimethyl labels", "Dimethyl (UNIMOD:36), Dimethyl:2H(4) (UNIMOD:199) and \
+                Dimethyl:2H(6)13C(2) (UNIMOD:330).", |ui| ui.label(labels));
+        }
+        if s.silac == Silac::Triplex {
+            row(ui, "Medium labels", "Label masses of the medium channel on K and R (Da); 0: not labelled.",
+                |ui| silac_labels(ui, "silac_medium", &mut s.silac_medium));
+        }
+        if s.silac.is_residue_silac() {
+            row(ui, "Heavy labels", "Label masses of the heavy channel on K and R (Da); 0: not labelled.",
+                |ui| silac_labels(ui, "silac_heavy", &mut s.silac_heavy));
+        }
+        if s.silac != Silac::Off && s.crosslink.enabled {
+            row(ui, "Mixed crosslinks", "Off (default): a crosslink joins peptides of one channel, since they \
+                come from the same cells. On: also light-heavy crosslinks, e.g. when lysates were mixed before \
+                crosslinking.",
+                |ui| ui.checkbox(&mut s.silac_mixed, "crosslinks between channels"));
+        }
+    });
+
+    heading(ui, "MS1 peak tracing");
+    grid(ui, "quant_tracing", |ui| {
+        row(ui, "Retention-time alignment", "How the runs' retention times are put on one scale. LFQ, SILAC and \
+            crosslink quantification trace each peptide around its aligned time, and the aligned time is also a \
+            rescoring feature (Predict retention time, Scoring & output tab).\n\
+            • nonlinear (default): the median time of each peptide shared by several runs; landmarks that disagree \
+            are rejected by a robust fit, then a smooth monotone warp follows local gradient changes. Runs with \
+            fewer than 16 shared peptides keep the robust straight line.\n\
+            • linear: one straight line per run, as XNova 1.2 and earlier and upstream Sage.",
+            |ui| {
+                let r = ui.radio_value(&mut s.linear_alignment, false, "nonlinear");
+                r | ui.radio_value(&mut s.linear_alignment, true, "linear")
+            });
+        if s.lfq || s.silac != Silac::Off {
+            row(ui, "LFQ q-value cutoff", "Only peptides (or crosslinks, by crosslink q-value) at or below this \
+                q-value are quantified, by LFQ and SILAC. Default 0.01 (1% FDR).",
+                |ui| theme::number(ui, &mut s.lfq_q, 0.0..=1.0, 0.01, |d| d.max_decimals(3)));
+            row(ui, "MS1 tolerance", "Mass tolerance for tracing precursor isotopes in MS1, in ppm. Default 5; \
+                10 for older or lower-resolution instruments.",
+                |ui| theme::number(ui, &mut s.lfq_ppm, 0.5..=50.0, 1.0, |d| d.suffix(" ppm")));
+            row(ui, "Ion mobility tolerance", "Runs with ion mobility (timsTOF) only: how far along ion mobility \
+                each precursor's MS1 signal is traced, in percent of its 1/K0, for LFQ, SILAC and crosslink \
+                quantification. Default 1%; sage.exe warns below 0.05% and above 4%.",
+                |ui| theme::number(ui, &mut s.lfq_mobility_pct, 0.05..=4.0, 0.05, |d| d.suffix(" %").max_decimals(2)));
+            row(ui, "Min spectral angle", "Minimum agreement (0 to 1) between the observed and theoretical isotope \
+                envelope for a peak to be integrated. Default 0.7.",
+                |ui| theme::number(ui, &mut s.lfq_spectral_angle, 0.0..=1.0, 0.05, |d| d.max_decimals(2)));
+            row(ui, "Peak scoring", "Which peak of a precursor's MS1 trace is integrated, for LFQ, SILAC and \
+                crosslink quantification. The runs' traces are time-warped onto each other, and every point of \
+                the window around the expected retention time is scored over all runs together. The best point \
+                whose isotope envelope passes the min spectral angle is the apex; the peak extends to either side \
+                while the score stays above half the apex's (at most a fifth of the window each way).\n\
+                • hybrid (default): spectral angle cubed × closeness to the expected time × square root of the \
+                relative intensity\n\
+                • retention time: the point closest to the expected time\n\
+                • spectral angle: the best agreement with the theoretical isotope envelope\n\
+                • intensity: the most intense point",
+                |ui| {
+                    ComboBox::from_id_salt("lfq_peak_scoring")
+                        .selected_text(s.lfq_peak_scoring.label())
+                        .show_ui(ui, |ui| {
+                            for p in PeakScoring::ALL {
+                                ui.selectable_value(&mut s.lfq_peak_scoring, p, p.label());
+                            }
+                        })
+                        .response
+                });
+            row(ui, "Integration", "How each run's intensity is taken from the chosen peak, for LFQ, SILAC and \
+                crosslink quantification.\n\
+                • sum over the peak (default): the run's trace summed between the peak's bounds, an area\n\
+                • apex: the run's trace at the peak's apex",
+                |ui| {
+                    let r = ui.radio_value(&mut s.lfq_integration, Integration::Sum, Integration::Sum.label());
+                    r | ui.radio_value(&mut s.lfq_integration, Integration::Apex, Integration::Apex.label())
+                });
+            row(ui, "Charge states", "On: sum all charge states into one intensity per peptide / crosslink \
+                (default). Off: report each charge state separately.",
+                |ui| ui.checkbox(&mut s.lfq_combine_charges, "combine charge states"));
+        }
+    });
+
+    heading(ui, "Isobaric labels (TMT)");
+    grid(ui, "quant_tmt", |ui| {
+        row(ui, "TMT", "Isobaric labelling kit used. Reporter ions are integrated into tmt.tsv \
+            (crosslink searches: columns tmt_1 … of crosslinks.sage.tsv).\n\
+            Add the matching TMT modifications on the Modifications tab: Fixed on the peptide N-terminus (^). \
+            On K: Fixed for linear searches, but Variable for crosslink searches, since a crosslinked lysine \
+            carries no label and a fixed label would block every lysine link.",
+            |ui| {
+                ComboBox::from_id_salt("tmt")
+                    .selected_text(s.tmt.label())
+                    .show_ui(ui, |ui| {
+                        for t in Tmt::ALL {
+                            ui.selectable_value(&mut s.tmt, t, t.label());
+                        }
+                    })
+                    .response
+            });
+        if s.tmt != Tmt::None {
+            row(ui, "TMT MS level", "MS level of the reporter ions: 2 for MS2 methods, 3 for SPS-MS3 (default 3).",
+                |ui| num(ui, &mut s.tmt_level, 2..=3, 1.0));
+            row(ui, "Signal-to-noise", "Report reporter signal-to-noise instead of intensity. Needs mzML files with \
+                noise arrays: convert Thermo .raw files first with ThermoRawFileParser (Files > Programs > Thermo .raw \
+                files: convert to mzML first), as .raw files read directly have no noise data.",
+                |ui| ui.checkbox(&mut s.tmt_sn, "use S/N"));
+        }
     });
 }
 
@@ -3660,7 +3724,7 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
         .on_hover_text("Turns this into a crosslink search: results go to crosslinks.sage.tsv \
             (and, with 'Linear search' below, on by default, the usual bottom-up results: \
             results.sage.tsv, peptides.sage.tsv and proteins.sage.tsv). \
-            Label-free and TMT quantification work (Scoring & output tab); chimera, DIA and parquet \
+            Label-free, SILAC and TMT quantification work (Quantification tab); chimera, DIA and parquet \
             output are not used in this mode. \
             Details: CROSSLINKING.md");
     note(ui, "Recommended settings: 2 missed cleavages, deisotoping on, precursor charge 3 to 6 \
@@ -3923,8 +3987,9 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
             row(ui, "Linear search", "Before the crosslink search, also run an ordinary linear peptide search on \
                 the same spectra and database, giving the usual bottom-up results next to crosslinks.sage.tsv: \
                 results.sage.tsv (PSMs, with peptide, protein and protein-group FDR), peptides.sage.tsv and \
-                proteins.sage.tsv (peptides at 1% FDR and their protein groups); LFQ / TMT tables, pin file and HTML \
-                report follow the Scoring & output tab. It uses the crosslink search's database settings (e.g. \
+                proteins.sage.tsv (peptides at 1% FDR and their protein groups); LFQ / TMT tables follow the \
+                Quantification tab, the pin file and HTML report the Scoring & output tab. It uses the crosslink \
+                search's database settings (e.g. \
                 minimum peptide mass 350 Da). Unlinked peptides, mono-links and the seeds of crosslinks all show \
                 up here. On by default; each spectrum file is read once for both searches.",
                 |ui| ui.checkbox(&mut xl.linear_search, "also run a linear peptide search (peptide and protein reports)"));
@@ -4336,10 +4401,12 @@ mod screenshots {
         s.fasta = "C:/Users/vahen/source/repos/XNova/tests/PolII_Complex.fasta".into();
         s.labelled_proteins.insert("sp|P08518|RPB2_YEAST".into(), sage_core::labelled::Isotope::N15);
         s.labelled_proteins.insert("sp|P04050|RPB1_YEAST".into(), sage_core::labelled::Isotope::C13N15);
-        let tabs: [(&str, fn(&mut Ui, &mut Settings)); 3] =
-            [("database", database_tab), ("scoring", scoring_tab), ("crosslinking", |ui, s| {
-                crosslink_tab(ui, s, &mut library::Library::default(), &mut Default::default())
-            })];
+        let tabs: [(&str, fn(&mut Ui, &mut Settings)); 4] = [
+            ("database", database_tab),
+            ("scoring", scoring_tab),
+            ("crosslinking", |ui, s| crosslink_tab(ui, s, &mut library::Library::default(), &mut Default::default())),
+            ("quantification", quant_tab),
+        ];
         for (name, tab) in tabs {
             let mut settings = s.clone();
             // fonts take effect on the frame after they are set: draw from the second
@@ -4669,6 +4736,7 @@ mod screenshots {
             (Tab::Spectra, "spectra"),
             (Tab::Scoring, "scoring"),
             (Tab::Crosslink, "crosslinking"),
+            (Tab::Quant, "quantification"),
             (Tab::Progress, "progress"),
             (Tab::Viewer, "annotated"),
         ];

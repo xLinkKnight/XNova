@@ -37,8 +37,8 @@ Labelled channels go under `database` (light, unlabelled, is implicit):
   `mobility_pct_tolerance`, `spectral_angle`, and `peptide_q_value` as the
   identification cutoff. `"lfq": true` is not needed.
 
-In `sage-gui`: Scoring & output tab → Quantification → SILAC (off, duplex,
-triplex), with presets for each label or any mass.
+In `sage-gui`: Quantification tab → SILAC / dimethyl (off, duplex, triplex,
+dimethyl duplex or triplex), with presets for each label or any mass.
 
 ## Search
 

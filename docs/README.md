@@ -1,5 +1,5 @@
 <!-- nav -->
-**Guide** · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · [What XNova does](features.md) · [Benchmarks](benchmark.md)
+**Guide** · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · [What XNova does](features.md) · [Benchmarks](benchmark.md)
 <!-- /nav -->
 
 # XNova user guide
@@ -18,8 +18,9 @@ A tour of `sage-gui`, XNova's desktop app, page by page: what each tab is for, a
 | [Database & enzyme](database.md) | the digestion, peptide lengths and masses, decoys and the database's size |
 | [Modifications](modifications.md) | fixed and variable modifications, Unimod, and modifications saved for later |
 | [Tolerances & spectra](spectra.md) | mass tolerances, charges, isotope errors and how spectra are read |
-| [Scoring & output](scoring.md) | scoring, rescoring and FDR, quantification, the files written and spectral libraries |
+| [Scoring & output](scoring.md) | scoring, rescoring and FDR, the files written, spectral libraries and quality control |
 | [Crosslinking](crosslinking.md) | the crosslinker, its linked residues, stubs and diagnostic ions, and the crosslink search and its FDR |
+| [Quantification](quantification.md) | label-free, SILAC and dimethyl, and TMT quantification, and how MS1 peaks are traced |
 | [Progress](progress.md) | a search as it runs: its steps, its log and its report |
 | [Annotated spectra](annotated-spectra.md) | every match's annotated spectrum, the crosslink plot, the protein network, the FDR figures and xiVIEW |
 | [Raw-data viewer](raw-data-viewer.md) | timsTOF and Thermo runs in your web browser, with every match on its raw data |

@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Quantification tab** in sage-gui, after Crosslinking: label-free (LFQ), SILAC / dimethyl and TMT quantification moved there from the Scoring & output tab, in three sections: MS1 quantification, MS1 peak tracing and Isobaric labels (TMT). The settings, the configuration files sage-gui writes and the results are unchanged. User guide: `docs/quantification.md`.
+
+### Added
+- sage-gui shows three settings of the MS1 peak tracing that were in the configuration file only. They apply to LFQ, SILAC and crosslink quantification, and are written to the configuration only when changed:
+  - **Peak scoring** (`quant.lfq_settings.peak_scoring`): which peak of a precursor's trace is integrated: hybrid (default), retention time, spectral angle or intensity.
+  - **Integration** (`integration`): each run's trace summed over the peak (default) or taken at its apex.
+  - **Ion mobility tolerance** (`mobility_pct_tolerance`, timsTOF): in percent of 1/K0, default 1%.
+
+### Fixed
+- Three sage-gui tooltips (Retention-time alignment, Entrapment proteins and timsTOF ion mobility) showed long runs of spaces in mid-sentence, in the window and in the user guide's tables.
+
 ## [v2.5.2] - 2026-12-10
 
 ### Added

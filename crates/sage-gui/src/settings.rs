@@ -961,6 +961,75 @@ impl Tmt {
     }
 }
 
+/// Which peak of a precursor's MS1 trace is integrated
+/// (`quant.lfq_settings.peak_scoring`, sage_core's `PeakScoringStrategy`)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PeakScoring {
+    Hybrid,
+    RetentionTime,
+    SpectralAngle,
+    Intensity,
+}
+
+impl PeakScoring {
+    pub const ALL: [PeakScoring; 4] =
+        [PeakScoring::Hybrid, PeakScoring::RetentionTime, PeakScoring::SpectralAngle, PeakScoring::Intensity];
+
+    /// Name used in the Sage JSON
+    pub fn key(self) -> &'static str {
+        match self {
+            PeakScoring::Hybrid => "Hybrid",
+            PeakScoring::RetentionTime => "RetentionTime",
+            PeakScoring::SpectralAngle => "SpectralAngle",
+            PeakScoring::Intensity => "Intensity",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PeakScoring::Hybrid => "hybrid (default)",
+            PeakScoring::RetentionTime => "retention time",
+            PeakScoring::SpectralAngle => "spectral angle",
+            PeakScoring::Intensity => "intensity",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.key() == key)
+    }
+}
+
+/// How a run's intensity is taken from the chosen peak
+/// (`quant.lfq_settings.integration`, sage_core's `IntegrationStrategy`)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Integration {
+    Sum,
+    Apex,
+}
+
+impl Integration {
+    pub const ALL: [Integration; 2] = [Integration::Sum, Integration::Apex];
+
+    /// Name used in the Sage JSON
+    pub fn key(self) -> &'static str {
+        match self {
+            Integration::Sum => "Sum",
+            Integration::Apex => "Apex",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Integration::Sum => "sum over the peak",
+            Integration::Apex => "apex",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|i| i.key() == key)
+    }
+}
+
 /// SILAC: no labels, light + heavy, or light + medium + heavy; or dimethyl
 /// labelling on K and peptide N-termini (light + medium, or all three)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1216,6 +1285,12 @@ pub struct Settings {
     pub lfq_long_form: bool,
     /// Minimum isotope-envelope spectral angle of an integrated peak
     pub lfq_spectral_angle: f64,
+    /// Which peak of a precursor's trace is integrated
+    pub lfq_peak_scoring: PeakScoring,
+    /// Sum over the peak or its apex
+    pub lfq_integration: Integration,
+    /// Ion mobility tolerance of the MS1 traces, in percent of 1/K0 (timsTOF)
+    pub lfq_mobility_pct: f64,
     pub tmt: Tmt,
     pub tmt_level: u8,
     pub tmt_sn: bool,
@@ -1325,6 +1400,9 @@ impl Default for Settings {
             lfq_combine_charges: true,
             lfq_long_form: true,
             lfq_spectral_angle: 0.7,
+            lfq_peak_scoring: PeakScoring::Hybrid,
+            lfq_integration: Integration::Sum,
+            lfq_mobility_pct: 1.0,
             tmt: Tmt::None,
             tmt_level: 3,
             tmt_sn: false,
@@ -1372,7 +1450,16 @@ const ENZYME_KEYS: &[&str] = &[
     "semi_enzymatic",
 ];
 const QUANT_KEYS: &[&str] = &["lfq", "tmt", "tmt_settings", "lfq_settings"];
-const LFQ_KEYS: &[&str] = &["ppm_tolerance", "peptide_q_value", "combine_charge_states", "spectral_angle", "long_form"];
+const LFQ_KEYS: &[&str] = &[
+    "ppm_tolerance",
+    "peptide_q_value",
+    "combine_charge_states",
+    "spectral_angle",
+    "long_form",
+    "peak_scoring",
+    "integration",
+    "mobility_pct_tolerance",
+];
 
 impl Settings {
     /// Two-database crosslink search: Database 1 or 2 set (they replace the
@@ -1718,6 +1805,16 @@ impl Settings {
         if !self.lfq_long_form {
             lfq.insert("long_form".into(), json!(false));
         }
+        // sage.exe's defaults (Hybrid, Sum, 1%): written only when changed
+        if self.lfq_peak_scoring != PeakScoring::Hybrid {
+            lfq.insert("peak_scoring".into(), json!(self.lfq_peak_scoring.key()));
+        }
+        if self.lfq_integration != Integration::Sum {
+            lfq.insert("integration".into(), json!(self.lfq_integration.key()));
+        }
+        if (self.lfq_mobility_pct - 1.0).abs() > 1e-9 {
+            lfq.insert("mobility_pct_tolerance".into(), json!(self.lfq_mobility_pct));
+        }
         quant.insert("lfq_settings".into(), Value::Object(lfq));
         if let Some(tmt) = self.tmt.key() {
             quant.insert("tmt".into(), json!(tmt));
@@ -1967,6 +2064,15 @@ impl Settings {
             lfq_combine_charges: bool_or(lv("combine_charge_states"), d.lfq_combine_charges),
             lfq_long_form: bool_or(lv("long_form"), d.lfq_long_form),
             lfq_spectral_angle: f64_or(lv("spectral_angle"), d.lfq_spectral_angle),
+            lfq_peak_scoring: lv("peak_scoring")
+                .and_then(Value::as_str)
+                .and_then(PeakScoring::from_key)
+                .unwrap_or(d.lfq_peak_scoring),
+            lfq_integration: lv("integration")
+                .and_then(Value::as_str)
+                .and_then(Integration::from_key)
+                .unwrap_or(d.lfq_integration),
+            lfq_mobility_pct: f64_or(lv("mobility_pct_tolerance"), d.lfq_mobility_pct),
             tmt,
             tmt_level: tmt_settings
                 .and_then(|t| t.get("level"))
@@ -2446,6 +2552,45 @@ mod test {
         // other reagents write neither option
         let dss = Settings { crosslink: Crosslink { enabled: true, ..Default::default() }, ..Default::default() };
         assert!(dss.to_json(&[])["crosslink"].get("disulfide_etd").is_none());
+    }
+
+    /// Peak scoring, integration and the ion mobility tolerance of LFQ: not
+    /// written at sage.exe's defaults (configurations stay as they were),
+    /// written under sage.exe's names when changed, and read back
+    #[test]
+    fn lfq_peak_settings() {
+        let defaults = Settings::default().to_json(&[]);
+        for key in ["peak_scoring", "integration", "mobility_pct_tolerance"] {
+            assert!(defaults["quant"]["lfq_settings"].get(key).is_none(), "{key} written at its default");
+        }
+        let mut s = Settings::default();
+        s.lfq_peak_scoring = PeakScoring::SpectralAngle;
+        s.lfq_integration = Integration::Apex;
+        s.lfq_mobility_pct = 2.5;
+        let v = s.to_json(&[]);
+        let lfq = &v["quant"]["lfq_settings"];
+        assert_eq!((&lfq["peak_scoring"], &lfq["integration"]), (&json!("SpectralAngle"), &json!("Apex")));
+        assert_eq!(lfq["mobility_pct_tolerance"], json!(2.5));
+        let back = Settings::from_json(&v).unwrap();
+        assert_eq!((back.lfq_peak_scoring, back.lfq_integration), (PeakScoring::SpectralAngle, Integration::Apex));
+        assert_eq!(back.lfq_mobility_pct, 2.5);
+        // each key once: read into its setting, not also kept as an unknown key
+        assert_eq!(back.to_json(&[]), v);
+        // the names are sage.exe's
+        for p in PeakScoring::ALL {
+            let core: sage_core::lfq::PeakScoringStrategy = serde_json::from_value(json!(p.key())).unwrap();
+            assert_eq!(format!("{core:?}"), p.key());
+        }
+        for i in Integration::ALL {
+            let core: sage_core::lfq::IntegrationStrategy = serde_json::from_value(json!(i.key())).unwrap();
+            assert_eq!(format!("{core:?}"), i.key());
+        }
+        // a configuration with sage.exe's defaults spelt out loads as the defaults
+        let mut spelt = defaults.clone();
+        spelt["quant"]["lfq_settings"]["peak_scoring"] = json!("Hybrid");
+        spelt["quant"]["lfq_settings"]["integration"] = json!("Sum");
+        spelt["quant"]["lfq_settings"]["mobility_pct_tolerance"] = json!(1.0);
+        assert_eq!(Settings::from_json(&spelt).unwrap().to_json(&[]), defaults);
     }
 
     #[test]

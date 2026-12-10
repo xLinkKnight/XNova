@@ -1,5 +1,5 @@
 <!-- nav -->
-[Guide](README.md) · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · **Progress** · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · [What XNova does](features.md) · [Benchmarks](benchmark.md)
+[Guide](README.md) · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · **Progress** · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · [What XNova does](features.md) · [Benchmarks](benchmark.md)
 <!-- /nav -->
 
 # Progress
@@ -22,5 +22,5 @@ The picture shows the [example search](README.md#the-example) as it ended: 6 sec
 **■ Cancel** stops a search; the settings stay as they were.
 
 <!-- pager -->
-← [Crosslinking](crosslinking.md) · [Guide](README.md) · [Annotated spectra](annotated-spectra.md) →
+← [Quantification](quantification.md) · [Guide](README.md) · [Annotated spectra](annotated-spectra.md) →
 <!-- /pager -->
