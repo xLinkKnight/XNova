@@ -662,12 +662,15 @@ impl Runner {
             sage_cloudpath::write_bytes_sync(&path, w.into_inner()?)?;
             paths.push(path);
 
-            // experiment_annotation.tsv, as FragPipe-Analyst reads it
+            // experiment_annotation.tsv, as FragPipe-Analyst reads it: every
+            // cell filled, `sample` naming the samples' intensity columns, and
+            // the file as a path, as FragPipe writes it
             let mut w = tsv();
             w.write_record(["file", "sample", "sample_name", "condition", "replicate"])?;
-            for (run, path) in self.parameters.mzml_paths.iter().enumerate() {
+            for (run, url) in self.parameters.mzml_paths.iter().enumerate() {
                 let s = &design.samples[design.run_sample[run]];
-                w.write_record([path.as_str(), &s.name, &s.name, &s.experiment, &s.replicate.unwrap_or(1).to_string()])?;
+                let file = url.to_file_path().map_or_else(|_| url.to_string(), |p| p.display().to_string());
+                w.write_record([file.as_str(), &s.name, &s.name, &s.experiment, &s.replicate.unwrap_or(1).to_string()])?;
             }
             let path = self.make_path("experiment_annotation.tsv");
             sage_cloudpath::write_bytes_sync(&path, w.into_inner()?)?;
