@@ -1,3 +1,9 @@
+// Modified for XNova (2026-12-11) from timsrust-tdf 0.6.7 (Apache-2.0,
+// MannLabs/timsrust): a scan's values are decoded as a run-length code of
+// empty TOF bins ([`decode_scan`]), where timsrust read each gap as the
+// distance between two events and so put every event after a scan's first
+// one bin too low per event before it. See vendor/timsrust-tdf/XNOVA.md.
+
 use lzf::decompress as lzf_decompress;
 use timsrust_core::io::formats::binary::{BinaryError, BinaryReader};
 use timsrust_core::utils::reader::Reader;
@@ -235,6 +241,84 @@ impl TdfBlobCompression1 {
             ))
         }
     }
+
+    /// The signed value at `index` (`index < self.len()`)
+    fn value(&self, index: usize) -> i32 {
+        let index = index * BLOB_TYPE_SIZE;
+        i32::from_le_bytes([
+            self.bytes[index],
+            self.bytes[index + 1],
+            self.bytes[index + 2],
+            self.bytes[index + 3],
+        ])
+    }
+}
+
+/// One scan's values, a run-length code of its TOF bins from index 0: a
+/// value `v < 0` is a run of `-v` empty bins, a value `v >= 0` the intensity
+/// of the next bin (a stored 0 takes its bin and gives no event).
+///
+/// Bruker DataAnalysis 5.1 reads TDF compression type 1 this way: on a 2018
+/// timsTOF Pro run (otofControl 5.1, PRIDE PXD014777) its MGF puts the peaks
+/// it took from single events on these TOF indices (+0.024 bins, IQR 0.011,
+/// 17,698 events), where timsrust 0.6.7 (and alphatims) read a gap as the
+/// distance between two events (`-v` to the next one, one bin when there is
+/// no gap): the same for a scan's first event, then one bin low per event
+/// before it in the scan (+1.03 bins, IQR 3.0 against the MGF). A 2018 MS1
+/// scan holds hundreds of events, so an ion's events were spread over
+/// hundreds of ppm.
+fn decode_scan(
+    values: impl IntoIterator<Item = i32>,
+    tof_indices: &mut Vec<u32>,
+    intensities: &mut Vec<u32>,
+) {
+    let mut tof_index: u32 = 0;
+    for value in values {
+        if value < 0 {
+            tof_index = tof_index.saturating_add(value.unsigned_abs());
+        } else {
+            if value > 0 {
+                tof_indices.push(tof_index);
+                intensities.push(value as u32);
+            }
+            tof_index = tof_index.saturating_add(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_scan;
+
+    fn decoded(values: &[i32]) -> (Vec<u32>, Vec<u32>) {
+        let (mut tofs, mut intensities) = (vec![], vec![]);
+        decode_scan(values.iter().copied(), &mut tofs, &mut intensities);
+        (tofs, intensities)
+    }
+
+    #[test]
+    fn a_gap_counts_empty_bins_and_each_intensity_takes_one() {
+        // bins 0-4 empty, 5: 10, 6-8 empty, 9: 20, 10: 30, 11-12 empty, 13: 9
+        assert_eq!(
+            decoded(&[-5, 10, -3, 20, 30, -2, 9]),
+            (vec![5, 9, 10, 13], vec![10, 20, 30, 9])
+        );
+    }
+
+    #[test]
+    fn a_scan_may_start_with_an_intensity_and_a_stored_zero_takes_its_bin() {
+        assert_eq!(decoded(&[7, -2, 0, 4]), (vec![0, 4], vec![7, 4]));
+        assert_eq!(decoded(&[]), (vec![], vec![]));
+    }
+
+    #[test]
+    fn real_scan_events_keep_their_bins() {
+        // frame 58812, scan 633 of the PXD014777 run A
+        // (..._HYE124A_Slot1-7_1_891.d): DataAnalysis's MGF has the third
+        // event (intensity 106) at TOF 248,703, not timsrust 0.6.7's 248,701
+        let (tofs, _) = decoded(&[-104612, 72, -87394, 37, -56695, 106, -355, 55, -12574, 73]);
+        assert_eq!(tofs, vec![104612, 192007, 248703, 249059, 261634]);
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -259,20 +343,14 @@ impl Reader<FrameIons> for TdfBlobReaderCompression1 {
                 .get(i + 1)
                 .ok_or(TdfBlobReaderErrorCompression1::CorruptFrame)?
                 as usize;
-            let mut tof_index = 0;
-            for j in start..end {
-                let value = blob
-                    .get(j)
-                    .ok_or(TdfBlobReaderErrorCompression1::CorruptFrame)?;
-                let value = i32::from_le_bytes(value.to_le_bytes());
-                if value > 0 {
-                    intensities.push(value as u32);
-                    tof_index -= 1;
-                    tof_indices.push(-tof_index as u32);
-                } else {
-                    tof_index += value + 1;
-                }
+            if end < start || end > blob.len() {
+                return Err(TdfBlobReaderErrorCompression1::CorruptFrame);
             }
+            decode_scan(
+                (start..end).map(|j| blob.value(j)),
+                &mut tof_indices,
+                &mut intensities,
+            );
             start = end;
             scan_offsets.push(intensities.len());
         }
