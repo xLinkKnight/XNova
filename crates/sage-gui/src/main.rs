@@ -3705,15 +3705,20 @@ fn features_sections(ui: &mut Ui, s: &mut Settings) {
             • raw ion events (default): every ion event of the run's MS1 frames, read again for quantification, \
             within each ion's own peak along 1/K0\n\
             • merged peaks: the merged MS1 peaks the search reads, at most 10,000 per frame (a 2018 timsTOF Pro \
-            frame holds about 290,000 events); XNova 2.5's choice",
+            frame holds about 290,000 events); XNova 2.5's choice\n\
+            On the HYE benchmark (PXD014777, 2018 timsTOF Pro) raw ion events gave 98% of the identifications a \
+            peak (merged peaks 91%), three times as many matches between runs and 28% more proteins with a ratio, \
+            with tighter ratios; merged peaks came a little closer to the expected yeast ratio (+0.87 against +0.79).",
             |ui| {
                 use sage_core::ms1quant::TimsMs1;
                 let a = ui.radio_value(&mut m.timstof_ms1, TimsMs1::Raw, "raw ion events");
                 a | ui.radio_value(&mut m.timstof_ms1, TimsMs1::Merged, "merged peaks")
             });
         if m.timstof_ms1 == sage_core::ms1quant::TimsMs1::Raw {
-            row(ui, "timsTOF m/z tolerance", "m/z tolerance of raw timsTOF ion events: single events scatter more \
-                than merged peaks (on a 2025 timsTOF SCP run, 98% of an ion's events lie within 15 ppm). Default 15 ppm.",
+            row(ui, "timsTOF m/z tolerance", "m/z tolerance of raw timsTOF ion events. Default 10 ppm, as IonQuant's: \
+                on PXD014777 it gave ratios closer to the expected ones than 15 ppm (E. coli -1.98 against -1.88, \
+                expected -2) with the same counts. Single events scatter more than merged peaks: on a 2025 timsTOF \
+                SCP run 87% of an ion's events lie within 10 ppm and 98% within 15.",
                 |ui| theme::number(ui, &mut m.timstof_ppm, 1.0..=100.0, 1.0, |d| d.suffix(" ppm").max_decimals(1)));
         }
         row(ui, "Min scans", "MS1 scans in the peak that must carry the monoisotopic peak. Default 3.",

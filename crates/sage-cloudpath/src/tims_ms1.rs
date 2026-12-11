@@ -523,7 +523,7 @@ mod tests {
             return;
         };
         let error: f64 = std::env::var("XNOVA_TIMS_ERROR_PPM").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
-        let ppm: f64 = std::env::var("XNOVA_TIMS_PPM").ok().and_then(|v| v.parse().ok()).unwrap_or(15.0);
+        let ppm: f64 = std::env::var("XNOVA_TIMS_PPM").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
         let run = TimsMs1Run::open(Path::new(&path), &BrukerProcessingConfig::default(), error).unwrap();
         let queries: Vec<Query> = list
             .split(';')

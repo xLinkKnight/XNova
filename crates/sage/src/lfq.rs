@@ -100,8 +100,8 @@ pub struct LfqSettings {
     /// the default), or from the merged MS1 peaks the search reads (`"merged"`)
     #[serde(default)]
     pub timstof_ms1: crate::ms1quant::TimsMs1,
-    /// m/z tolerance (ppm) of raw timsTOF ion events: single events scatter
-    /// more than centroids do
+    /// m/z tolerance (ppm) of raw timsTOF ion events: 10, IonQuant's (on
+    /// PXD014777 10 ppm gave E. coli -1.98 and 15 ppm -1.88, expected -2)
     #[serde(default = "default_timstof_ppm")]
     pub timstof_ppm_tolerance: f32,
 }
@@ -135,7 +135,7 @@ fn default_site_probability() -> f32 {
 }
 
 fn default_timstof_ppm() -> f32 {
-    15.0
+    10.0
 }
 
 impl Default for LfqSettings {

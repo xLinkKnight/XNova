@@ -191,7 +191,7 @@ impl<'a> Ms1Source<'a> {
     /// The peak of every query ([`detect_in`]), run by run: a raw run's
     /// traces are read in one pass over its data and dropped once its peaks
     /// are found. The m/z tolerance is `ppm_tolerance`, or for raw runs
-    /// `timstof_ppm_tolerance` (single ion events scatter more than centroids)
+    /// `timstof_ppm_tolerance`
     pub fn detect(&self, queries: &[Query], settings: &LfqSettings) -> Vec<Option<Detected>> {
         let mut out = vec![None; queries.len()];
         let mut by_file: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
