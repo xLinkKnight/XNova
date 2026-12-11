@@ -10,6 +10,7 @@ pub mod entrapment;
 pub mod enzyme;
 pub mod fasta;
 pub mod fdr;
+pub mod formula;
 pub mod heap;
 pub mod ion_series;
 pub mod isotopes;

@@ -1060,8 +1060,17 @@ pub struct Ms1Quant {
     pub uniqueness: sage_core::ms1quant::Uniqueness,
     pub ibaq: bool,
     pub exclude_mods: String,
+    /// Modifications' formulas for isotope envelopes (IonQuant's Formula)
+    pub formula: String,
+    /// Write lfq_sites.tsv
+    pub site_reports: bool,
+    pub min_site_probability: f64,
     pub fragpipe_tables: bool,
     pub msstats: bool,
+    /// timsTOF runs: raw ion events or the merged MS1 peaks
+    pub timstof_ms1: sage_core::ms1quant::TimsMs1,
+    /// m/z tolerance (ppm) of raw timsTOF ion events
+    pub timstof_ppm: f64,
     /// (file name, experiment, replicate) of the runs given one
     pub experiments: Vec<(String, String, Option<u32>)>,
 }
@@ -1093,8 +1102,13 @@ impl Default for Ms1Quant {
             uniqueness: d.proteins.uniqueness,
             ibaq: d.proteins.ibaq,
             exclude_mods: String::new(),
+            formula: String::new(),
+            site_reports: d.site_reports,
+            min_site_probability: d.min_site_probability as f64,
             fragpipe_tables: d.fragpipe_tables,
             msstats: d.msstats,
+            timstof_ms1: d.timstof_ms1,
+            timstof_ppm: d.timstof_ppm_tolerance as f64,
             experiments: Vec::new(),
         }
     }
@@ -1129,8 +1143,13 @@ impl Ms1Quant {
         put("intensity_mode", json!(self.intensity), json!(d.intensity));
         put("normalize", json!(self.normalize), json!(d.normalize));
         put("exclude_mods", json!(self.exclude_mods.trim()), json!(""));
+        put("formula", json!(self.formula.trim()), json!(""));
+        put("site_reports", json!(self.site_reports), json!(d.site_reports));
+        put("min_site_probability", f32_json(self.min_site_probability), f32_json(d.min_site_probability));
         put("fragpipe_tables", json!(self.fragpipe_tables), json!(d.fragpipe_tables));
         put("msstats", json!(self.msstats), json!(d.msstats));
+        put("timstof_ms1", json!(self.timstof_ms1), json!(d.timstof_ms1));
+        put("timstof_ppm_tolerance", f32_json(self.timstof_ppm), f32_json(d.timstof_ppm));
         let mut mbr = Map::new();
         for (key, value, default) in [
             ("enabled", json!(self.mbr), json!(d.mbr)),
@@ -1226,8 +1245,13 @@ impl Ms1Quant {
             uniqueness: pv("uniqueness").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(d.uniqueness),
             ibaq: bool_or(pv("ibaq"), d.ibaq),
             exclude_mods: str_or(lv("exclude_mods"), ""),
+            formula: str_or(lv("formula"), ""),
+            site_reports: bool_or(lv("site_reports"), d.site_reports),
+            min_site_probability: f64_or(lv("min_site_probability"), d.min_site_probability),
             fragpipe_tables: bool_or(lv("fragpipe_tables"), d.fragpipe_tables),
             msstats: bool_or(lv("msstats"), d.msstats),
+            timstof_ms1: lv("timstof_ms1").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(d.timstof_ms1),
+            timstof_ppm: f64_or(lv("timstof_ppm_tolerance"), d.timstof_ppm),
             experiments,
         }
     }
@@ -1675,9 +1699,37 @@ const LFQ_KEYS: &[&str] = &[
     "normalize",
     "proteins",
     "exclude_mods",
+    "formula",
+    // written from the search's modifications each time, never kept
+    "unimod_formulas",
+    "site_reports",
+    "min_site_probability",
     "fragpipe_tables",
     "msstats",
+    "timstof_ms1",
+    "timstof_ppm_tolerance",
 ];
+
+/// The search modifications' Unimod formulas, in IonQuant's notation
+/// (`O;HO(3)P`), for label-free quantification's isotope envelopes: each
+/// modification named by a Unimod accession, once
+pub fn unimod_formulas(mods: &[Modification]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for m in mods {
+        if !m.name.trim().to_ascii_uppercase().starts_with("UNIMOD") {
+            continue;
+        }
+        let Some(entry) = crate::unimod::parse_accession(&m.name).and_then(|a| crate::unimod::bundled().get(&a)) else {
+            continue;
+        };
+        let Ok(formula) = sage_core::formula::Formula::parse(&entry.composition) else { continue };
+        let text = formula.to_string();
+        if !text.is_empty() && !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out.join(";")
+}
 
 impl Settings {
     /// Two-database crosslink search: Database 1 or 2 set (they replace the
@@ -2034,6 +2086,13 @@ impl Settings {
             lfq.insert("mobility_pct_tolerance".into(), json!(self.lfq_mobility_pct));
         }
         self.ms1.write(&mut lfq, &mut quant);
+        // each run's own peaks: the modifications' isotope envelopes from Unimod
+        if self.lfq && self.ms1.detection == sage_core::ms1quant::PeakDetection::Features {
+            let formulas = unimod_formulas(&self.mods);
+            if !formulas.is_empty() {
+                lfq.insert("unimod_formulas".into(), json!(formulas));
+            }
+        }
         quant.insert("lfq_settings".into(), Value::Object(lfq));
         if let Some(tmt) = self.tmt.key() {
             quant.insert("tmt".into(), json!(tmt));
@@ -2400,6 +2459,11 @@ impl Settings {
     pub fn check(&self) -> (Vec<String>, Vec<String>) {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
+        if self.lfq {
+            if let Err(e) = sage_core::formula::parse_list(&self.ms1.formula) {
+                errors.push(format!("Quantification, Formula: {e}"));
+            }
+        }
         if !self.labelled_proteins.is_empty() {
             // every labelled protein should be in the FASTA
             let headers: Option<Vec<String>> = self
@@ -2813,6 +2877,49 @@ mod test {
         assert_eq!(Settings::from_json(&spelt).unwrap().to_json(&[]), defaults);
     }
 
+    /// Label-free quantification's isotope envelopes: the Unimod formulas of
+    /// the search's modifications, written each time and never read back
+    #[test]
+    fn unimod_formulas_follow_the_search_mods() {
+        let mut s = Settings::default();
+        s.lfq = true;
+        s.mods.push((&PRESETS[4]).into());
+        s.mods.push((&PRESETS[5]).into());
+        s.mods.push(Modification { target: "K".into(), mass: 12.3456, kind: ModKind::Variable, ..Default::default() });
+        let v = s.to_json(&[]);
+        // carbamidomethyl and oxidation (the defaults), phospho once
+        let formulas = v["quant"]["lfq_settings"]["unimod_formulas"].as_str().unwrap();
+        assert_eq!(formulas, "C(2)H(3)NO;O;HO(3)P");
+        assert_eq!(sage_core::formula::parse_list(formulas).unwrap().len(), 3);
+        // written from the modifications each time, never kept
+        let back = Settings::from_json(&v).unwrap();
+        assert!(!back.extra_lfq.contains_key("unimod_formulas"));
+        assert_eq!(back.to_json(&[]), v);
+        // XNova 2.5's tracing has no use for them, nor a search without LFQ
+        s.ms1.detection = sage_core::ms1quant::PeakDetection::Xnova25;
+        assert!(s.to_json(&[])["quant"]["lfq_settings"].get("unimod_formulas").is_none());
+        s.ms1.detection = sage_core::ms1quant::PeakDetection::Features;
+        s.lfq = false;
+        assert!(s.to_json(&[])["quant"]["lfq_settings"].get("unimod_formulas").is_none());
+        // a formula that does not parse stops the search
+        s.lfq = true;
+        s.ms1.formula = "C2H3NO".into();
+        assert!(s.check().0.iter().any(|e| e.contains("Formula")));
+    }
+
+    /// sage.exe's formulas of common modifications are Unimod's
+    #[test]
+    fn common_formulas_are_unimods() {
+        use sage_core::formula::{Formula, COMMON};
+        for (title, text) in COMMON {
+            let entry = crate::unimod::bundled()
+                .values()
+                .find(|e| e.title == title)
+                .unwrap_or_else(|| panic!("{title} is not in Unimod"));
+            assert_eq!(Formula::parse(&entry.composition).unwrap(), Formula::parse(text).unwrap(), "{title}");
+        }
+    }
+
     /// Label-free quantification with each run's own peaks: nothing written
     /// at sage.exe's defaults, changes written as sage.exe reads them (the
     /// nested objects partially), the experiment design under `quant`
@@ -2820,7 +2927,22 @@ mod test {
     fn ms1_quant_settings() {
         let defaults = Settings::default().to_json(&[]);
         let lfq = defaults["quant"]["lfq_settings"].as_object().unwrap();
-        for key in ["peak_detection", "rt_tolerance", "mbr", "proteins", "normalize", "fragpipe_tables", "msstats", "exclude_mods"] {
+        for key in [
+            "peak_detection",
+            "rt_tolerance",
+            "mbr",
+            "proteins",
+            "normalize",
+            "fragpipe_tables",
+            "msstats",
+            "exclude_mods",
+            "timstof_ms1",
+            "timstof_ppm_tolerance",
+            "formula",
+            "unimod_formulas",
+            "site_reports",
+            "min_site_probability",
+        ] {
             assert!(!lfq.contains_key(key), "{key} written at its default");
         }
         assert!(defaults["quant"].get("experiments").is_none());
@@ -2834,14 +2956,22 @@ mod test {
         s.ms1.uniqueness = sage_core::ms1quant::Uniqueness::Unique;
         s.ms1.msstats = true;
         s.ms1.exclude_mods = "M15.9949".into();
+        s.ms1.timstof_ms1 = sage_core::ms1quant::TimsMs1::Merged;
+        s.ms1.timstof_ppm = 20.0;
+        s.ms1.formula = " C(2)H(2)O;HO(3)P ".into();
+        s.ms1.site_reports = false;
+        s.ms1.min_site_probability = 0.9;
         s.ms1.experiments = vec![("a.raw".into(), "A".into(), Some(1)), ("b.raw".into(), String::new(), None)];
         let v = s.to_json(&[]);
         let lfq = &v["quant"]["lfq_settings"];
+        assert_eq!(lfq["formula"], json!("C(2)H(2)O;HO(3)P"));
+        assert_eq!((lfq["site_reports"].clone(), lfq["min_site_probability"].clone()), (json!(false), json!(0.9f32)));
         assert_eq!(lfq["peak_detection"], json!("xnova25"));
         assert_eq!(lfq["intensity_mode"], json!("area"));
         assert_eq!(lfq["mbr"], json!({"top_runs": 4}));
         assert_eq!(lfq["proteins"], json!({"min_ions": 3, "uniqueness": "unique"}));
         assert_eq!(lfq["exclude_mods"], json!("M15.9949"));
+        assert_eq!((lfq["timstof_ms1"].clone(), lfq["timstof_ppm_tolerance"].clone()), (json!("merged"), json!(20.0)));
         // a run without an experiment is left out
         assert_eq!(v["quant"]["experiments"], json!([{"file": "a.raw", "experiment": "A", "replicate": 1}]));
         // sage.exe's types read the partial objects, the rest at its defaults

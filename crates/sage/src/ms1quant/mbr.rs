@@ -21,12 +21,12 @@
 //!    at a score is the mean (1 - p) of the transfers scoring higher. Then
 //!    the peptide- and protein-level FDRs from each group's best transfer.
 
-use super::trace::{detect, Detected, Ms1Index, Query};
+use super::trace::{Detected, Ms1Source, Query};
 use super::{Analyte, Ion, Origin, RunFeature};
 use crate::lfq::LfqSettings;
 use crate::ml::retention_alignment::Alignment;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Ions two runs must share for their agreement to count
 const MIN_SHARED: usize = 10;
@@ -90,7 +90,7 @@ struct Traced {
 }
 
 pub fn transfer(
-    index: &Ms1Index,
+    source: &Ms1Source,
     analytes: &[Analyte],
     ions: &mut [Ion],
     n_files: usize,
@@ -187,35 +187,45 @@ pub fn transfer(
         candidates.extend(training);
     }
 
-    // trace every candidate and its decoy
-    let traced: Vec<Traced> = candidates
-        .par_iter()
-        .map(|&c| {
-            let ion = &ions[c.ion];
-            let analyte = &analytes[ion.analyte];
-            let mut q = Query {
-                file: c.acceptor,
-                mass: analyte.mass,
-                charge: ion.charge,
-                envelope: analyte.envelope,
-                apex_lo: c.rt - c.half_rt,
-                apex_hi: c.rt + c.half_rt,
-                margin: 1.0,
-                mobility: c.mobility,
-            };
-            let target = detect(index, &q, settings.ppm_tolerance, settings.min_scans, settings.min_isotopes);
-            let mut decoy = None;
-            for step in (DECOY_LAST..=DECOY_FIRST).rev() {
+    // trace every candidate and its decoy (the first m/z step, from the
+    // highest, with a peak), one acceptor run at a time: a raw run is read in
+    // one pass for all its candidates and decoys
+    let steps: Vec<u32> = (DECOY_LAST..=DECOY_FIRST).rev().collect();
+    let per = 1 + steps.len();
+    let mut by_acceptor: BTreeMap<usize, Vec<Candidate>> = BTreeMap::new();
+    for c in &candidates {
+        by_acceptor.entry(c.acceptor).or_default().push(*c);
+    }
+    let mut traced: Vec<Traced> = Vec::with_capacity(candidates.len());
+    for cs in by_acceptor.values() {
+        let queries: Vec<Query> = cs
+            .iter()
+            .flat_map(|c| {
+                let ion = &ions[c.ion];
+                let analyte = &analytes[ion.analyte];
+                let q = Query {
+                    file: c.acceptor,
+                    mass: analyte.mass,
+                    charge: ion.charge,
+                    envelope: analyte.envelope,
+                    apex_lo: c.rt - c.half_rt,
+                    apex_hi: c.rt + c.half_rt,
+                    margin: 1.0,
+                    mobility: c.mobility,
+                    anchor: None,
+                };
                 // an m/z shift of `step` x 1.0005, as a neutral mass
-                q.mass = analyte.mass + step as f32 * DECOY_STEP * ion.charge as f32;
-                decoy = detect(index, &q, settings.ppm_tolerance, settings.min_scans, settings.min_isotopes);
-                if decoy.is_some() {
-                    break;
-                }
-            }
-            Traced { candidate: c, target, decoy }
-        })
-        .collect();
+                std::iter::once(q).chain(
+                    steps.iter().map(move |&step| Query { mass: analyte.mass + step as f32 * DECOY_STEP * ion.charge as f32, ..q }),
+                )
+            })
+            .collect();
+        let found = source.detect(&queries, settings);
+        for (k, c) in cs.iter().enumerate() {
+            let block = &found[k * per..(k + 1) * per];
+            traced.push(Traced { candidate: *c, target: block[0], decoy: block[1..].iter().find_map(|d| *d) });
+        }
+    }
 
     let mobility = traced.iter().any(|t| t.candidate.mobility.is_some());
     let pick = |d: &Detected| if area { d.area } else { d.apex };
@@ -760,7 +770,7 @@ mod tests {
         }
         let alignments = [Alignment::identity(0, 10.0), Alignment::identity(1, 10.0)];
         let settings = LfqSettings { ppm_tolerance: 10.0, normalize: false, ..Default::default() };
-        let q = quantify(&analytes, &ids, &spectra, 2, &alignments, &settings);
+        let q = quantify(&analytes, &ids, &super::super::Ms1Source::new(&spectra, 2), 2, &alignments, &settings);
         let mbr = q.summary.mbr.as_ref().unwrap();
         assert_eq!(mbr.acceptors, 2);
         assert!(mbr.decoys >= 30 && mbr.training >= 30, "{mbr:?}");

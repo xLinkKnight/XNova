@@ -988,14 +988,18 @@ impl Runner {
 
         if lfq && self.parameters.quant.lfq_settings.peak_detection == sage_core::ms1quant::PeakDetection::Features {
             let part = parts.start("crosslink LFQ (each run's own peaks), crosslinks.lfq.tsv", 0, "", false);
+            let source = self.ms1_source(&ms1_spectra);
+            let formulas = self.mod_formulas();
             let result = sage_core::crosslink_quant::quantify_features(
                 &matches,
                 &settings,
                 &self.parameters.quant.lfq_settings,
                 &self.database,
                 &ms1_spectra,
+                &source,
                 self.parameters.mzml_paths.len(),
                 self.linear_lfq_factors.as_deref(),
+                &formulas,
             );
             let s = &result.summary;
             info!(
@@ -1012,6 +1016,12 @@ impl Runner {
                 )),
                 if self.linear_lfq_factors.is_some() { "; normalized with the linear peptides" } else { "" }
             );
+            // the linear quantification already said it
+            if self.linear_lfq_factors.is_none() {
+                if let Some(line) = self.formulas_line(&formulas) {
+                    info!("{line}");
+                }
+            }
             let path = self.write_crosslink_lfq(&matches, &result.lfq, &filenames)?;
             self.parameters.output_paths.push(path);
             let ctx = ExportContext {

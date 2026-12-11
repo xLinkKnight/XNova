@@ -5,13 +5,79 @@
 //! `lfq_long.tsv`, the report).
 
 use super::Runner;
+use sage_cloudpath::tims_ms1::TimsMs1Run;
+use sage_cloudpath::FileFormat;
+use sage_core::formula::{FormulaSource, ModFormulas};
 use sage_core::lfq::{Peak, PrecursorId};
 use sage_core::ml::retention_alignment::Alignment;
+use sage_core::ms1quant::{Ms1Source, TimsMs1};
 use sage_core::scoring::Feature;
 use sage_core::spectrum::ProcessedSpectrum;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 impl Runner {
+    /// Where label-free quantification reads each run's MS1 traces: its MS1
+    /// spectra, or for a timsTOF run (`timstof_ms1: "raw"`, the default) its
+    /// raw ion events, on the m/z scale its spectra were read on (its
+    /// measured precursor error taken off, as from them)
+    pub(super) fn ms1_source<'a>(&self, ms1: &'a [ProcessedSpectrum]) -> Ms1Source<'a> {
+        let n_files = self.parameters.mzml_paths.len();
+        let mut source = Ms1Source::new(ms1, n_files);
+        if self.parameters.quant.lfq_settings.timstof_ms1 != TimsMs1::Raw {
+            return source;
+        }
+        let errors: BTreeMap<usize, f32> = match self.mass_calibrations.lock() {
+            Ok(m) => m.iter().filter_map(|(&file, c)| c.as_ref().map(|c| (file, c.precursor_ppm))).collect(),
+            Err(_) => BTreeMap::new(),
+        };
+        for (file, url) in self.parameters.mzml_paths.iter().enumerate() {
+            if FileFormat::from(url.as_ref()) != FileFormat::TDF {
+                continue;
+            }
+            let Ok(path) = url.to_file_path() else { continue };
+            let error = errors.get(&file).copied().unwrap_or(0.0) as f64;
+            match TimsMs1Run::open(&path, &self.parameters.bruker_config, error) {
+                Ok(run) => source = source.with_raw(file, Box::new(run)),
+                Err(e) => log::warn!("{}: label-free quantification from its merged MS1 peaks ({e})", path.display()),
+            }
+        }
+        source
+    }
+
+    /// Each modification's formula for isotope envelopes
+    /// (`sage_core::formula`): the given ones, sage-gui's Unimod ones,
+    /// XNova's common ones, else averagine
+    pub(super) fn mod_formulas(&self) -> ModFormulas {
+        let quant = &self.parameters.quant;
+        ModFormulas::new(&self.database.modifications, &quant.formula, &quant.unimod_formulas)
+    }
+
+    /// The log line on where the modifications' formulas came from
+    pub(super) fn formulas_line(&self, formulas: &ModFormulas) -> Option<String> {
+        // a modification of no mass (a placeholder) has nothing to say
+        let mods: Vec<(String, FormulaSource)> = self
+            .database
+            .modifications
+            .iter()
+            .zip(formulas.sources())
+            .filter(|(m, _)| m.mass.abs() > 1e-4)
+            .map(|(m, (_, s))| (m.to_string(), s))
+            .collect();
+        if mods.is_empty() {
+            return None;
+        }
+        let count = |s: FormulaSource| mods.iter().filter(|m| m.1 == s).count();
+        let averagine: Vec<&str> = mods.iter().filter(|m| m.1 == FormulaSource::Averagine).map(|m| m.0.as_str()).collect();
+        Some(format!(
+            "- isotope envelopes of the {} modifications: {} by the formulas given, {} from Unimod, {} common{}",
+            mods.len(),
+            count(FormulaSource::Given),
+            count(FormulaSource::Unimod),
+            count(FormulaSource::Common),
+            if averagine.is_empty() { String::new() } else { format!("; averagine for {}", averagine.join(", ")) }
+        ))
+    }
+
     pub(super) fn quantify_ms1_linear(
         &self,
         features: &[Feature],
@@ -21,9 +87,11 @@ impl Runner {
     ) -> anyhow::Result<(HashMap<(PrecursorId, bool), (Peak, Vec<f64>), fnv::FnvBuildHasher>, Vec<sage_cloudpath::Url>, Vec<f64>)> {
         let lfq = &self.parameters.quant.lfq_settings;
         let n_files = self.parameters.mzml_paths.len();
-        let inputs = sage_core::ms1quant::linear::inputs(&self.database, features, lfq);
+        let formulas = self.mod_formulas();
+        let inputs = sage_core::ms1quant::linear::inputs(&self.database, features, lfq, &formulas);
+        let source = self.ms1_source(ms1);
         let quantified =
-            sage_core::ms1quant::quantify(&inputs.analytes, &inputs.identifications, ms1, n_files, alignments, lfq);
+            sage_core::ms1quant::quantify(&inputs.analytes, &inputs.identifications, &source, n_files, alignments, lfq);
         let s = &quantified.summary;
         log::info!(
             "label-free quantification (each run's own peaks): {} ions, {} of {} identifications with a peak (intensity as {})",
@@ -32,6 +100,9 @@ impl Runner {
             s.identifications,
             if s.area { "area" } else { "apex" }
         );
+        if let Some(line) = self.formulas_line(&formulas) {
+            log::info!("{line}");
+        }
         if let Some(m) = &s.mbr {
             log::info!(
                 "- match-between-runs: {} transfers at {}% ion FDR ({} with a peak of {} looked for; {} decoys; LDA trained on {} identified ions; {:.0}% right by the mixture model)",

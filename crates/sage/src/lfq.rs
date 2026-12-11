@@ -81,7 +81,12 @@ pub struct LfqSettings {
     pub normalize: bool,
     #[serde(default)]
     pub proteins: crate::ms1quant::ProteinQuantSettings,
-    /// Localized modifications below this probability leave the site table
+    /// Write `lfq_sites.tsv`: each modification site's intensity per sample
+    /// (IonQuant's site reports)
+    #[serde(default = "default_true")]
+    pub site_reports: bool,
+    /// A peptide's intensity counts for a site only where its best PSM
+    /// localizes the modification with at least this probability
     #[serde(default = "default_site_probability")]
     pub min_site_probability: f32,
     /// Also write FragPipe's tables (`combined_*.tsv`, `experiment_annotation.tsv`)
@@ -90,6 +95,15 @@ pub struct LfqSettings {
     /// Also write `MSstats.csv`
     #[serde(default)]
     pub msstats: bool,
+    /// timsTOF runs (with `peak_detection: "features"`): MS1 traces from each
+    /// run's raw ion events, within each ion's own peak along 1/K0 (`"raw"`,
+    /// the default), or from the merged MS1 peaks the search reads (`"merged"`)
+    #[serde(default)]
+    pub timstof_ms1: crate::ms1quant::TimsMs1,
+    /// m/z tolerance (ppm) of raw timsTOF ion events: single events scatter
+    /// more than centroids do
+    #[serde(default = "default_timstof_ppm")]
+    pub timstof_ppm_tolerance: f32,
 }
 
 fn default_long_form() -> bool {
@@ -120,6 +134,10 @@ fn default_site_probability() -> f32 {
     0.75
 }
 
+fn default_timstof_ppm() -> f32 {
+    15.0
+}
+
 impl Default for LfqSettings {
     fn default() -> Self {
         Self {
@@ -141,9 +159,12 @@ impl Default for LfqSettings {
             mbr: Default::default(),
             normalize: true,
             proteins: Default::default(),
+            site_reports: true,
             min_site_probability: default_site_probability(),
             fragpipe_tables: true,
             msstats: false,
+            timstof_ms1: Default::default(),
+            timstof_ppm_tolerance: default_timstof_ppm(),
         }
     }
 }

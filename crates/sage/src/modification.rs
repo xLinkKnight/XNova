@@ -310,7 +310,8 @@ impl<'de> Deserialize<'de> for ModName {
 pub struct ModId(NonZeroU8);
 
 impl ModId {
-    fn index(self) -> usize {
+    /// Position in its registry ([`Modifications::iter`] order)
+    pub fn index(self) -> usize {
         self.0.get() as usize - 1
     }
 }

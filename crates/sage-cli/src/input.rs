@@ -162,12 +162,26 @@ pub struct LfqOptions {
     pub mbr: Option<sage_core::ms1quant::MbrSettings>,
     pub normalize: Option<bool>,
     pub proteins: Option<sage_core::ms1quant::ProteinQuantSettings>,
+    /// Write `lfq_sites.tsv` (default true)
+    pub site_reports: Option<bool>,
     pub min_site_probability: Option<f32>,
     pub fragpipe_tables: Option<bool>,
     pub msstats: Option<bool>,
     /// Modifications left out of peptide and protein intensities:
     /// IonQuant's `<residues><mass>;...` (`M15.9949;STY79.96633`)
     pub exclude_mods: Option<String>,
+    /// Modifications' elemental formulas for isotope envelopes, IonQuant's
+    /// `C(2)H(2)O;HO(3)P;2H(4)C(2)`; each modification takes the one closest
+    /// to its mass (within 0.01 Da)
+    pub formula: Option<String>,
+    /// The search modifications' formulas as sage-gui writes them from Unimod
+    /// (same notation; `formula` comes first)
+    pub unimod_formulas: Option<String>,
+    /// timsTOF runs: `"raw"` (default) traces each run's raw ion events,
+    /// `"merged"` the merged MS1 peaks the search reads
+    pub timstof_ms1: Option<sage_core::ms1quant::TimsMs1>,
+    /// m/z tolerance (ppm) of raw timsTOF ion events (default 15)
+    pub timstof_ppm_tolerance: Option<f32>,
 }
 
 impl From<LfqOptions> for LfqSettings {
@@ -197,9 +211,12 @@ impl From<LfqOptions> for LfqSettings {
             mbr: value.mbr.unwrap_or(default.mbr),
             normalize: value.normalize.unwrap_or(default.normalize),
             proteins: value.proteins.unwrap_or(default.proteins),
-            min_site_probability: value.min_site_probability.unwrap_or(default.min_site_probability),
+            site_reports: value.site_reports.unwrap_or(default.site_reports),
+            min_site_probability: value.min_site_probability.unwrap_or(default.min_site_probability).clamp(0.0, 1.0),
             fragpipe_tables: value.fragpipe_tables.unwrap_or(default.fragpipe_tables),
             msstats: value.msstats.unwrap_or(default.msstats),
+            timstof_ms1: value.timstof_ms1.unwrap_or(default.timstof_ms1),
+            timstof_ppm_tolerance: value.timstof_ppm_tolerance.unwrap_or(default.timstof_ppm_tolerance).abs(),
         };
         if settings.ppm_tolerance > 20.0 {
             log::warn!("lfq_settings.ppm_tolerance is higher than expected");
@@ -277,6 +294,12 @@ pub struct QuantSettings {
     /// Modifications left out of peptide and protein intensities (`lfq_settings.exclude_mods`)
     #[serde(skip_serializing_if = "String::is_empty")]
     pub exclude_mods: String,
+    /// Modifications' formulas for isotope envelopes (`lfq_settings.formula`)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub formula: String,
+    /// sage-gui's Unimod formulas of the search's modifications (`lfq_settings.unimod_formulas`)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unimod_formulas: String,
     /// Each run's experiment and replicate (runs not listed: their own experiment)
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub experiments: Vec<sage_core::ms1quant::proteins::RunDesign>,
@@ -285,6 +308,8 @@ pub struct QuantSettings {
 impl From<QuantOptions> for QuantSettings {
     fn from(value: QuantOptions) -> Self {
         let exclude_mods = value.lfq_options.as_ref().and_then(|o| o.exclude_mods.clone()).unwrap_or_default();
+        let formula = value.lfq_options.as_ref().and_then(|o| o.formula.clone()).unwrap_or_default();
+        let unimod_formulas = value.lfq_options.as_ref().and_then(|o| o.unimod_formulas.clone()).unwrap_or_default();
         Self {
             tmt: value.tmt,
             tmt_settings: value.tmt_options.map(Into::into).unwrap_or_default(),
@@ -292,6 +317,8 @@ impl From<QuantOptions> for QuantSettings {
             lfq: value.lfq.unwrap_or(false),
             lfq_settings: value.lfq_options.map(Into::into).unwrap_or_default(),
             exclude_mods,
+            formula,
+            unimod_formulas,
             experiments: value.experiments.unwrap_or_default(),
         }
     }
@@ -550,6 +577,13 @@ impl Input {
 
         Self::check_mass_tolerances(&self.fragment_tol);
         Self::check_mass_tolerances(&self.precursor_tol);
+        if let Some(lfq) = self.quant.as_ref().and_then(|q| q.lfq_options.as_ref()) {
+            for (key, text) in [("formula", &lfq.formula), ("unimod_formulas", &lfq.unimod_formulas)] {
+                if let Some(text) = text {
+                    sage_core::formula::parse_list(text).map_err(|e| anyhow::anyhow!("lfq_settings.{key}: {e}"))?;
+                }
+            }
+        }
 
         if let Some(isotope_errors) = self.isotope_errors {
             if isotope_errors.0 > isotope_errors.1 {

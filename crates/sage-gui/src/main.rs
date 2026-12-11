@@ -3697,9 +3697,25 @@ fn features_sections(ui: &mut Ui, s: &mut Settings) {
         row(ui, "RT tolerance", "An identified ion's peak must have its apex within this many minutes of the \
             identification. Default 0.4 min.",
             |ui| theme::number(ui, &mut m.rt_tolerance, 0.05..=10.0, 0.1, |d| d.suffix(" min").max_decimals(2)));
-        row(ui, "IM tolerance", "Runs with ion mobility (timsTOF): the peak's MS1 signal is read within this 1/K0 \
-            of the identification, summed per frame (a volume). Default 0.05.",
+        row(ui, "IM tolerance", "Runs with ion mobility (timsTOF): the ion is looked for within this 1/K0 of its \
+            identification. With raw ion events, its own peak along 1/K0 is traced inside this window (as IonQuant \
+            does) and only that peak is summed; with merged peaks, the whole window is summed. Default 0.05.",
             |ui| theme::number(ui, &mut m.mobility_tolerance, 0.001..=0.5, 0.005, |d| d.max_decimals(3)));
+        row(ui, "timsTOF MS1", "Where timsTOF runs' MS1 signal is read from:\n\
+            • raw ion events (default): every ion event of the run's MS1 frames, read again for quantification, \
+            within each ion's own peak along 1/K0\n\
+            • merged peaks: the merged MS1 peaks the search reads, at most 10,000 per frame (a 2018 timsTOF Pro \
+            frame holds about 290,000 events); XNova 2.5's choice",
+            |ui| {
+                use sage_core::ms1quant::TimsMs1;
+                let a = ui.radio_value(&mut m.timstof_ms1, TimsMs1::Raw, "raw ion events");
+                a | ui.radio_value(&mut m.timstof_ms1, TimsMs1::Merged, "merged peaks")
+            });
+        if m.timstof_ms1 == sage_core::ms1quant::TimsMs1::Raw {
+            row(ui, "timsTOF m/z tolerance", "m/z tolerance of raw timsTOF ion events: single events scatter more \
+                than merged peaks (on a 2025 timsTOF SCP run, 98% of an ion's events lie within 15 ppm). Default 15 ppm.",
+                |ui| theme::number(ui, &mut m.timstof_ppm, 1.0..=100.0, 1.0, |d| d.suffix(" ppm").max_decimals(1)));
+        }
         row(ui, "Min scans", "MS1 scans in the peak that must carry the monoisotopic peak. Default 3.",
             |ui| num(ui, &mut m.min_scans, 1..=100, 1.0));
         row(ui, "Min isotopes", "Isotope peaks (monoisotopic first, each following its trace) a peak needs. \
@@ -3715,13 +3731,26 @@ fn features_sections(ui: &mut Ui, s: &mut Settings) {
                 let b = ui.radio_value(&mut m.intensity, IntensityMode::Apex, "apex");
                 a | b | ui.radio_value(&mut m.intensity, IntensityMode::Area, "area")
             });
+        row(ui, "Formula", "Elemental formulas of modifications, for the isotope envelopes peaks are checked \
+            against (IonQuant's Formula): separated by ;, with counts in parentheses, e.g. C(2)H(2)O;HO(3)P;2H(4)C(2). \
+            Each modification takes the formula closest to its mass (within 0.01 Da). Modifications picked from \
+            Unimod bring their own, and common ones (carbamidomethyl, oxidation, phospho, acetyl, TMT, SILAC \
+            labels and more) are known; any other is taken as averagine of its mass. The search log says which.",
+            |ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut m.formula).hint_text("e.g. C(2)H(2)O;HO(3)P").desired_width(240.0));
+                if let Err(e) = sage_core::formula::parse_list(&m.formula) {
+                    ui.label(RichText::new(e).color(theme::status_of(ui).bad));
+                }
+                r
+            });
     });
 
     heading(ui, "Normalization and proteins");
     grid(ui, "quant_proteins", |ui| {
         row(ui, "Normalize across runs", "IonQuant's normalization: the run with the most ions is the reference; \
             every other run is shifted by the median log-ratio of the ions it shares with it, in ten bins by \
-            intensity. The peptide and protein tables are normalized; lfq.tsv keeps the extracted intensities.",
+            intensity (the ions' mean intensity in the two runs). The peptide and protein tables are normalized; \
+            lfq.tsv keeps the extracted intensities.",
             |ui| ui.checkbox(&mut m.normalize, "normalize intensities across runs"));
         row(ui, "MaxLFQ", "MaxLFQ intensities (Cox et al. 2014) for peptides and proteins: the ratios of every \
             pair of samples from the ions they share, combined by least squares.",
@@ -3766,6 +3795,17 @@ fn features_sections(ui: &mut Ui, s: &mut Settings) {
             |ui| ui.checkbox(&mut m.fragpipe_tables, "write FragPipe's tables"));
         row(ui, "MSstats", "Also write MSstats.csv: every ion in every run, for MSstats.",
             |ui| ui.checkbox(&mut m.msstats, "write MSstats.csv"));
+        row(ui, "Site table", "Also write lfq_sites.tsv: each modification site's intensity per sample, as \
+            IonQuant's site reports give them (the columns are XNova's own, keyed like sites.tsv). A peptide counts \
+            for a site where its best PSM localizes the modification there. With Site localization (Scoring & output \
+            tab) on, sites take their localization probabilities; with it off, only the sites a peptide leaves no \
+            choice about count.",
+            |ui| ui.checkbox(&mut m.site_reports, "write lfq_sites.tsv"));
+        if m.site_reports {
+            row(ui, "Min site probability", "Localization probability (0 to 1) a peptide's best PSM must give a \
+                site for the peptide's intensity to count there. Default 0.75, as FragPipe's.",
+                |ui| theme::number(ui, &mut m.min_site_probability, 0.0..=1.0, 0.05, |d| d.max_decimals(2)));
+        }
     });
 
     heading(ui, "Experiment design");

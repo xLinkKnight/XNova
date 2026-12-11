@@ -64,6 +64,8 @@ pub struct FeatureLfq {
 /// plus the linker) is an analyte and its best match per charge and run an
 /// identification. Normalized by `run_factors` (each run's factor from the
 /// linear peptides of the same runs) when given, otherwise on the species.
+/// `ms1` aligns the runs; `source` gives the traces (the same spectra, or a
+/// timsTOF run's raw ion events).
 #[allow(clippy::too_many_arguments)]
 pub fn quantify_features(
     matches: &[CrosslinkMatch],
@@ -71,8 +73,10 @@ pub fn quantify_features(
     lfq: &LfqSettings,
     db: &IndexedDatabase,
     ms1: &[ProcessedSpectrum],
+    source: &crate::ms1quant::Ms1Source,
     n_files: usize,
     run_factors: Option<&[f64]>,
+    formulas: &crate::formula::ModFormulas,
 ) -> FeatureLfq {
     use crate::ms1quant::{Analyte, Identification};
     let empty = FeatureLfq { lfq: Vec::new(), normalized: Vec::new(), ions: Vec::new(), summary: Default::default() };
@@ -96,40 +100,54 @@ pub fn quantify_features(
         return empty;
     }
     let alignments = align_runs(matches, &species, ms1, n_files, lfq.alignment);
-    let (linker_c, linker_s) = settings.linker_composition();
+    // isotope envelopes: both peptides with their modifications, and the linker
+    let linker = settings
+        .linker_formula()
+        .and_then(|f| crate::formula::Formula::parse(f).ok())
+        .unwrap_or_else(|| formulas.resolve(settings.linker_mass() as f64).0);
     let analytes: Vec<Analyte> = species
         .iter()
         .enumerate()
         .map(|(s, csms)| {
             let m = &matches[csms[0]];
-            let partner = match (m.kind, m.beta) {
-                (LinkKind::Inter, Some(b)) => &db[b].sequence[..],
-                _ => &[],
-            };
-            let c = db[m.alpha].sequence.iter().chain(partner).map(|r| composition(*r)).sum::<Composition>();
+            let mut formula = formulas.peptide(&db[m.alpha]);
+            if let (LinkKind::Inter, Some(b)) = (m.kind, m.beta) {
+                formula.add(&formulas.peptide(&db[b]));
+            }
+            formula.add(&linker);
             Analyte {
                 mass: m.calcmass,
-                envelope: crate::isotopes::peptide_isotopes(c.carbon + linker_c, c.sulfur + linker_s),
+                envelope: formula.envelope::<{ crate::ms1quant::trace::ISOTOPES }>(),
                 peptide_group: s as u32,
                 protein_group: s as u32,
             }
         })
         .collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut ids = Vec::new();
+    // one identification per species, charge and run, where its matches place it
+    let mut places: HashMap<(usize, u8, usize), Vec<(f32, f32)>> = HashMap::new();
+    let mut keys = Vec::new();
     for (s, csms) in species.iter().enumerate() {
         for &i in csms {
             let m = &matches[i];
-            if seen.insert((s, m.charge, m.file_id)) {
-                ids.push(Identification { analyte: s, charge: m.charge, file_id: m.file_id, rt: m.rt, mobility: m.ims });
+            let at = places.entry((s, m.charge, m.file_id)).or_default();
+            if at.is_empty() {
+                keys.push((s, m.charge, m.file_id));
             }
+            at.push((m.rt, m.ims));
         }
     }
+    let ids: Vec<Identification> = keys
+        .iter()
+        .map(|&(s, charge, file_id)| {
+            let (rt, mobility) = crate::ms1quant::median_place(&places[&(s, charge, file_id)]);
+            Identification { analyte: s, charge, file_id, rt, mobility }
+        })
+        .collect();
     let mut engine = *lfq;
     if run_factors.is_some() {
         engine.normalize = false;
     }
-    let quantified = crate::ms1quant::quantify(&analytes, &ids, ms1, n_files, &alignments, &engine);
+    let quantified = crate::ms1quant::quantify(&analytes, &ids, source, n_files, &alignments, &engine);
     let factor = |run: usize| run_factors.and_then(|f| f.get(run).copied()).unwrap_or(1.0);
 
     // entries: per species, or per species and charge

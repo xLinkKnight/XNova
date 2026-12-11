@@ -96,20 +96,24 @@ pub struct Measured {
     pub offset_ppm: f64,
 }
 
-/// One MS1 frame's peaks, bucketed by TOF index
-struct Ms1Frame {
+/// One MS1 frame's peaks, bucketed by TOF index (also read by
+/// [`crate::tims_ms1`])
+pub(crate) struct Ms1Frame {
     tof: Vec<u32>,
     scan: Vec<u16>,
     intensity: Vec<f32>,
     starts: Vec<u32>,
+    /// scans in the frame
+    pub(crate) scans: usize,
 }
 
 impl Ms1Frame {
-    fn new(frame: &Frame) -> Self {
+    pub(crate) fn new(frame: &Frame) -> Self {
         let ions = frame.ions();
         let offsets = ions.scan_offsets();
         let tofs = ions.tof_indices();
         let ints = ions.intensities();
+        let scans = offsets.len().saturating_sub(1);
         let max = tofs.iter().map(|&t| u32::from(t)).max().unwrap_or(0);
         let buckets = (max >> SHIFT) as usize + 1;
         let mut starts = vec![0u32; buckets + 1];
@@ -122,7 +126,7 @@ impl Ms1Frame {
         let n = tofs.len();
         let (mut tof, mut scan, mut intensity) = (vec![0u32; n], vec![0u16; n], vec![0f32; n]);
         let mut next: Vec<u32> = starts[..buckets].to_vec();
-        for s in 0..offsets.len().saturating_sub(1) {
+        for s in 0..scans {
             for i in offsets[s]..offsets[s + 1] {
                 let t = u32::from(tofs[i]);
                 let at = &mut next[(t >> SHIFT) as usize];
@@ -132,11 +136,36 @@ impl Ms1Frame {
                 *at += 1;
             }
         }
-        Ms1Frame { tof, scan, intensity, starts }
+        Ms1Frame { tof, scan, intensity, starts, scans }
+    }
+
+    /// From events (TOF index, scan, intensity), for tests
+    #[cfg(test)]
+    pub(crate) fn from_events(events: &[(u32, u16, f32)], scans: usize) -> Self {
+        let max = events.iter().map(|e| e.0).max().unwrap_or(0);
+        let buckets = (max >> SHIFT) as usize + 1;
+        let mut starts = vec![0u32; buckets + 1];
+        for e in events {
+            starts[(e.0 >> SHIFT) as usize + 1] += 1;
+        }
+        for b in 0..buckets {
+            starts[b + 1] += starts[b];
+        }
+        let n = events.len();
+        let (mut tof, mut scan, mut intensity) = (vec![0u32; n], vec![0u16; n], vec![0f32; n]);
+        let mut next: Vec<u32> = starts[..buckets].to_vec();
+        for &(t, s, i) in events {
+            let at = &mut next[(t >> SHIFT) as usize];
+            tof[*at as usize] = t;
+            scan[*at as usize] = s;
+            intensity[*at as usize] = i;
+            *at += 1;
+        }
+        Ms1Frame { tof, scan, intensity, starts, scans }
     }
 
     /// Each peak at TOF `lo..=hi` and scans `first..=last`: (TOF, scan, intensity)
-    fn each(&self, lo: f64, hi: f64, first: i64, last: i64, mut f: impl FnMut(u32, i64, f64)) {
+    pub(crate) fn each(&self, lo: f64, hi: f64, first: i64, last: i64, mut f: impl FnMut(u32, i64, f64)) {
         if hi < 0.0 || self.starts.len() < 2 {
             return;
         }
@@ -155,13 +184,13 @@ impl Ms1Frame {
 }
 
 /// Scan to 1/K0 for one frame: its calibration model, else timsrust's linear scale
-struct Scale<'a> {
-    calibration: Option<&'a MobilityCalibration>,
-    linear: &'a Scan2ImConverter,
+pub(crate) struct Scale<'a> {
+    pub(crate) calibration: Option<&'a MobilityCalibration>,
+    pub(crate) linear: &'a Scan2ImConverter,
 }
 
 impl Scale<'_> {
-    fn one_over_k0(&self, frame: usize, scan: f64) -> f64 {
+    pub(crate) fn one_over_k0(&self, frame: usize, scan: f64) -> f64 {
         match self.calibration {
             Some(c) => c.frame(frame).one_over_k0(scan),
             None => {
@@ -176,7 +205,7 @@ impl Scale<'_> {
     }
 }
 
-fn gaussian_smooth(v: &[f64], sigma: f64) -> Vec<f64> {
+pub(crate) fn gaussian_smooth(v: &[f64], sigma: f64) -> Vec<f64> {
     if sigma <= 0.0 {
         return v.to_vec();
     }
@@ -202,7 +231,7 @@ fn gaussian_smooth(v: &[f64], sigma: f64) -> Vec<f64> {
 /// Walking from `apex` by `step`: the last index above `level`, or the
 /// valley before a neighbouring peak rises by a quarter of `height`, or the
 /// end of the profile
-fn extent(profile: &[f64], apex: usize, step: i64, level: f64, height: f64) -> usize {
+pub(crate) fn extent(profile: &[f64], apex: usize, step: i64, level: f64, height: f64) -> usize {
     let mut i = apex as i64;
     let (mut low, mut low_at) = (profile[apex], apex as i64);
     loop {

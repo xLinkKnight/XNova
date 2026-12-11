@@ -1,11 +1,19 @@
 //! Normalization of ion intensities across runs, after IonQuant (Yu et al.,
 //! Mol Cell Proteomics 2020; reimplemented from the paper): the run with the
 //! most quantified ions is the reference; every other run's ions shared with
-//! it give log-ratios, split into ten equal-count bins by the run's own
-//! intensity; each bin's shift is the median of the ratios within one median
-//! absolute deviation of their median, and every ion of the run takes the
-//! shift interpolated at its intensity. Intensity-dependent biases between
-//! runs are corrected, not only loading.
+//! it give log-ratios, split into ten equal-count bins by intensity; each
+//! bin's shift is the median of the ratios within one median absolute
+//! deviation of their median, and every ion of the run takes the shift
+//! interpolated at its intensity. Intensity-dependent biases between runs are
+//! corrected, not only loading.
+//!
+//! The bins are by each ion's mean log intensity in the two runs (an MA
+//! plot's A), not by the run's own intensity: binned by one noisy side, the
+//! ions whose noise raised that side gather in the top bins and those it
+//! lowered in the bottom ones, so equal ions would come out with a slope
+//! (on 2018 timsTOF data, -0.44 to +0.35 log2 from the lowest to the highest
+//! quarter). An ion takes the shift at its own intensity moved half that
+//! shift towards the reference (where its A would be).
 
 use super::Ion;
 
@@ -29,7 +37,9 @@ pub fn normalize(ions: &mut [Ion], n_files: usize) -> Option<usize> {
         for ion in ions.iter_mut() {
             if let Some(f) = ion.runs[run].as_mut() {
                 f.normalized = if f.intensity > 0.0 {
-                    f.intensity * 2f64.powf(interpolate(&shifts, f.intensity.log2()))
+                    let own = f.intensity.log2();
+                    let a = own + interpolate(&shifts, own) / 2.0;
+                    f.intensity * 2f64.powf(interpolate(&shifts, a))
                 } else {
                     f.intensity
                 };
@@ -39,14 +49,16 @@ pub fn normalize(ions: &mut [Ion], n_files: usize) -> Option<usize> {
     Some(reference)
 }
 
-/// The shifts (log2) of one run against the reference, at the centres of its
-/// intensity bins: `(log2 intensity, shift)`, increasing in intensity
+/// The shifts (log2) of one run against the reference, at the centres of the
+/// shared ions' intensity bins: `(mean log2 intensity of the two runs, shift)`,
+/// increasing in intensity
 fn shifts(ions: &[Ion], run: usize, reference: usize) -> Vec<(f64, f64)> {
     let mut pairs: Vec<(f64, f64)> = ions
         .iter()
         .filter_map(|ion| match (&ion.runs[run], &ion.runs[reference]) {
             (Some(x), Some(r)) if x.intensity > 0.0 && r.intensity > 0.0 => {
-                Some((x.intensity.log2(), r.intensity.log2() - x.intensity.log2()))
+                let (lx, lr) = (x.intensity.log2(), r.intensity.log2());
+                Some(((lx + lr) / 2.0, lr - lx))
             }
             _ => None,
         })
@@ -177,6 +189,45 @@ mod tests {
         let mean = errors.iter().sum::<f64>() / errors.len() as f64;
         // a single factor would leave errors of up to ~0.7 log2 units at the ends
         assert!(mean < 0.12, "mean log2 error {mean}");
+    }
+
+    #[test]
+    fn equal_ions_measured_with_noise_keep_no_slope() {
+        // run 1 loaded 1.27x, each side with its own noise (sd 0.4 log2)
+        let mut seed = 7u64;
+        let mut noise = || {
+            // a sum of uniforms: near-normal, sd 0.4
+            (0..12)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (seed >> 11) as f64 / (1u64 << 53) as f64
+                })
+                .sum::<f64>()
+                * 0.4
+                - 2.4
+        };
+        let mut ions: Vec<Ion> = (0..4000)
+            .map(|i| {
+                let x = 12.0 + 10.0 * (i as f64 / 4000.0);
+                ion(&[Some(2f64.powf(x + noise())), Some(2f64.powf(x + 0.35 + noise()))])
+            })
+            .collect();
+        ions.push(ion(&[Some(1.0), None]));
+        normalize(&mut ions, 2);
+        let mut by_mean: Vec<(f64, f64)> = ions[..4000]
+            .iter()
+            .map(|ion| {
+                let (a, b) = (ion.runs[0].as_ref().unwrap().normalized, ion.runs[1].as_ref().unwrap().normalized);
+                ((a * b).sqrt(), (b / a).log2())
+            })
+            .collect();
+        by_mean.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let quarter = |k: usize| {
+            let mut r: Vec<f64> = by_mean[k * 1000..(k + 1) * 1000].iter().map(|p| p.1).collect();
+            median(&mut r)
+        };
+        let (low, high) = (quarter(0), quarter(3));
+        assert!(low.abs() < 0.08 && high.abs() < 0.08, "lowest quarter {low:+.3}, highest {high:+.3}");
     }
 
     #[test]

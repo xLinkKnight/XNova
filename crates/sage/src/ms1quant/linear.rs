@@ -1,13 +1,13 @@
 //! [`super`] on a linear search: every peptide (with its modifications) is
-//! an analyte, its best PSM per charge and run an identification, and the
+//! an analyte, its PSMs per charge and run an identification, and the
 //! result becomes the precursor table every LFQ output reads
 //! (`lfq.tsv`, `lfq_long.tsv`, the report, `peptides.sage.tsv`).
 
 use super::trace::ISOTOPES;
 use super::{Analyte, Identification, Origin, Quantified};
 use crate::database::{IndexedDatabase, PeptideIx};
+use crate::formula::ModFormulas;
 use crate::lfq::{LfqSettings, Peak, PeakFile, PrecursorId};
-use crate::mass::{composition, Composition};
 use crate::ml::retention_alignment::Alignment;
 use crate::scoring::Feature;
 use std::collections::HashMap;
@@ -22,15 +22,10 @@ pub struct LinearInputs {
     pub q: Vec<f32>,
 }
 
-/// The theoretical isotope envelope of a peptide (its residues)
-pub fn peptide_envelope(sequence: &[u8]) -> [f32; ISOTOPES] {
-    let c = sequence.iter().map(|r| composition(*r)).sum::<Composition>();
-    crate::isotopes::peptide_isotopes(c.carbon, c.sulfur)
-}
-
 /// Target rank-1 PSMs at the cutoff (PSM and peptide q-value): each
-/// peptide's best per charge and run
-pub fn inputs(db: &IndexedDatabase, features: &[Feature], settings: &LfqSettings) -> LinearInputs {
+/// peptide's per charge and run, one identification ([`super::median_place`]);
+/// its isotope envelope from its residues and modifications (`formulas`)
+pub fn inputs(db: &IndexedDatabase, features: &[Feature], settings: &LfqSettings, formulas: &ModFormulas) -> LinearInputs {
     let cutoff = settings.peptide_q_value;
     let mut psms: Vec<&Feature> = features
         .iter()
@@ -42,7 +37,8 @@ pub fn inputs(db: &IndexedDatabase, features: &[Feature], settings: &LfqSettings
     let mut sequences: HashMap<&[u8], u32> = HashMap::new();
     let mut proteins: HashMap<&str, u32> = HashMap::new();
     let mut out = LinearInputs { analytes: Vec::new(), peptides: Vec::new(), identifications: Vec::new(), q: Vec::new() };
-    let mut seen: std::collections::HashSet<(usize, u8, usize)> = std::collections::HashSet::new();
+    let mut places: HashMap<(usize, u8, usize), Vec<(f32, f32)>> = HashMap::new();
+    let mut order: Vec<(usize, u8, usize)> = Vec::new();
     for f in psms {
         let peptide = &db[f.peptide_idx];
         let analyte = *slot.entry(f.peptide_idx).or_insert_with(|| {
@@ -52,7 +48,7 @@ pub fn inputs(db: &IndexedDatabase, features: &[Feature], settings: &LfqSettings
             let protein_group = peptide.proteins.first().map_or(u32::MAX, |p| *proteins.entry(&p[..]).or_insert(n));
             out.analytes.push(Analyte {
                 mass: peptide.monoisotopic,
-                envelope: peptide_envelope(&peptide.sequence),
+                envelope: formulas.peptide(peptide).envelope::<ISOTOPES>(),
                 peptide_group,
                 protein_group,
             });
@@ -61,9 +57,16 @@ pub fn inputs(db: &IndexedDatabase, features: &[Feature], settings: &LfqSettings
             out.analytes.len() - 1
         });
         out.q[analyte] = out.q[analyte].min(f.peptide_q);
-        if seen.insert((analyte, f.charge, f.file_id)) {
-            out.identifications.push(Identification { analyte, charge: f.charge, file_id: f.file_id, rt: f.rt, mobility: f.ims });
+        let key = (analyte, f.charge, f.file_id);
+        let at = places.entry(key).or_default();
+        if at.is_empty() {
+            order.push(key);
         }
+        at.push((f.rt, f.ims));
+    }
+    for key in order {
+        let (rt, mobility) = super::median_place(&places[&key]);
+        out.identifications.push(Identification { analyte: key.0, charge: key.1, file_id: key.2, rt, mobility });
     }
     out
 }

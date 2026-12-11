@@ -10,7 +10,9 @@
 //!   `experiment_annotation.tsv`, with FragPipe's columns, so that
 //!   FragPipe-Analyst reads XNova's results (`fragpipe_tables`, on by
 //!   default);
-//! * `MSstats.csv` (`msstats`): every ion in every run, for MSstats.
+//! * `MSstats.csv` (`msstats`): every ion in every run, for MSstats;
+//! * `lfq_sites.tsv` (`site_reports`, on by default): each modification
+//!   site's intensity per sample (`lfq_sites`).
 //!
 //! Protein groups are XNova's (parsimony, `protein_groups` of the PSMs);
 //! gene names, descriptions, organisms and sequences come from the FASTA
@@ -705,6 +707,22 @@ impl Runner {
             let path = self.make_path("MSstats.csv");
             sage_cloudpath::write_bytes_sync(&path, w.into_inner()?)?;
             paths.push(path);
+        }
+
+        if lfq.site_reports {
+            let sites = super::lfq_sites::SiteInputs {
+                quantified,
+                inputs,
+                features,
+                design: &design,
+                ion_matrix: &ion_matrix,
+                ions_of_analyte: &ions_of_analyte,
+                peptide_counts: &peptide_counts,
+                info: &info,
+            };
+            if let Some(path) = self.write_lfq_sites(sites)? {
+                paths.push(path);
+            }
         }
         Ok(paths)
     }

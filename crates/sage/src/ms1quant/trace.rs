@@ -1,9 +1,16 @@
-//! MS1 traces and peak detection for [`super`]: each run's MS1 spectra in
-//! time order, the trace of an ion's first isotopes around a time, and the
-//! peak in it (IonQuant's feature detection: min scans, min isotopes, apex
-//! or area).
+//! MS1 traces and peak detection for [`super`]: the trace of an ion's first
+//! isotopes around a time in one run, and the peak in it (IonQuant's feature
+//! detection: min scans, min isotopes, apex or area).
+//!
+//! Traces come from a run's MS1 spectra in memory ([`Ms1Index`]) or, for a
+//! timsTOF run, straight from its raw ion events ([`RawRun`]: every event,
+//! within the ion's own peak along 1/K0, as IonQuant reads timsTOF data).
+//! [`Ms1Source`] holds both and finds many peaks at once, run by run.
 
+use crate::lfq::LfqSettings;
 use crate::spectrum::ProcessedSpectrum;
+use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// Isotopes traced for every ion: the monoisotopic peak and the next two
@@ -96,12 +103,122 @@ pub struct Query {
     pub margin: f32,
     /// Ion mobility window (1/K0), for runs with ion mobility
     pub mobility: Option<(f32, f32)>,
+    /// A time the peak must hold (an MS2 identification's): the peak around
+    /// it is taken, not the highest in the window
+    pub anchor: Option<f32>,
 }
 
 impl Query {
     /// Where isotope `i` sits in a spectrum's masses (m/z - proton)
-    fn mass_of(&self, isotope: usize) -> f32 {
+    pub fn mass_of(&self, isotope: usize) -> f32 {
         (self.mass + isotope as f32 * NEUTRON) / self.charge as f32
+    }
+
+    /// Where the ion is expected: the anchor, else the middle of the apex window
+    pub fn centre(&self) -> f32 {
+        self.anchor.unwrap_or((self.apex_lo + self.apex_hi) / 2.0)
+    }
+
+    /// The times read: the apex window and its margins
+    pub fn span(&self) -> (f32, f32) {
+        (self.apex_lo - self.margin, self.apex_hi + self.margin)
+    }
+}
+
+/// An ion's isotope traces over the MS1 scans of a [`Query::span`]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Traces {
+    /// Scan times (minutes), increasing
+    pub times: Vec<f32>,
+    /// Per scan: each isotope's summed intensity
+    pub isotopes: Vec<[f64; ISOTOPES]>,
+    /// Per scan: the monoisotopic peak's mass (m/z - proton) and 1/K0, each
+    /// summed times intensity (over `isotopes[j][0]`: their means)
+    pub mono_mass: Vec<f64>,
+    pub mono_mobility: Vec<f64>,
+}
+
+impl Traces {
+    /// Empty traces over these scan times
+    pub fn new(times: Vec<f32>) -> Self {
+        let n = times.len();
+        Traces { times, isotopes: vec![[0.0; ISOTOPES]; n], mono_mass: vec![0.0; n], mono_mobility: vec![0.0; n] }
+    }
+}
+
+/// A run read from its raw data rather than from MS1 spectra in memory (a
+/// timsTOF run's frames: every ion event, within each ion's own peak along
+/// 1/K0)
+pub trait RawRun: Send + Sync {
+    /// The traces of these queries, all of this run, in order (`None`: no
+    /// scans in a query's span)
+    fn traces(&self, queries: &[Query], ppm: f32) -> Vec<Option<Traces>>;
+}
+
+/// Every run's MS1 traces: from its spectra in memory, or from its raw data
+pub struct Ms1Source<'a> {
+    index: Ms1Index<'a>,
+    raw: Vec<Option<Box<dyn RawRun + 'a>>>,
+}
+
+impl<'a> Ms1Source<'a> {
+    /// Every run from its MS1 spectra
+    pub fn new(spectra: &'a [ProcessedSpectrum], n_files: usize) -> Self {
+        Ms1Source { index: Ms1Index::new(spectra, n_files), raw: (0..n_files).map(|_| None).collect() }
+    }
+
+    /// Read run `file` from its raw data instead
+    pub fn with_raw(mut self, file: usize, run: Box<dyn RawRun + 'a>) -> Self {
+        if let Some(slot) = self.raw.get_mut(file) {
+            *slot = Some(run);
+        }
+        self
+    }
+
+    pub fn is_raw(&self, file: usize) -> bool {
+        self.raw.get(file).is_some_and(|r| r.is_some())
+    }
+
+    pub fn has_run(&self, file: usize) -> bool {
+        self.is_raw(file) || self.index.has_run(file)
+    }
+
+    /// Whether the run's MS1 data carry ion mobility (a raw run is a timsTOF run)
+    pub fn has_mobility(&self, file: usize) -> bool {
+        self.is_raw(file) || self.index.has_mobility(file)
+    }
+
+    /// The peak of every query ([`detect_in`]), run by run: a raw run's
+    /// traces are read in one pass over its data and dropped once its peaks
+    /// are found. The m/z tolerance is `ppm_tolerance`, or for raw runs
+    /// `timstof_ppm_tolerance` (single ion events scatter more than centroids)
+    pub fn detect(&self, queries: &[Query], settings: &LfqSettings) -> Vec<Option<Detected>> {
+        let mut out = vec![None; queries.len()];
+        let mut by_file: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (i, q) in queries.iter().enumerate() {
+            by_file.entry(q.file).or_default().push(i);
+        }
+        for (file, members) in by_file {
+            let found: Vec<Option<Detected>> = match self.raw.get(file).and_then(|r| r.as_deref()) {
+                Some(run) => {
+                    let qs: Vec<Query> = members.iter().map(|&i| queries[i]).collect();
+                    let traces = run.traces(&qs, settings.timstof_ppm_tolerance);
+                    traces
+                        .par_iter()
+                        .zip(qs.par_iter())
+                        .map(|(t, q)| t.as_ref().and_then(|t| detect_in(t, q, settings.min_scans, settings.min_isotopes)))
+                        .collect()
+                }
+                None => members
+                    .par_iter()
+                    .map(|&i| detect(&self.index, &queries[i], settings.ppm_tolerance, settings.min_scans, settings.min_isotopes))
+                    .collect(),
+            };
+            for (k, &i) in members.iter().enumerate() {
+                out[i] = found[k];
+            }
+        }
+        out
     }
 }
 
@@ -135,77 +252,117 @@ pub struct Detected {
     pub mobility: f32,
 }
 
-/// Find the ion's peak in its run: trace the isotopes, smooth their sum,
-/// take the highest apex inside the window, extend it to the local minima
-/// (or 5% of the apex) on either side, and keep it if at least `min_scans`
-/// scans carry the monoisotopic peak and `min_isotopes` isotopes follow it
-pub fn detect(index: &Ms1Index, q: &Query, ppm: f32, min_scans: usize, min_isotopes: usize) -> Option<Detected> {
+/// An ion's traces from a run's MS1 spectra in memory (`None`: no scans in
+/// the query's span)
+pub fn trace(index: &Ms1Index, q: &Query, ppm: f32) -> Option<Traces> {
     if !index.has_run(q.file) {
         return None;
     }
-    let window = index.window(q.file, q.apex_lo - q.margin, q.apex_hi + q.margin);
-    let n = window.len();
-    if n == 0 {
+    let (from, to) = q.span();
+    let window = index.window(q.file, from, to);
+    if window.is_empty() {
         return None;
     }
     let run = &index.runs[q.file];
-    let times: Vec<f32> = index.times[q.file][window.clone()].to_vec();
+    let mut t = Traces::new(index.times[q.file][window.clone()].to_vec());
     let masses: [f32; ISOTOPES] = std::array::from_fn(|i| q.mass_of(i));
-    let mut traces = vec![[0.0f64; ISOTOPES]; n];
-    let mut mono_mass = vec![0.0f64; n];
-    let mut mono_mobility = vec![0.0f64; n];
     for (j, pos) in window.enumerate() {
         let s = &index.spectra[run[pos]];
         let mobility = if s.mobilities.is_empty() { None } else { q.mobility };
         for (i, &mass) in masses.iter().enumerate() {
             let (sum, weighted, weighted_im) = Ms1Index::peak(s, mass, ppm, mobility);
-            traces[j][i] = sum;
+            t.isotopes[j][i] = sum;
             if i == 0 {
-                mono_mass[j] = weighted;
-                mono_mobility[j] = weighted_im;
+                t.mono_mass[j] = weighted;
+                t.mono_mobility[j] = weighted_im;
             }
         }
     }
-    let summed: Vec<f64> = traces.iter().map(|t| t.iter().sum()).collect();
-    let smooth = smooth(&summed);
+    Some(t)
+}
 
-    // the apex: the highest local maximum inside the window
-    let mut apex: Option<usize> = None;
-    for j in 0..n {
-        if times[j] < q.apex_lo || times[j] > q.apex_hi || smooth[j] <= 0.0 {
-            continue;
-        }
-        let left = j == 0 || smooth[j] >= smooth[j - 1];
-        let right = j + 1 == n || smooth[j] >= smooth[j + 1];
-        if left && right && apex.is_none_or(|a| smooth[j] > smooth[a]) {
-            apex = Some(j);
-        }
-    }
-    let a = apex?;
-    let top = smooth[a];
+/// Find the ion's peak in its run's MS1 spectra: [`trace`], then [`detect_in`]
+pub fn detect(index: &Ms1Index, q: &Query, ppm: f32, min_scans: usize, min_isotopes: usize) -> Option<Detected> {
+    trace(index, q, ppm).and_then(|t| detect_in(&t, q, min_scans, min_isotopes))
+}
 
-    // bounds: to the local minimum, or where the trace falls below EDGE of the apex
-    let mut lo = a;
+/// How far the smoothed trace reaches either side of a local maximum: to
+/// the local minimum, or where it falls below [`EDGE`] of the maximum
+fn extent(smooth: &[f64], m: usize) -> (usize, usize) {
+    let top = smooth[m];
+    let mut lo = m;
     while lo > 0 && smooth[lo - 1] >= EDGE * top && smooth[lo - 1] <= smooth[lo] * 1.02 {
         lo -= 1;
     }
-    let mut hi = a;
-    while hi + 1 < n && smooth[hi + 1] >= EDGE * top && smooth[hi + 1] <= smooth[hi] * 1.02 {
+    let mut hi = m;
+    while hi + 1 < smooth.len() && smooth[hi + 1] >= EDGE * top && smooth[hi + 1] <= smooth[hi] * 1.02 {
         hi += 1;
     }
+    (lo, hi)
+}
+
+/// The ion's peak in its traces: smooth the summed isotopes; take, with an
+/// anchor, the highest peak that holds it (its extent widened by a tenth of
+/// the window either side: an MS2 scan is often on a peak's tail, past where
+/// it falls below 5% of its top; on PRIDE PXD014777 many were), else the
+/// peak whose height, discounted by its distance from the anchor (a Gaussian
+/// of a fifth of the window), is the highest; without an anchor the highest
+/// apex inside the window. Extend it to the local minima (or 5% of the apex)
+/// on either side, and keep it if at least `min_scans` scans carry the
+/// monoisotopic peak and `min_isotopes` isotopes follow it (each isotope's
+/// smoothed trace correlating with the monoisotopic one: sparse timsTOF
+/// traces need the smoothing)
+pub fn detect_in(t: &Traces, q: &Query, min_scans: usize, min_isotopes: usize) -> Option<Detected> {
+    let n = t.times.len();
+    if n == 0 {
+        return None;
+    }
+    let times = &t.times;
+    let traces = &t.isotopes;
+    let summed: Vec<f64> = traces.iter().map(|t| t.iter().sum()).collect();
+    let smooth = smooth(&summed);
+
+    // the local maxima inside the window
+    let maxima: Vec<usize> = (0..n)
+        .filter(|&j| times[j] >= q.apex_lo && times[j] <= q.apex_hi && smooth[j] > 0.0)
+        .filter(|&j| (j == 0 || smooth[j] >= smooth[j - 1]) && (j + 1 == n || smooth[j] >= smooth[j + 1]))
+        .collect();
+    let highest = |set: &mut dyn Iterator<Item = usize>| set.max_by(|&x, &y| smooth[x].total_cmp(&smooth[y]).then(y.cmp(&x)));
+    let a = match q.anchor {
+        Some(anchor) => {
+            let window = (q.apex_hi - q.apex_lo).max(1e-3);
+            // how far each maximum's peak lies from the anchor (0: it holds it)
+            let distance = |m: usize| {
+                let (lo, hi) = extent(&smooth, m);
+                (times[lo] - anchor).max(anchor - times[hi]).max(0.0)
+            };
+            let holding = highest(&mut maxima.iter().copied().filter(|&m| distance(m) <= window / 10.0));
+            holding.or_else(|| {
+                let sigma = window / 5.0;
+                let score = |m: usize| smooth[m] * (-(distance(m) / sigma).powi(2) as f64 / 2.0).exp();
+                maxima.iter().copied().max_by(|&x, &y| score(x).total_cmp(&score(y)).then(y.cmp(&x)))
+            })
+        }
+        None => highest(&mut maxima.iter().copied()),
+    }?;
+    let top = smooth[a];
+    let (lo, hi) = extent(&smooth, a);
 
     let scans = (lo..=hi).filter(|&j| traces[j][0] > 0.0).count();
     if scans < min_scans.max(1) {
         return None;
     }
     // isotopes in order: each present in the peak and following the monoisotopic trace
-    let mono: Vec<f64> = (lo..=hi).map(|j| traces[j][0]).collect();
+    let smoothed = |i: usize| -> Vec<f64> {
+        let all: Vec<f64> = traces.iter().map(|t| t[i]).collect();
+        self::smooth(&all)[lo..=hi].to_vec()
+    };
+    let mono = smoothed(0);
     let mut isotopes = 1;
     for i in 1..ISOTOPES {
-        let trace: Vec<f64> = (lo..=hi).map(|j| traces[j][i]).collect();
-        let present = trace.iter().filter(|&&x| x > 0.0).count();
+        let present = (lo..=hi).filter(|&j| traces[j][i] > 0.0).count();
         let follows = present >= scans.min(2).max(1)
-            && (mono.len() < 3 || pearson(&mono, &trace).is_some_and(|r| r >= MIN_ISOTOPE_CORRELATION));
+            && (mono.len() < 3 || pearson(&mono, &smoothed(i)).is_some_and(|r| r >= MIN_ISOTOPE_CORRELATION));
         if !follows {
             break;
         }
@@ -242,13 +399,14 @@ pub fn detect(index: &Ms1Index, q: &Query, ppm: f32, min_scans: usize, min_isoto
     let around = a.saturating_sub(1)..=(a + 1).min(n - 1);
     let (mut weighted, mut weight, mut weighted_im) = (0.0, 0.0, 0.0);
     for j in around {
-        weighted += mono_mass[j];
-        weighted_im += mono_mobility[j];
+        weighted += t.mono_mass[j];
+        weighted_im += t.mono_mobility[j];
         weight += traces[j][0];
     }
+    let mono_mass = q.mass_of(0) as f64;
     let ppm_error = if weight > 0.0 {
         let observed_mass = weighted / weight;
-        ((observed_mass - masses[0] as f64) / masses[0] as f64 * 1e6) as f32
+        ((observed_mass - mono_mass) / mono_mass * 1e6) as f32
     } else {
         0.0
     };
@@ -418,7 +576,7 @@ pub(crate) mod tests {
     const ENVELOPE: [f32; ISOTOPES] = [1.0, 0.6, 0.25];
 
     fn query(mass: f32, charge: u8, lo: f32, hi: f32) -> Query {
-        Query { file: 0, mass, charge, envelope: ENVELOPE, apex_lo: lo, apex_hi: hi, margin: 1.0, mobility: None }
+        Query { file: 0, mass, charge, envelope: ENVELOPE, apex_lo: lo, apex_hi: hi, margin: 1.0, mobility: None, anchor: None }
     }
 
     #[test]
@@ -485,6 +643,101 @@ pub(crate) mod tests {
         assert!((d.mobility - 1.0).abs() < 1e-4);
         q.mobility = Some((1.1, 1.2));
         assert!(detect(&index, &q, 10.0, 3, 2).is_none());
+    }
+
+    #[test]
+    fn the_peak_around_the_identification_is_taken() {
+        // the ion elutes at 4.0 and, three times higher, at 4.3 (another
+        // species at the same m/z); identified at 4.02
+        let mut spectra = run(0, 1500.0, 2, 4.0, 1e6, ENVELOPE);
+        let other = run(0, 1500.0, 2, 4.3, 3e6, ENVELOPE);
+        for (s, o) in spectra.iter_mut().zip(&other) {
+            let mut peaks: Vec<(f32, f32)> = s.masses.iter().zip(&s.intensities).map(|(&m, &i)| (m + PROTON, i)).collect();
+            peaks.extend(o.masses.iter().zip(&o.intensities).map(|(&m, &i)| (m + PROTON, i)).filter(|p| p.0 > 500.0));
+            *s = ms1(0, s.scan_start_time, &peaks);
+        }
+        let index = Ms1Index::new(&spectra, 1);
+        let mut q = query(1500.0, 2, 3.62, 4.42);
+        let highest = detect(&index, &q, 10.0, 3, 2).unwrap();
+        assert!((highest.apex_rt - 4.3).abs() < 0.03, "{highest:?}");
+        q.anchor = Some(4.02);
+        let around = detect(&index, &q, 10.0, 3, 2).unwrap();
+        assert!((around.apex_rt - 4.0).abs() < 0.03, "{around:?}");
+        assert!(around.apex < highest.apex / 2.0);
+    }
+
+    /// A raw run whose every query sees one Gaussian peak at 5.0 min
+    struct FakeRaw;
+
+    impl RawRun for FakeRaw {
+        fn traces(&self, queries: &[Query], _ppm: f32) -> Vec<Option<Traces>> {
+            queries
+                .iter()
+                .map(|q| {
+                    let times: Vec<f32> = (0..200).map(|k| q.span().0 + k as f32 * 0.02).filter(|&t| t <= q.span().1).collect();
+                    let mut t = Traces::new(times);
+                    for j in 0..t.times.len() {
+                        let g = (-(t.times[j] - 5.0).powi(2) / (2.0 * 0.05f32.powi(2))).exp() as f64;
+                        t.isotopes[j] = [1e5 * g, 6e4 * g, 2.5e4 * g];
+                        t.mono_mass[j] = q.mass_of(0) as f64 * t.isotopes[j][0];
+                        t.mono_mobility[j] = 0.9 * t.isotopes[j][0];
+                    }
+                    Some(t)
+                })
+                .collect()
+        }
+    }
+
+    /// The ion eluting at 4.0 (sigma 0.05: below 5% of its top past 4.12)
+    /// and a small noise bump of the same ion's m/z at `bump`
+    fn with_bump(bump: f32) -> Vec<ProcessedSpectrum> {
+        let mut spectra = run(0, 1500.0, 2, 4.0, 1e6, ENVELOPE);
+        let other = run(0, 1500.0, 2, bump, 2e4, ENVELOPE);
+        for (s, o) in spectra.iter_mut().zip(&other) {
+            let mut peaks: Vec<(f32, f32)> = s.masses.iter().zip(&s.intensities).map(|(&m, &i)| (m + PROTON, i)).collect();
+            peaks.extend(o.masses.iter().zip(&o.intensities).map(|(&m, &i)| (m + PROTON, i)).filter(|p| p.0 > 500.0));
+            *s = ms1(0, s.scan_start_time, &peaks);
+        }
+        spectra
+    }
+
+    #[test]
+    fn an_identification_on_a_peaks_tail_takes_that_peak() {
+        // its MS2 scan at 4.17, on the tail (within a tenth of the window of
+        // the peak's end), with a bump at 4.3 holding the scan too
+        let spectra = with_bump(4.3);
+        let index = Ms1Index::new(&spectra, 1);
+        let mut q = query(1500.0, 2, 3.77, 4.57);
+        q.anchor = Some(4.17);
+        let d = detect(&index, &q, 10.0, 3, 2).unwrap();
+        assert!((d.apex_rt - 4.0).abs() < 0.03, "{d:?}");
+        // a scan between the two peaks, held by neither: the tall one, though
+        // the bump is nearer
+        let spectra = with_bump(4.45);
+        let index = Ms1Index::new(&spectra, 1);
+        q.anchor = Some(4.22);
+        let d = detect(&index, &q, 10.0, 3, 2).unwrap();
+        assert!((d.apex_rt - 4.0).abs() < 0.03, "{d:?}");
+    }
+
+    #[test]
+    fn a_source_reads_raw_runs_and_spectra_apart() {
+        let spectra = run(0, 1500.0, 2, 4.0, 1e6, ENVELOPE);
+        let source = Ms1Source::new(&spectra, 2).with_raw(1, Box::new(FakeRaw));
+        assert!(source.has_run(0) && source.has_run(1) && !source.has_run(2));
+        assert!(!source.is_raw(0) && source.is_raw(1));
+        assert!(!source.has_mobility(0) && source.has_mobility(1));
+        let mut queries = vec![query(1500.0, 2, 3.6, 4.4), query(1500.0, 2, 4.7, 5.3), query(1500.0, 2, 3.6, 4.4)];
+        queries[1].file = 1;
+        queries[1].mobility = Some((0.85, 0.95));
+        queries[2].file = 1;
+        let settings = LfqSettings { ppm_tolerance: 10.0, ..Default::default() };
+        let found = source.detect(&queries, &settings);
+        assert!((found[0].unwrap().apex_rt - 4.0).abs() < 0.021);
+        let raw = found[1].unwrap();
+        assert!((raw.apex_rt - 5.0).abs() < 0.021 && (raw.mobility - 0.9).abs() < 1e-4, "{raw:?}");
+        // the raw run's peak lies outside the third query's window
+        assert!(found[2].is_none());
     }
 
     #[test]

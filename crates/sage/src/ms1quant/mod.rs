@@ -16,7 +16,9 @@
 //! place it in runs. [`linear`] builds them from a linear search.
 //!
 //! Selected with `lfq_settings.peak_detection: "features"` (the default);
-//! `"xnova25"` keeps XNova 2.5's tracing ([`crate::lfq`]).
+//! `"xnova25"` keeps XNova 2.5's tracing ([`crate::lfq`]). MS1 traces come
+//! from an [`Ms1Source`]: each run's MS1 spectra, or a timsTOF run's raw ion
+//! events ([`trace::RawRun`]).
 
 pub mod linear;
 pub mod mbr;
@@ -26,11 +28,10 @@ pub mod trace;
 
 use crate::lfq::LfqSettings;
 use crate::ml::retention_alignment::Alignment;
-use crate::spectrum::ProcessedSpectrum;
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use trace::{detect, Detected, Ms1Index, Query, ISOTOPES};
+pub use trace::Ms1Source;
+use trace::{Detected, Query, ISOTOPES};
 
 /// How MS1 peaks are found (`lfq_settings.peak_detection`)
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +59,18 @@ pub enum IntensityMode {
     /// scans above half height), apex otherwise: chosen once for all runs
     #[default]
     Auto,
+}
+
+/// Where a timsTOF run's MS1 traces come from (`lfq_settings.timstof_ms1`)
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimsMs1 {
+    /// The run's raw ion events, within each ion's own peak along 1/K0 (as
+    /// IonQuant reads timsTOF data)
+    #[default]
+    Raw,
+    /// The merged MS1 peaks the search reads (at most 10,000 per frame)
+    Merged,
 }
 
 /// Match-between-runs (`lfq_settings.mbr`), IonQuant's settings and defaults
@@ -147,8 +160,8 @@ pub struct Analyte {
     pub protein_group: u32,
 }
 
-/// An identification of an analyte at one charge in one run (the best of
-/// its PSMs there)
+/// An identification of an analyte at one charge in one run: where its PSMs
+/// there place it ([`median_place`])
 #[derive(Clone, Copy, Debug)]
 pub struct Identification {
     pub analyte: usize,
@@ -158,6 +171,29 @@ pub struct Identification {
     pub rt: f32,
     /// 1/K0 of the precursor, 0 without ion mobility
     pub mobility: f32,
+}
+
+/// Where an ion's PSMs in one run place it, as (minutes, 1/K0): the medians
+/// of their times and of their 1/K0 (0 without ion mobility). One PSM's
+/// 1/K0 can be far off its ion's: on PRIDE PXD014777 (timsTOF Pro, 2018) the
+/// best-scoring PSM of an ion with three or more in a run lay more than 0.01
+/// 1/K0 from their median in 32% of cases and more than 0.02 in 19%, and a
+/// peak traced along 1/K0 from there was another ion's
+pub fn median_place(psms: &[(f32, f32)]) -> (f32, f32) {
+    let median = |mut v: Vec<f32>| -> f32 {
+        if v.is_empty() {
+            return 0.0;
+        }
+        v.sort_by(f32::total_cmp);
+        let n = v.len();
+        if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            (v[n / 2 - 1] + v[n / 2]) / 2.0
+        }
+    };
+    let mobilities: Vec<f32> = psms.iter().map(|p| p.1).filter(|&m| m > 0.0).collect();
+    (median(psms.iter().map(|p| p.0).collect()), median(mobilities))
 }
 
 /// Where a run's intensity of an ion comes from
@@ -219,12 +255,11 @@ pub struct Quantified {
 pub fn quantify(
     analytes: &[Analyte],
     ids: &[Identification],
-    ms1: &[ProcessedSpectrum],
+    source: &Ms1Source,
     n_files: usize,
     alignments: &[Alignment],
     settings: &LfqSettings,
 ) -> Quantified {
-    let index = Ms1Index::new(ms1, n_files);
 
     // ions, and their identifications per run
     let mut slot: HashMap<(usize, u8), usize> = HashMap::new();
@@ -241,14 +276,14 @@ pub fn quantify(
         }
     }
 
-    // each identification's own peak
-    let peaks: Vec<(usize, usize, Detected)> = found
-        .par_iter()
-        .filter_map(|&(ion, id)| {
+    // each identification's own peak: the one around its MS2 scan
+    let queries: Vec<Query> = found
+        .iter()
+        .map(|&(_, id)| {
             let analyte = &analytes[id.analyte];
-            let mobility = (index.has_mobility(id.file_id) && id.mobility > 0.0)
+            let mobility = (source.has_mobility(id.file_id) && id.mobility > 0.0)
                 .then(|| (id.mobility - settings.mobility_tolerance, id.mobility + settings.mobility_tolerance));
-            let q = Query {
+            Query {
                 file: id.file_id,
                 mass: analyte.mass,
                 charge: id.charge,
@@ -257,9 +292,15 @@ pub fn quantify(
                 apex_hi: id.rt + settings.rt_tolerance,
                 margin: 1.0,
                 mobility,
-            };
-            detect(&index, &q, settings.ppm_tolerance, settings.min_scans, settings.min_isotopes).map(|d| (ion, id.file_id, d))
+                anchor: Some(id.rt),
+            }
         })
+        .collect();
+    let peaks: Vec<(usize, usize, Detected)> = source
+        .detect(&queries, settings)
+        .into_iter()
+        .zip(&found)
+        .filter_map(|(d, &(ion, id))| d.map(|d| (ion, id.file_id, d)))
         .collect();
 
     let area = match settings.intensity_mode {
@@ -280,7 +321,7 @@ pub fn quantify(
     }
 
     let mbr = (settings.mbr.enabled && n_files > 1)
-        .then(|| mbr::transfer(&index, analytes, &mut ions, n_files, alignments, settings, area));
+        .then(|| mbr::transfer(source, analytes, &mut ions, n_files, alignments, settings, area));
 
     let reference_run = if settings.normalize { normalize::normalize(&mut ions, n_files) } else { None };
 
@@ -329,6 +370,14 @@ mod tests {
     }
 
     #[test]
+    fn identifications_sit_at_their_psms_medians() {
+        // the best PSM's 1/K0 (1.27) is another ion's
+        assert_eq!(median_place(&[(10.0, 1.27), (10.2, 1.04), (10.1, 1.05)]), (10.1, 1.05));
+        assert_eq!(median_place(&[(5.0, 0.0)]), (5.0, 0.0));
+        assert_eq!(median_place(&[(5.0, 1.0), (7.0, 1.2)]), (6.0, 1.1));
+    }
+
+    #[test]
     fn identified_ions_get_their_own_peaks() {
         let mut spectra = run(0, 1500.0, 2, 4.0, 1e6, ENVELOPE);
         spectra.extend(run(1, 1500.0, 2, 4.2, 2e6, ENVELOPE));
@@ -340,7 +389,7 @@ mod tests {
         let alignments = [Alignment::identity(0, 10.0), Alignment::identity(1, 10.0)];
         let mut s = settings();
         s.normalize = false;
-        let q = quantify(&analytes, &ids, &spectra, 2, &alignments, &s);
+        let q = quantify(&analytes, &ids, &Ms1Source::new(&spectra, 2), 2, &alignments, &s);
         assert_eq!(q.ions.len(), 1);
         let runs = &q.ions[0].runs;
         let (a, b) = (runs[0].as_ref().unwrap(), runs[1].as_ref().unwrap());

@@ -1202,6 +1202,28 @@ impl CrosslinkSettings {
         }
     }
 
+    /// The linker's formula (Unimod notation, [`crate::formula`]) for MS1
+    /// isotope envelopes; none for a custom mass
+    pub fn linker_formula(&self) -> Option<&'static str> {
+        if self.mass.is_some() {
+            return None;
+        }
+        Some(match self.reagent.unwrap_or(Reagent::Dss) {
+            Reagent::Dss | Reagent::Bs3 => "C(8) H(10) O(2)",
+            Reagent::Dsg | Reagent::Bs2g => "C(5) H(4) O(2)",
+            Reagent::Dsso => "C(6) H(6) O(3) S",
+            Reagent::Dsbu => "C(9) H(12) N(2) O(3)",
+            Reagent::Dsau => "C(5) H(4) N(2) O(3)",
+            Reagent::Dspu => "C(7) H(8) N(2) O(3)",
+            Reagent::Edc | Reagent::Dmtmm => "H(-2) O(-1)",
+            Reagent::Clixlink => "C(12) H(13) N O(4) S",
+            Reagent::Phox | Reagent::Tbdspp => "C(8) H(3) O(5) P",
+            Reagent::Sda => "C(5) H(6) O",
+            Reagent::Tg2 => "H(-3) N(-1)",
+            Reagent::Disulfide => "H(-2)",
+        })
+    }
+
     /// The crosslinker as a ProForma 2.0 modification (without its `#XL`
     /// label): its XLMOD term where ProForma readers such as Annotator know the
     /// term's mass (cleavable ones then also bring their stub forms), otherwise
@@ -5549,6 +5571,18 @@ mod test {
     }
 
     #[test]
+    fn linker_formulas_weigh_the_linker_mass() {
+        use Reagent::*;
+        for r in [Dss, Bs3, Dsg, Bs2g, Dsso, Dsbu, Dsau, Dspu, Edc, Dmtmm, Clixlink, Phox, Tbdspp, Sda, Tg2, Disulfide] {
+            let cfg = CrosslinkSettings { reagent: Some(r), ..Default::default() };
+            let f = crate::formula::Formula::parse(cfg.linker_formula().unwrap()).unwrap();
+            assert!((f.mass() - cfg.linker_mass() as f64).abs() < 2e-4, "{r:?}: {} vs {}", f.mass(), cfg.linker_mass());
+        }
+        let custom = CrosslinkSettings { mass: Some(123.4), ..Default::default() };
+        assert_eq!(custom.linker_formula(), None);
+    }
+
+    #[test]
     fn precursor_mass_matches_formula() {
         // M = m(A) + m(B) + linker, where each m already includes one water
         let a = peptide("GLEKVSTAAMQR", "A", Position::Internal);
@@ -8003,6 +8037,7 @@ mod test {
         assert!(!AmineFavor::of(&cfg).any());
         assert_eq!(cfg.proforma_linker(), "Formula:H-2");
         assert_eq!(cfg.linker_composition(), (0, 0));
+        assert_eq!(cfg.linker_formula(), Some("H(-2)"));
         // the peptides a broken bond releases, as the pair's diagnostic ions
         let ions = cfg.linker_ions();
         let names: Vec<&str> = ions.iter().map(|i| i.name.as_str()).collect();

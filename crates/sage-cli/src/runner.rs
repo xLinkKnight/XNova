@@ -36,6 +36,7 @@ mod entrapment;
 mod crosslink_lfq_tables;
 mod lfq_features;
 mod lfq_long;
+mod lfq_sites;
 mod lfq_tables;
 mod mass_calibration;
 mod qc;
