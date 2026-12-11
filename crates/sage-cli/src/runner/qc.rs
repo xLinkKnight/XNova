@@ -45,6 +45,9 @@ pub struct QcReport {
     /// What each crosslink output holds, by kind of crosslink
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub crosslink_files: Vec<super::crosslink_files::CrosslinkFileRow>,
+    /// `mass_calibration`: each file's mass errors, taken off its spectra
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mass_calibration: Vec<super::mass_calibration::MassCalibrationRow>,
 }
 
 /// How often one diagnostic ion was seen in one file's MS2 spectra
@@ -144,6 +147,7 @@ impl Runner {
         };
         let name = |file: usize| filenames.get(file).cloned().unwrap_or_else(|| format!("file {file}"));
         let mut report = QcReport::default();
+        report.mass_calibration = self.mass_calibration_rows();
 
         for (file, mut stats) in polymers {
             stats.finish();

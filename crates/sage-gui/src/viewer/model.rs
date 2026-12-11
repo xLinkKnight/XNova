@@ -15,6 +15,7 @@ use sage_cloudpath::tdf::BrukerProcessingConfig;
 use sage_cloudpath::Url;
 use sage_core::crosslink::{CrosslinkSettings, LinkerIon, LinkerIonKind};
 use sage_core::mass::Tolerance;
+use sage_core::mass_calibration::MassCalibration;
 use sage_core::modification::is_proforma_accession;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -124,6 +125,10 @@ pub struct Results {
     /// Spectrum file name → where Sage read it
     files: HashMap<String, Url>,
     bruker: BrukerProcessingConfig,
+    /// `mass_calibration`: each file's mass errors the search took off its
+    /// spectra (`qc.mass_calibration`), by file name; the spectra read here
+    /// get the same
+    mass_calibration: HashMap<String, MassCalibration>,
     /// Crosslink searches: the linker chemistry
     crosslink: Option<CrosslinkSettings>,
     /// Fragment tolerance of the search
@@ -230,6 +235,17 @@ impl Results {
             .get("bruker_config")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
+        let mass_calibration: HashMap<String, MassCalibration> = json
+            .get("qc")
+            .and_then(|q| q.get("mass_calibration"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let file = row.get("file")?.as_str()?.to_string();
+                Some((file, serde_json::from_value(row.clone()).ok()?))
+            })
+            .collect();
         let crosslink: Option<CrosslinkSettings> = json
             .get("crosslink")
             .filter(|v| !v.is_null())
@@ -285,6 +301,7 @@ impl Results {
             matches,
             files,
             bruker,
+            mass_calibration,
             crosslink,
             fragment_tol,
             mod_masses,
@@ -579,18 +596,19 @@ impl Results {
             .get(file)
             .ok_or_else(|| format!("{file} is not among the searched files in results.json"))?;
         let format = sage_cloudpath::util::FileFormat::from(url.as_str());
+        let calibration = self.mass_calibration.get(file).cloned();
         if format == sage_cloudpath::util::FileFormat::ThermoRaw && url.scheme() == "file" {
             let path = url.to_file_path().map_err(|_| format!("{file}: not a local path"))?;
             let run = sage_cloudpath::thermoraw::ThermoRaw::open(&path, 0).map_err(|e| format!("{file}: {e}"))?;
-            return Ok(SpectrumFile::Thermo(run));
+            return Ok(SpectrumFile { source: Source::Thermo(run), calibration });
         }
         let bruker = format == sage_cloudpath::util::FileFormat::TDF;
         if bruker && url.scheme() == "file" {
             let path = url.to_file_path().map_err(|_| format!("{file}: not a local path"))?;
             let run = sage_cloudpath::tdf::TdfSpectra::open(&path, 0, self.bruker).map_err(|e| format!("{file}: {e}"))?;
-            return Ok(SpectrumFile::Bruker(run));
+            return Ok(SpectrumFile { source: Source::Bruker(run), calibration });
         }
-        Ok(SpectrumFile::Whole(url.clone(), self.bruker))
+        Ok(SpectrumFile { source: Source::Whole(url.clone(), self.bruker), calibration })
     }
 
     /// Is `file` read whole (mzML, MGF), not spectrum by spectrum (Bruker,
@@ -606,10 +624,34 @@ impl Results {
     pub fn bruker_config(&self) -> BrukerProcessingConfig {
         self.bruker
     }
+
+    /// A spectrum of `file` as the search searched it: with the mass errors
+    /// it took off the file's spectra (`mass_calibration`), if any
+    pub fn recalibrate(&self, file: &str, peaks: Peaks) -> Peaks {
+        match self.mass_calibration.get(file) {
+            Some(c) => recalibrated(c, peaks),
+            None => peaks,
+        }
+    }
 }
 
-/// A spectrum file opened for reading the spectra of matches
-pub enum SpectrumFile {
+/// `peaks` with the file's mass errors taken off
+fn recalibrated(c: &MassCalibration, mut peaks: Peaks) -> Peaks {
+    for mz in &mut peaks.mz {
+        *mz = c.fragment_mz(*mz);
+    }
+    peaks.precursor_mz = peaks.precursor_mz.map(|mz| c.precursor_mz(mz));
+    peaks
+}
+
+/// A spectrum file opened for reading the spectra of matches, with the mass
+/// errors the search took off its spectra (`mass_calibration`), if any
+pub struct SpectrumFile {
+    source: Source,
+    calibration: Option<MassCalibration>,
+}
+
+enum Source {
     /// Bruker .d: each spectrum read on its own, by its id, exactly as the
     /// search read it, without decoding the rest of the run
     Bruker(sage_cloudpath::tdf::TdfSpectra),
@@ -622,10 +664,10 @@ pub enum SpectrumFile {
 
 impl std::fmt::Debug for SpectrumFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SpectrumFile::Bruker(_) => f.write_str("timsTOF run"),
-            SpectrumFile::Thermo(_) => f.write_str("Thermo run"),
-            SpectrumFile::Whole(url, _) => write!(f, "{url}"),
+        match &self.source {
+            Source::Bruker(_) => f.write_str("timsTOF run"),
+            Source::Thermo(_) => f.write_str("Thermo run"),
+            Source::Whole(url, _) => write!(f, "{url}"),
         }
     }
 }
@@ -633,13 +675,13 @@ impl std::fmt::Debug for SpectrumFile {
 impl SpectrumFile {
     /// The spectra with these ids (Sage's spectrum ids), as `(id, peaks)`
     pub fn read(&self, ids: &HashSet<String>) -> Result<Vec<(String, Peaks)>, String> {
-        let spectra = match self {
-            SpectrumFile::Bruker(run) => {
+        let spectra = match &self.source {
+            Source::Bruker(run) => {
                 let numbers: Vec<usize> = ids.iter().filter_map(|id| id.parse().ok()).collect();
                 run.read(&numbers)
             }
-            SpectrumFile::Thermo(run) => run.read_ids(ids).map_err(|e| e.to_string())?,
-            SpectrumFile::Whole(url, bruker) => sage_cloudpath::util::read_spectra_with_ids(url, 0, None, *bruker, ids)
+            Source::Thermo(run) => run.read_ids(ids).map_err(|e| e.to_string())?,
+            Source::Whole(url, bruker) => sage_cloudpath::util::read_spectra_with_ids(url, 0, None, *bruker, ids)
                 .map_err(|e| e.to_string())?,
         };
         Ok(spectra
@@ -651,6 +693,10 @@ impl SpectrumFile {
                     precursor_mz: precursor.map(|p| p.mz as f64),
                     ion_mobility: precursor.and_then(|p| p.inverse_ion_mobility),
                     intensity: s.intensity,
+                };
+                let peaks = match &self.calibration {
+                    Some(c) => recalibrated(c, peaks),
+                    None => peaks,
                 };
                 (s.id, peaks)
             })
@@ -1906,6 +1952,7 @@ pub(crate) mod test {
             matches: Vec::new(),
             files: HashMap::new(),
             bruker: Default::default(),
+            mass_calibration: HashMap::new(),
             crosslink: Some(CrosslinkSettings::default()),
             fragment_tol: Tolerance::Ppm(-10.0, 10.0),
             mod_masses: HashMap::new(),
@@ -2005,6 +2052,7 @@ pub(crate) mod test {
             matches: Vec::new(),
             files: HashMap::new(),
             bruker: Default::default(),
+            mass_calibration: HashMap::new(),
             crosslink: Some(CrosslinkSettings::default()),
             fragment_tol: Tolerance::Ppm(-10.0, 10.0),
             mod_masses: HashMap::new(),
@@ -2066,6 +2114,7 @@ pub(crate) mod test {
             matches: Vec::new(),
             files: HashMap::new(),
             bruker: Default::default(),
+            mass_calibration: HashMap::new(),
             crosslink: Some(settings.clone()),
             fragment_tol: Tolerance::Ppm(-10.0, 10.0),
             mod_masses: HashMap::new(),
@@ -2498,7 +2547,7 @@ mod real_data {
             .collect();
         let t = std::time::Instant::now();
         let source = results.open_file(&file).unwrap();
-        assert!(matches!(source, SpectrumFile::Bruker(_)));
+        assert!(matches!(source.source, Source::Bruker(_)));
         let opened = t.elapsed();
         let by_id: HashMap<String, Peaks> = source.read(&ids).unwrap().into_iter().collect();
         let by_id_time = t.elapsed();
@@ -2693,7 +2742,7 @@ mod real_data {
         assert!(m.file.to_ascii_lowercase().ends_with(".raw"), "{}", m.file);
         assert!(!results.read_whole(&m.file), "a .raw file is read scan by scan");
         let source = results.open_file(&m.file).unwrap();
-        assert!(matches!(source, SpectrumFile::Thermo(_)));
+        assert!(matches!(source.source, Source::Thermo(_)));
         let spectra = source.read(&HashSet::from([m.scan.clone()])).unwrap();
         assert_eq!(spectra.len(), 1);
         let (id, peaks) = &spectra[0];

@@ -12,6 +12,7 @@ pub mod mzml;
 pub mod tdf;
 pub mod thermoraw;
 pub mod tims_calibration;
+pub mod tof_calibration;
 pub mod util;
 pub use util::FileFormat;
 

@@ -42,7 +42,7 @@ pub fn lines(params: &Value) -> Vec<String> {
     if let Some(Value::Object(db)) = take(&mut p, "database") {
         database(&mut list, db);
     }
-    matching(&mut list, &mut p);
+    matching(&mut list, &mut p, spectra.iter().any(|s| is_bruker(s)));
     if let Some(Value::Object(quant)) = take(&mut p, "quant") {
         quantification(&mut list, quant);
     }
@@ -401,7 +401,9 @@ fn database(list: &mut List, mut db: Map<String, Value>) {
 }
 
 /// The settings of the spectra and of matching them
-fn matching(list: &mut List, p: &mut Map<String, Value>) {
+/// `bruker`: the search has Bruker timsTOF files (what an unset
+/// `mass_calibration` recalibrates)
+fn matching(list: &mut List, p: &mut Map<String, Value>, bruker: bool) {
     list.heading("Spectra and matching");
     if let Some(v) = take(p, "precursor_tol") {
         list.item("precursor tolerance", tolerance(&v));
@@ -426,6 +428,13 @@ fn matching(list: &mut List, p: &mut Map<String, Value>) {
     }
     if let Some(v) = take(p, "min_matched_peaks") {
         list.item("matched peaks", format!("at least {}", num(&v)));
+    }
+    match take(p, "mass_calibration") {
+        Some(Value::Bool(true)) => list.item("mass recalibration", "every file (a first search measures its errors)".into()),
+        Some(Value::Bool(false)) => list.item("mass recalibration", "no".into()),
+        Some(_) if bruker => list.item("mass recalibration", "timsTOF .d files (a first search measures their errors)".into()),
+        Some(_) => list.item("mass recalibration", "no".into()),
+        None => {}
     }
     for (key, name) in [("deisotope", "deisotoping"), ("chimera", "chimeric spectra"), ("wide_window", "wide window")] {
         if let Some(v) = take(p, key) {
@@ -619,6 +628,9 @@ fn crosslinker(list: &mut List, mut xl: Map<String, Value>) {
 
 fn timstof(list: &mut List, mut b: Map<String, Value>) {
     list.heading("Bruker timsTOF");
+    if let Some(v) = take(&mut b, "mz_scale") {
+        list.item("m/z", text(&v));
+    }
     if let Some(v) = take(&mut b, "ion_mobility_scale") {
         list.item("ion mobility", text(&v));
     }
@@ -875,6 +887,39 @@ fn checks(out: &mut Vec<String>, mut qc: Map<String, Value>) {
             table(out, &head, &body, false);
         }
     }
+    if let Some(Value::Array(rows)) = take(&mut qc, "mass_calibration") {
+        if !rows.is_empty() {
+            out.push("Mass calibration (errors of each file's first-search matches, taken off its m/z values)".into());
+            let head = ["file", "matches", "precursor ppm", "fragment ppm"].map(String::from).to_vec();
+            let body: Vec<Vec<String>> = rows
+                .iter()
+                .filter_map(Value::as_object)
+                .map(|r| {
+                    let fragments: Vec<f64> = r
+                        .get("fragment_ppm")
+                        .and_then(Value::as_array)
+                        .map(|k| k.iter().filter_map(|p| p.get(1).and_then(Value::as_f64)).collect())
+                        .unwrap_or_default();
+                    let lo = fragments.iter().cloned().fold(f64::INFINITY, f64::min);
+                    let hi = fragments.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let fragment = if fragments.is_empty() {
+                        "not measured".to_string()
+                    } else if hi - lo < 0.05 {
+                        format!("{lo:+.1}")
+                    } else {
+                        format!("{lo:+.1} to {hi:+.1}")
+                    };
+                    vec![
+                        r.get("file").map(text).unwrap_or_default(),
+                        r.get("psms").map(num).unwrap_or_default(),
+                        r.get("precursor_ppm").and_then(Value::as_f64).map(|x| format!("{x:+.1}")).unwrap_or_default(),
+                        fragment,
+                    ]
+                })
+                .collect();
+            table(out, &head, &body, false);
+        }
+    }
     if let Some(Value::Array(rows)) = take(&mut qc, "diagnostic_ions") {
         if !rows.is_empty() {
             out.push("Diagnostic ions (MS2 spectra with the ion)".into());
@@ -957,7 +1002,7 @@ mod test {
             "precursor_tol": {"ppm": [-15.0, 15.0]},
             "fragment_tol": {"ppm": [-20.0, 20.0]},
             "precursor_charge": [2, 6], "override_precursor_charge": false, "isotope_errors": [0, 0],
-            "deisotope": true, "chimera": false, "wide_window": false, "min_peaks": 15, "max_peaks": 300,
+            "deisotope": true, "mass_calibration": null, "chimera": false, "wide_window": false, "min_peaks": 15, "max_peaks": 300,
             "max_fragment_charge": null, "min_matched_peaks": 4, "report_psms": 1, "predict_rt": true,
             "mzml_paths": ["file:///D:/AaronI/XNova/Bruker%20Data/20250305_AI_Rui_Xlink_F1_Slot1-10_1_9607.d",
                            "file:///D:/AaronI/XNova/Bruker%20Data/20250305_AI_Rui_Xlink_Unfrac_Slot1-30_1_9631.d"],
@@ -966,7 +1011,8 @@ mod test {
             "bruker_config": {"ms2": {"spectrum_processing_params": {"smoothing_window": 1, "centroiding_window": 1,
                                                                      "calibration_tolerance": 0.1, "calibrate": false},
                                       "frame_splitting_params": {"Quadrupole": {"Even": 1}}},
-                              "ms1": {"mz_ppm": 5.0, "ims_pct": 3.0}, "ion_mobility_scale": "calibrated"},
+                              "ms1": {"mz_ppm": 5.0, "ims_pct": 3.0}, "ion_mobility_scale": "calibrated",
+                              "mz_scale": "calibrated"},
             "protein_grouping": true, "protein_grouping_peptide_fdr": 0.01,
             "crosslink": {"reagent": "dsso", "mass": null, "cleavable": null, "residues": "KSTY", "protein_nterm": true,
                           "allow_cterm_residue": false, "loop_links": true, "multivalent": 2, "candidates": 30,
@@ -1028,6 +1074,8 @@ mod test {
         assert_eq!(value(find(&lines, "reacts with")), "KSTY and protein N-termini");
         assert_eq!(value(find(&lines, "multivalent")), "up to 2 linkers");
         assert_eq!(value(find(&lines, "ion mobility")), "calibrated");
+        assert_eq!(value(find(&lines, "m/z ")), "calibrated");
+        assert_eq!(value(find(&lines, "mass recalibration")), "timsTOF .d files (a first search measures their errors)");
         assert_eq!(value(find(&lines, "MS2 frame splitting")), "Quadrupole (Even 1)");
         assert_eq!(value(find(&lines, "MS1 peak merging")), "m/z within 5 ppm, ion mobility within 3%");
         assert_eq!(value(find(&lines, "FDR")), "PSMs 1%, peptides 1%, proteins 1%, crosslinks 1%");
@@ -1133,6 +1181,8 @@ mod test {
         v["mzml_paths"] = json!(["file:///data/run1.mzML"]);
         let lines = lines(&v);
         assert!(lines.iter().all(|l| !l.contains("timsTOF") && !l.contains("ion mobility")));
+        // an unset mass_calibration recalibrates no file here
+        assert_eq!(value(find(&lines, "mass recalibration")), "no");
     }
 }
 

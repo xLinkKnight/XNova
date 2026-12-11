@@ -258,12 +258,14 @@ impl Folder {
         if !run.mobility {
             let s = run.ms2_spectrum(id)?;
             let precursor = s.precursors.first();
-            return Ok(Peaks {
+            let peaks = Peaks {
                 mz: s.mz.iter().map(|&x| x as f64).collect(),
                 precursor_mz: precursor.map(|p| p.mz as f64),
                 ion_mobility: None,
                 intensity: s.intensity,
-            });
+            };
+            // with the mass errors the search took off this file, if any
+            return Ok(self.model.recalibrate(file, peaks));
         }
         let reader = {
             let mut readers = self.ms2.lock().map_err(|e| e.to_string())?;
@@ -281,12 +283,13 @@ impl Folder {
         };
         let s = reader.read(&[id]).into_iter().next().ok_or_else(|| format!("{file}: no spectrum {scan}"))?;
         let precursor = s.precursors.first();
-        Ok(Peaks {
+        let peaks = Peaks {
             mz: s.mz.iter().map(|&x| x as f64).collect(),
             precursor_mz: precursor.map(|p| p.mz as f64),
             ion_mobility: precursor.and_then(|p| p.inverse_ion_mobility),
             intensity: s.intensity,
-        })
+        };
+        Ok(self.model.recalibrate(file, peaks))
     }
 
     /// The panels of one PSM or CSM (a row of a table) in its raw data

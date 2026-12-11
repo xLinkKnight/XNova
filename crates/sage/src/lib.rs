@@ -17,6 +17,7 @@ pub mod labelled;
 pub mod lfq;
 pub mod localization;
 pub mod mass;
+pub mod mass_calibration;
 pub mod ml;
 pub mod modification;
 pub mod ms1quant;

@@ -24,6 +24,11 @@ pub struct Search {
     pub override_precursor_charge: bool,
     pub isotope_errors: (i8, i8),
     pub deisotope: bool,
+    /// Take each file's precursor and fragment mass errors, measured on a
+    /// first search, off its spectra ([`sage_core::mass_calibration`]):
+    /// `true` every file, `false` none, unset (the default) Bruker timsTOF
+    /// `.d` files only
+    pub mass_calibration: Option<bool>,
     pub chimera: bool,
     pub wide_window: bool,
     pub min_peaks: usize,
@@ -102,6 +107,9 @@ pub struct Input {
     pub override_precursor_charge: Option<bool>,
     pub isotope_errors: Option<(i8, i8)>,
     pub deisotope: Option<bool>,
+    /// Per-file mass recalibration from a first search: `true` every file,
+    /// `false` none; unset: timsTOF `.d` files only
+    pub mass_calibration: Option<bool>,
     pub quant: Option<QuantOptions>,
     pub predict_rt: Option<bool>,
     pub output_directory: Option<String>,
@@ -650,6 +658,7 @@ impl Input {
             override_precursor_charge: self.override_precursor_charge.unwrap_or(false),
             isotope_errors: self.isotope_errors.unwrap_or((0, 0)),
             deisotope: self.deisotope.unwrap_or(true),
+            mass_calibration: self.mass_calibration,
             chimera: self.chimera.unwrap_or(false),
             wide_window: self.wide_window.unwrap_or(false),
             predict_rt: self.predict_rt.unwrap_or(true),

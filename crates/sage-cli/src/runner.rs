@@ -37,6 +37,7 @@ mod crosslink_lfq_tables;
 mod lfq_features;
 mod lfq_long;
 mod lfq_tables;
+mod mass_calibration;
 mod qc;
 mod library;
 mod sites;
@@ -82,6 +83,9 @@ pub struct Runner {
     precursor_lists: Option<sage_core::precursor_list::PrecursorLists>,
     /// The spectrum files' positions for the Annotator exports, read once
     annotator_files: std::sync::Mutex<HashMap<usize, Option<std::sync::Arc<annotator_export::SpectrumFile>>>>,
+    /// `mass_calibration`: each file's mass errors, measured when it is first
+    /// read (`None`: too few matches to measure them)
+    mass_calibrations: std::sync::Mutex<std::collections::BTreeMap<usize, Option<sage_core::mass_calibration::MassCalibration>>>,
 }
 
 #[derive(Default)]
@@ -415,6 +419,7 @@ impl Runner {
                         linear_lfq_factors: None,
                         precursor_lists: None,
                         annotator_files: Default::default(),
+                        mass_calibrations: Default::default(),
                     };
                     let peptides = mini_runner.prefilter_peptides(parallel, fasta);
                     parameters.database.clone().build_from_peptides(peptides)
@@ -443,6 +448,7 @@ impl Runner {
             linear_lfq_factors: None,
             precursor_lists,
             annotator_files: Default::default(),
+            mass_calibrations: Default::default(),
         })
     }
 
@@ -996,7 +1002,7 @@ impl Runner {
         chunk_idx: usize,
         batch_size: usize,
     ) -> SageResults {
-        let spectra = self.read_processed_spectra(chunk, chunk_idx, batch_size);
+        let spectra = self.read_search_spectra(chunk, chunk_idx, batch_size);
         let files = batch_size * chunk_idx..batch_size * chunk_idx + chunk.len();
         let features = self.search_processed_spectra(scorer, &spectra.1, files);
         self.complete_features(spectra.1, spectra.0, features)

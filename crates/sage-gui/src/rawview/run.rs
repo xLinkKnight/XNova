@@ -18,6 +18,7 @@ use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use sage_cloudpath::thermoraw::ThermoRaw;
 use sage_cloudpath::tims_calibration::{self, MobilityScale};
+use sage_cloudpath::tof_calibration::{self, MzScale};
 use sage_plus_raw::{scan_metadata, try_extract_spectrum, RawFileReader};
 use std::collections::HashSet;
 use std::fs::File;
@@ -27,8 +28,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use timsrust::core::{Converter, Im, Mz, ScanIndex, TofIndex};
-use timsrust::tdf::{Scan2ImConverter, TdfFrameReader, Tof2MzConverter};
+use timsrust::core::{Converter, Im, ScanIndex};
+use timsrust::tdf::{Scan2ImConverter, TdfFrameReader};
 
 pub const NEUTRON: f64 = 1.003_354_8;
 pub const PROTON: f64 = 1.007_276_466_6;
@@ -487,18 +488,17 @@ impl Run {
         let folder = path.to_string_lossy().to_string();
         let reader = TdfFrameReader::new(folder.as_str()).map_err(|e| format!("{}: {e}", path.display()))?;
 
-        // the TOF scale: every index up to the digitizer's samples
-        let converter = Tof2MzConverter::new(folder.as_str());
-        let to_mz = |t: u32| -> f64 {
-            TofIndex::try_from(t)
-                .map(|t| f64::from(<Tof2MzConverter as Converter<TofIndex, Mz>>::convert(&converter, t)))
-                .unwrap_or(f64::NAN)
-        };
+        // the TOF scale: every index up to the digitizer's samples, on the
+        // instrument's calibration (most frames' model; frames differ by
+        // well under a ppm), as the search reads the spectra
+        let mz_scale = tof_calibration::for_path(&path, MzScale::Calibrated)
+            .ok_or_else(|| format!("{}: no m/z scale (MzAcqRangeLower, MzAcqRangeUpper, DigitizerNumSamples)", path.display()))?;
+        let model = *mz_scale.dominant();
         let mz_upper = meta_f64("MzAcqRangeUpper").unwrap_or(1700.0);
-        let tof_max = meta_f64("DigitizerNumSamples").map(|n| n as u32).unwrap_or_else(|| {
-            u32::from(<Tof2MzConverter as Converter<Mz, TofIndex>>::convert(&converter, Mz::from(mz_upper + 100.0)))
-        });
-        let mz_of_tof: Vec<f64> = (0..=tof_max.max(1)).map(to_mz).collect();
+        let tof_max = meta_f64("DigitizerNumSamples")
+            .map(|n| n as u32)
+            .unwrap_or_else(|| model.tof(mz_upper + 100.0).max(1.0) as u32);
+        let mz_of_tof: Vec<f64> = (0..=tof_max.max(1)).map(|t| model.mz(t as f64)).collect();
 
         // the scan scale: each frame's calibration model, else linear
         let max_scans = frames.iter().map(|f| f.scans).max().unwrap_or(0).max(1);

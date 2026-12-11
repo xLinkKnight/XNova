@@ -1530,8 +1530,8 @@ SCP, 25 on a timsTOF Pro), centred on the recorded apex. So XNova measures it:
 
 * it sums the parent frame's ions within 15 ppm of the precursor's first four
   isotope peaks (its largest peak when it has no charge) at each scan, within
-  0.05 1/K0 of the apex, after moving the m/z windows (by up to 25 ppm) onto
-  the precursor's own peaks, since the raw m/z scale is a few ppm off;
+  0.05 1/K0 of the apex, on the frame's own m/z calibration, after moving the
+  m/z windows (by up to 25 ppm) onto the precursor's own peaks;
 * it smooths the profile a little (sigma 0.001 1/K0), climbs from the recorded
   apex to the top of the peak that holds it, and fits a Gaussian to that peak
   (down to a tenth of its height, or to the valley before a neighbouring
@@ -1544,7 +1544,9 @@ the recorded apex exactly. Neighbouring MS1 frames are not added: the peak of
 one precursor moves from frame to frame, so a sum of several frames is wider
 than any of them. On RNA Pol II (timsTOF SCP, 21 runs), 96% of the CSMs at 1%
 got a peak, with a median FWHM of 0.012 1/K0 (1/K0 / FWHM 72), and the
-recorded apex lay between `start` and `end` for 97.7% of all rows. Measuring takes a few seconds per run (it decodes the MS1
+recorded apex lay between `start` and `end` for 97.7% of all rows. On 2018
+timsTOF Pro runs (PXD014777), whose MS1 frames hold far fewer ion events (each
+ten to twenty times as intense), 1.6% of the precursors reach 20 hits. Measuring takes a few seconds per run (it decodes the MS1
 frames, which hold most of a run's data); `bruker_config.mobility_peaks:
 false` (sage-gui: Tolerances & spectra > timsTOF ion mobility peaks) turns it
 off.

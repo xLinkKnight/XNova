@@ -9,9 +9,10 @@
 //!
 //! - **Signal:** the frame's ions within [`Settings::ppm`] of each of the
 //!   precursor's first [`Settings::isotopes`] isotope peaks (or of its largest
-//!   peak when it has no charge), summed per scan. timsrust's m/z scale is not
-//!   calibrated (a few ppm off, depending on m/z), so the windows are first
-//!   centred on the precursor's own peaks, within [`Settings::centre_ppm`].
+//!   peak when it has no charge), summed per scan, on the run's m/z scale
+//!   ([`crate::tof_calibration`]). The windows are first centred on the
+//!   precursor's own peaks, within [`Settings::centre_ppm`], for what is
+//!   left between the recorded m/z and the frame's.
 //! - **Peak:** the profile, smoothed with a Gaussian of [`Settings::smooth`]
 //!   (in 1/K0), climbed from the recorded apex to the top of the peak that
 //!   holds it, out to a tenth of its height on each side or to the valley
@@ -29,13 +30,14 @@
 //! alone (6 times at the 90th percentile: other ions at the same m/z).
 
 use crate::tims_calibration::MobilityCalibration;
+use crate::tof_calibration::{MzCalibration, TofModel};
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use sage_core::spectrum::MobilityPeak;
 use std::collections::HashMap;
 use std::path::Path;
-use timsrust::core::{Converter, Frame, Mz, ScanIndex, TofIndex};
-use timsrust::tdf::{Scan2ImConverter, TdfFrameReader, Tof2MzConverter};
+use timsrust::core::{Converter, Frame, ScanIndex};
+use timsrust::tdf::{Scan2ImConverter, TdfFrameReader};
 
 const NEUTRON: f64 = 1.003_354_8;
 /// TOF indices per bucket of a frame's m/z index
@@ -172,19 +174,6 @@ impl Scale<'_> {
             }
         }
     }
-}
-
-/// The TOF index of an m/z (fractional) on timsrust's scale
-fn tof_of(mz_converter: &Tof2MzConverter, mz: f64) -> f64 {
-    let forward = |t: u32| -> f64 {
-        f64::from(<Tof2MzConverter as Converter<TofIndex, Mz>>::convert(
-            mz_converter,
-            TofIndex::try_from(t).expect("TOF index out of range"),
-        ))
-    };
-    let t = u32::from(<Tof2MzConverter as Converter<Mz, TofIndex>>::convert(mz_converter, Mz::from(mz)));
-    let (m0, m1) = (forward(t), forward(t + 1));
-    t as f64 + (mz - m0) / (m1 - m0)
 }
 
 fn gaussian_smooth(v: &[f64], sigma: f64) -> Vec<f64> {
@@ -341,10 +330,12 @@ fn recorded_precursors(tdf: &Path) -> Result<Vec<Recorded>, String> {
 }
 
 /// Each DDA precursor's peak, by `Precursors.Id`, in the `.d` folder at
-/// `path`; `calibration` gives 1/K0 (else timsrust's linear scale)
+/// `path`; `calibration` gives 1/K0 (else timsrust's linear scale), `mz`
+/// the m/z of the TOF indices
 pub fn measure(
     path: &Path,
     calibration: Option<&MobilityCalibration>,
+    mz: &MzCalibration,
     settings: &Settings,
 ) -> Result<HashMap<usize, Measured>, String> {
     let tdf = crate::tims_calibration::analysis_tdf(path).ok_or("no analysis.tdf")?;
@@ -354,7 +345,6 @@ pub fn measure(
     }
     let folder = tdf.parent().ok_or("no .d folder")?.to_string_lossy().to_string();
     let reader = TdfFrameReader::new(folder.as_str()).map_err(|e| e.to_string())?;
-    let mz_converter = Tof2MzConverter::new(folder.as_str());
     let linear = Scan2ImConverter::new(folder.as_str());
     let scale = Scale { calibration, linear: &linear };
 
@@ -376,7 +366,7 @@ pub fn measure(
             };
             ps.iter()
                 .map(|p| {
-                    let m = frame.as_ref().map(|f| measure_one(p, f, &scale, &mz_converter, settings));
+                    let m = frame.as_ref().map(|f| measure_one(p, f, &scale, mz.frame(p.parent), settings));
                     (p.id, m.unwrap_or_default())
                 })
                 .collect::<Vec<_>>()
@@ -385,15 +375,15 @@ pub fn measure(
     Ok(measured.into_iter().collect())
 }
 
-fn measure_one(p: &Recorded, frame: &Ms1Frame, scale: &Scale, mz_converter: &Tof2MzConverter, settings: &Settings) -> Measured {
+fn measure_one(p: &Recorded, frame: &Ms1Frame, scale: &Scale, mz_model: &TofModel, settings: &Settings) -> Measured {
     let mzs: Vec<f64> = match p.mono {
         Some((m, z)) => (0..settings.isotopes).map(|k| m + k as f64 * NEUTRON / z as f64).collect(),
         None if p.largest > 0.0 => vec![p.largest],
         None => return Measured::default(),
     };
-    let expected: Vec<f64> = mzs.iter().map(|&m| tof_of(mz_converter, m)).collect();
+    let expected: Vec<f64> = mzs.iter().map(|&m| mz_model.tof(m)).collect();
     // TOF indices per ppm at each isotope
-    let per_ppm: Vec<f64> = mzs.iter().zip(&expected).map(|(&m, &e)| tof_of(mz_converter, m * (1.0 + 1e-6)) - e).collect();
+    let per_ppm: Vec<f64> = mzs.iter().zip(&expected).map(|(&m, &e)| mz_model.tof(m * (1.0 + 1e-6)) - e).collect();
     let step = (scale.one_over_k0(p.parent, p.scan) - scale.one_over_k0(p.parent, p.scan + 1.0)).abs();
     if !(step > 0.0) {
         return Measured::default();
@@ -594,6 +584,7 @@ mod test {
         let path = std::path::PathBuf::from(std::env::var("XNOVA_TDF").expect("set XNOVA_TDF"));
         let calibration =
             crate::tims_calibration::for_path(&path, crate::tims_calibration::MobilityScale::Calibrated);
+        let mz = crate::tof_calibration::for_path(&path, crate::tof_calibration::MzScale::Calibrated).unwrap();
         let recorded = recorded_precursors(&path.join("analysis.tdf")).unwrap();
         let charge: HashMap<usize, Option<u8>> = recorded.iter().map(|p| (p.id, p.mono.map(|m| m.1))).collect();
         let tdf_intensity: HashMap<usize, f64> = {
@@ -620,7 +611,7 @@ mod test {
             println!("decode + index: {:.1} s ({n})", t.elapsed().as_secs_f64());
         }
         let t = std::time::Instant::now();
-        let m = measure(&path, calibration.as_deref(), &Settings::default()).unwrap();
+        let m = measure(&path, calibration.as_deref(), &mz, &Settings::default()).unwrap();
         println!("{} precursors in {:.1} s", m.len(), t.elapsed().as_secs_f64());
         let with = m.values().filter(|x| x.peak.is_some()).count();
         println!("  with a width: {with} ({:.1}%)", 100.0 * with as f64 / m.len() as f64);

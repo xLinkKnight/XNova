@@ -476,7 +476,7 @@ impl Runner {
             }
             let mut found = CrosslinkChunks::default();
             for (chunk_idx, chunk) in self.parameters.mzml_paths.chunks(batch_size).enumerate() {
-                let (ms1, msn) = self.read_processed_spectra(chunk, chunk_idx, batch_size);
+                let (ms1, msn) = self.read_search_spectra(chunk, chunk_idx, batch_size);
                 if self.crosslink_needs_ms1() {
                     found.ms1_spectra.extend(ms1);
                 }
@@ -521,7 +521,7 @@ impl Runner {
             let mut found = CrosslinkChunks::default();
             let mut results = Vec::new();
             for (chunk_idx, chunk) in self.parameters.mzml_paths.chunks(batch_size).enumerate() {
-                let (ms1, msn) = self.read_processed_spectra(chunk, chunk_idx, batch_size);
+                let (ms1, msn) = self.read_search_spectra(chunk, chunk_idx, batch_size);
                 let files = batch_size * chunk_idx..batch_size * chunk_idx + chunk.len();
                 let features = self.search_processed_spectra(&linear, &msn, files.clone());
                 self.search_crosslink_chunk(&xl, &settings, &msn, files, &mut found);
@@ -560,7 +560,7 @@ impl Runner {
             let linear = self.linear_scorer();
             let mut results = Vec::new();
             for (chunk_idx, chunk) in self.parameters.mzml_paths.chunks(batch_size).enumerate() {
-                let (ms1, msn) = self.read_processed_spectra(chunk, chunk_idx, batch_size);
+                let (ms1, msn) = self.read_search_spectra(chunk, chunk_idx, batch_size);
                 let files = batch_size * chunk_idx..batch_size * chunk_idx + chunk.len();
                 let features = self.search_processed_spectra(&linear, &msn, files);
                 results.push(self.complete_features(msn, ms1, features));
@@ -592,7 +592,7 @@ impl Runner {
             }
             let mut found = CrosslinkChunks::default();
             for (chunk_idx, chunk) in self.parameters.mzml_paths.chunks(batch_size).enumerate() {
-                let (_, msn) = self.read_processed_spectra(chunk, chunk_idx, batch_size);
+                let (_, msn) = self.read_search_spectra(chunk, chunk_idx, batch_size);
                 let files = batch_size * chunk_idx..batch_size * chunk_idx + chunk.len();
                 self.search_crosslink_chunk(&xl, &settings, &msn, files, &mut found);
             }
