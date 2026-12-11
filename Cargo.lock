@@ -6256,8 +6256,6 @@ dependencies = [
 [[package]]
 name = "timsrust-tdf"
 version = "0.6.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ff034e4a78bb0527f8db91e4dd844985025460d5af6e6628d1050565e78e35c"
 dependencies = [
  "lzf",
  "rayon",

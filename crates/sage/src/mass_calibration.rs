@@ -2,12 +2,12 @@
 //!
 //! An instrument's mass scale drifts between its calibrations: a 2018 timsTOF
 //! Pro (PRIDE PXD014777), read exactly as Bruker's software reads it, measured
-//! its precursors -5.8 ppm and its fragments -9.8 ppm from the peptides' masses
-//! three days after its calibration; a 2025 timsTOF SCP, calibrated with three
-//! ions between m/z 622 and 1222, measured fragments from -8 ppm below m/z 300
-//! to +6 ppm above 1200. A fixed tolerance window then cuts off one side of
-//! the errors (on the 2018 runs, a 30/40 ppm search found 60% more PSMs than a
-//! 20/20 ppm one), and MS1 quantification at 5 ppm finds nothing.
+//! its precursors -5 to -6 ppm and its fragments -6 to -7 ppm (-10 ppm below
+//! m/z 300) from the peptides' masses three days after its calibration; a 2025
+//! timsTOF SCP, calibrated with three ions between m/z 622 and 1222, measured
+//! fragments from -8 ppm below m/z 300 to +6 ppm above 1200. A fixed
+//! tolerance window then cuts off one side of the errors, and MS1
+//! quantification at 5 ppm misses ions that far off.
 //!
 //! So each file's errors are measured on the matches of a first search (the
 //! linear search of its spectra, or of a sample of them, at the search's

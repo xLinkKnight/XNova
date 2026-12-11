@@ -12,3 +12,8 @@ resolver = "2"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+# timsrust-tdf 0.6.7 with its TDF compression-type-1 decoding fixed
+# (vendor/timsrust-tdf/XNOVA.md); Apache-2.0, licenses/timsrust
+[patch.crates-io]
+timsrust-tdf = { path = "vendor/timsrust-tdf" }
