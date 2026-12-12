@@ -4,7 +4,7 @@
 
 # Quantification
 
-Label-free (LFQ), SILAC and dimethyl, and isobaric (TMT) quantification, of peptides and of crosslinks, and how their MS1 peaks are traced.
+Label-free (LFQ), SILAC and dimethyl, and isobaric (TMT, iTRAQ, DiLeu) quantification, of peptides and of crosslinks, and how their MS1 peaks are traced.
 
 <p align="center">
   <a href="images/tab-quantification.png?raw=true"><img src="images/tab-quantification.png" alt="The Quantification tab in the dark theme"></a>
@@ -18,7 +18,7 @@ What each kind of quantification writes:
 |---|---|---|
 | Label-free | `lfq.tsv`: each peptide's intensity in every run; `lfq_long.tsv`: one row per peptide and run. With each run's own peaks (the default) also `lfq_proteins.tsv` (each protein group's intensity, MaxLFQ intensity and spectral count per sample), FragPipe's `combined_ion.tsv`, `combined_modified_peptide.tsv`, `combined_peptide.tsv`, `combined_protein.tsv` and `experiment_annotation.tsv` (for FragPipe-Analyst), with MSstats on `MSstats.csv`, and `lfq_sites.tsv` (each modification site's intensity per sample) | `crosslinks.lfq.tsv`: each crosslinked peptide pair's intensity in every run. With each run's own peaks also `crosslinks_lfq_residue_pairs.tsv` and `crosslinks_lfq_protein_pairs.tsv` (normalized and MaxLFQ intensities per sample) |
 | SILAC / dimethyl | `silac.sage.tsv`: intensities and ratios to light per run; `silac_proteins.sage.tsv`: each protein's median ratio | `crosslinks.silac.tsv` |
-| TMT | `tmt.tsv`: the reporter ions of every MS2 (or MS3) scan | columns `tmt_1` ... of `crosslinks.sage.tsv` |
+| Isobaric (TMT) | `tmt.tsv`: the reporter ions of every MS2 (or MS3, or ZOOM-HR) scan. With **TMT-Integrator** (on by default): `tmt_psms.tsv` (every PSM with reporter ions, what the filters made of it, its purity and precursor intensity) and, in `tmt-report/`, TMT-Integrator's reports with FragPipe's names and columns, `ratio_<level>_<normalization>.tsv` and `abundance_<level>_<normalization>.tsv` (levels gene, protein, peptide, modified-peptide; with a mod tag multi-site and single-site), `experiment_annotation.tsv` (for FragPipe-Analyst) and with **MSstatsTMT** `msstats_tmt.csv` | columns `tmt_1` ... of `crosslinks.sage.tsv`; in `tmt-report/` the crosslinks' reports per crosslinked species, residue pair and protein pair (`abundance_crosslink-species_MD.tsv`, `abundance_crosslink-residue-pair_MD.tsv`, `abundance_crosslink-protein-pair_MD.tsv`, and their ratios) |
 
 A crosslink search with **Linear search** on (Crosslinking tab, on by default) writes the linear search's tables too.
 
@@ -41,6 +41,49 @@ Checked on PRIDE PXD014777 (HYE124 samples A and B, one 120-min run each on a 20
 **Site table.** `lfq_sites.tsv` (**Site table**, on by default) gives each modification site's intensity per sample, as IonQuant's site reports do; IonQuant does not publish its columns, so these are XNova's own, keyed like `sites.tsv`: protein, gene, position, residue, modification, mass, a 15-residue sequence window, the best localization probability and localization q-value, the number of peptides, and per sample the intensity (summed as the protein table sums ions), MaxLFQ intensity (with **MaxLFQ min ions**, so a site seen through a single ion has none) and spectral count. A peptide counts for a site where its best PSM localizes the modification there with at least **Min site probability** (0.75). With **Site localization** (Scoring & output tab) off, only the sites a peptide leaves no choice about count. Peptides that localize to the same sites are counted once per charge (the most intense), so that positional isomers traced onto one MS1 peak are not counted twice. Terminal and fixed modifications have no sites, and **Excluded mods** does not apply. Checked on PXD014415 (methionine oxidation, its only localizable modification): 1,589 sites from 1,348 peptides with localization, 1,283 from 1,024 without. A phosphoproteome is still to be tried.
 
 **XNova 2.5 tracing** keeps the earlier method: every identified precursor is traced in every run over one shared peak, with no per-run FDR (an absent peptide still gets the noise in its window).
+
+### Isobaric quantification at TMT-Integrator's level
+
+<p align="center">
+  <a href="images/tab-quantification-isobaric.png?raw=true"><img src="images/tab-quantification-isobaric.png" alt="The Quantification tab's isobaric sections in the dark theme"></a>
+</p>
+
+In the picture: a linear search with TMT-16, MS2 reporters and TMT-Integrator's defaults.
+
+**Reporter ions.** Every label type FragPipe offers: TMT-0, TMT-2, TMT-6, TMT-10, TMT-11, TMT-16, TMT-18, TMT-35, iodoTMT-6, iTRAQ-4, iTRAQ-8, sCLIP-6, IBT-16, DiLeu-12, DiLeu-1, DeAla-13, Trp-2, and custom masses. Reporter m/z come from the reagents' isotope compositions: TMT and TMTpro as Thermo Fisher lists them; TMT-35's deuterated TMTproD channels (127D ... 135CD) each 2.922 mDa above the TMTpro channel with one 13C in place of the 2H (127D 127.1340, as Thermo Fisher gives it); iTRAQ from C6H13N2+; DiLeu from C7H16N+ with 13C, 15N and 2H (Frost et al. 2015's 117c and 118b agree). sCLIP-6, IBT-16, DeAla-13 and Trp-2 have no masses built in (their papers' tables could not be checked): **Reporter m/z** gives them. Each reporter is the most intense centroid within the **Mass tolerance** of its m/z, read from every centroid of the scan (before the search keeps a spectrum's 150 most intense peaks, which could leave out a weak channel); a reporter's window is at most half the distance to its nearest neighbour, so that no peak counts for two channels (TMT-35's deuterated channels are 23 ppm from their partners: 11.5 ppm windows). **Quant level** MS2 reads the identification's scan, MS3 its SPS-MS3 scan, ZOOM-HR the high-resolution quantification scan the Orbitrap Astral Zoom's TMT HR mode takes of the same precursor (the scan of the pair with the narrower m/z range; untested, as there is no public data yet). With **Signal-to-noise**, a Thermo .raw file read directly gives each reporter's noise (and resolution) from its centroids' label data (sage-plus-raw), as ThermoRawFileParser's noise arrays give them in an mzML.
+
+**TMT-Integrator's seven steps** (Chang et al., Nat Commun 2026; reimplemented from the paper, with TMT-Integrator's Apache-2.0 source for what the paper leaves out):
+
+1. **Filters.** The PSMs are the linear search's at 1% PSM and peptide FDR whose protein group is at 1% (crosslinks: at 1% CSM and crosslink FDR); probability is 1 - PEP (crosslinks: 1 - their q-value). A PSM is left out below **Min PSM probability**, **Min purity** (the precursor's share of the MS1 intensity in its isolation window: its isotopes within 10 ppm in the MS1 scan before the MS2 scan; not computed for timsTOF runs), in the lowest **Min intensity (percent)** of its plex by summed reporter intensity, without the label (unless **Allow unlabeled**) or with it on S (unless **Allow overlabel**), of a contaminant (`contam_`) or an **Exclude proteins** accession, against the **Peptide-gene** and **Peptide-protein uniqueness**, below **Min NTT**, with a reference of 0 (no reporter signal), or, for Thermo .raw files, failing **Min resolution** or **Min SNR**. Then **Best PSM**: of one peptide ion's PSMs in one run, the one with the highest summed reporter intensity. `tmt_psms.tsv` lists every PSM and what step 1 made of it.
+2. **Ratios** to the reference, log2: a **reference sample** (the channel whose sample name holds the **Ref sample tag**) or a virtual one (the mean of the PSM's channels above 0, the default; or their sum or median); none aggregates the intensities themselves. TMT-35's TMTpro and TMTproD channels are two sub-plexes, each with its own reference (**Ref D sample tag**). **PSM norm** then centres each channel's ratios in 10 retention-time bins.
+3. **Groups**: gene (FASTA `GN=`), protein (the PSM's razor protein group), peptide, modified peptide, and with a **Mod tag** the multi-site and single-site forms of that modification (sites localized at **Min site probability** by XNova's localization, or as the search placed them at 0; not yet tried on a phosphoproteome).
+4. **Outliers**: per group, plex and channel, ratios outside Q1 - 1.5 IQR and Q3 + 1.5 IQR (groups of 4 PSMs or more).
+5. **Aggregation**: the median of the PSMs' ratios, or their median weighted by precursor intensity.
+6. **Normalization**: MD (each sample's median ratio taken off), GN (MD, then scaled to the median MAD), SL+IRS (sample loading and internal reference scaling, Plubell et al. 2017, on abundances; TMT-Integrator's own SL+IRS differs), or none; **All** writes None, MD and GN.
+7. **Abundance** = ratio + log2 of the entry's reference intensity: the mean over plexes (as TMT-Integrator's code; its paper says median) of the summed intensity of its 3 most intense PSMs, each its precursor's MS1 peak (its ion's own peak in its run, as IonQuant gives it) weighted by the reference's share of the reporter intensity, or with **MS2** the reference's reporter intensity; a plex without the entry counts at the smallest found. A report lists an entry whose best PSM reaches **Min best peptide probability**.
+
+**Plexes and channels.** The runs of one plex share a name (the experiment design's experiment, as FragPipe's experiments); without one, all runs are one plex, `plex1`. Each plex's channels have a sample name (default `<plex>_<channel>`; `NA` leaves a channel out), a condition and a replicate, typed in or imported from a FragPipe annotation file (`<experiment>_annotation.txt`); sage.exe takes them as `quant.tmt_settings.plexes` (a list of `{"plex", "channels": [{"channel", "sample", "condition", "replicate"}]}` or `{"plex", "annotation": "<file>"}`). The sample names are the reports' columns.
+
+**Crosslinks** go through the same steps at three levels of their own: the crosslinked species (the peptide pair with its modifications), the residue pair (a unique crosslink) and the protein pair. With MD or GN each channel's median (and MAD) comes from the linear search's proteins of the same plexes when it quantified 100 or more (**Normalize with linear peptides**): crosslinks are too few to centre on themselves.
+
+**Checked on PRIDE PXD005486** (D'Angelo et al. 2017; Orbitrap Fusion, TMT-10: E. coli lysate with 12 human proteins spiked in at known amounts, giving designed ratios of 1 to 40 between channels; all 13 MS2-quantified and all 13 SPS-MS3-quantified fractions, re-runs included), as the TMT-Integrator paper measured it: each spike-in protein's ratio between two channels from the protein-level abundances (MD), for the 336 channel pairs of its Supplementary Data 1, against the designed ratio. Median observed ratio for designed ratios of 1, 2, 4, 5, 10, 20 and 40, and the median |log2(observed / designed)|, against FragPipe's, MaxQuant's and Proteome Discoverer's from the same table:
+
+| | 1 | 2 | 4 | 5 | 10 | 20 | 40 | median \|log2 error\| |
+|---|---|---|---|---|---|---|---|---|
+| MS2, median: XNova | 1.01 | 1.73 | 2.58 | 4.38 | 8.01 | 13.70 | 22.23 | 0.369 |
+| MS2, median: FragPipe | 1.03 | 1.64 | 2.19 | 4.02 | 7.53 | 10.40 | 19.50 | 0.478 (MaxQuant 0.477, PD 0.557) |
+| MS2, weighted: XNova | 1.05 | 1.87 | 3.27 | 5.12 | 9.63 | 17.53 | 32.42 | 0.247 |
+| MS2, weighted: FragPipe | 1.01 | 1.82 | 3.17 | 5.05 | 9.57 | 17.16 | 30.93 | 0.259 (MaxQuant 0.318) |
+| MS3, median: XNova | 1.05 | 1.91 | 3.43 | 5.11 | 9.85 | 18.23 | 39.93 | 0.236 |
+| MS3, median: FragPipe | 1.04 | 1.87 | 3.48 | 5.12 | 9.89 | 18.11 | 38.61 | 0.245 (MaxQuant 0.235, PD 0.295) |
+| MS3, weighted: XNova | 1.06 | 1.93 | 3.62 | 5.64 | 10.97 | 19.73 | 40.74 | 0.259 |
+| MS3, weighted: FragPipe | 1.07 | 1.92 | 3.49 | 5.61 | 10.83 | 20.24 | 40.42 | 0.264 |
+
+The E. coli proteins, equal in every channel, came out at a median log2 ratio of +0.001 (IQR 0.15 in MS2, 0.18 in MS3) for 2,278 proteins in MS2 and 2,124 in MS3 (FragPipe 2,413 and 2,230; MaxQuant 2,221 and 2,026; PD 2,313 and 2,181); 32,882 of 50,235 PSMs (MS2) and 30,100 of 39,728 (MS3) passed step 1. Each search took 10 to 15 s on 16 threads.
+
+**Checked on PRIDE PXD054559** (Zuniga et al. 2024; TMTpro 35-plex, Orbitrap Exploris 480 with FAIMS, 12 fractions: 8 HEK293T and 8 HCT116 samples in each of the TMTpro and the deuterated TMTproD sub-plexes, and bridges): 97,123 PSMs at 1% FDR, 73,838 used, 8,308 proteins; every channel, the deuterated ones too, had its reporter in more than 99% of the used PSMs. The HEK293T / HCT116 log2 ratios of the 8,293 genes from the TMTpro channels and from the TMTproD channels agree with R² 0.951 (slope 1.00; the TMT-Integrator paper: 0.94), with a median CV of 5.1 to 5.4% within each cell line and sub-plex. These runs used FAIMS, whose alternating compensation voltages XNova's MS1 traces do not follow yet: only 20% of the used PSMs got a precursor intensity, so their abundances took the MS2 reference intensity (the log says so).
+
+The crosslink levels ran on the guide's DSSO ribosome example with immonium ions as stand-in reporters (that data has no isobaric labels): 653 of 4,079 crosslink-spectrum matches used, 478 species, 415 residue pairs and 238 protein pairs. They are untested on isobaric-labelled crosslinks, as are ZOOM-HR, SL+IRS on data with several plexes, and the PTM site reports.
 
 ## Every option
 
@@ -127,13 +170,73 @@ Checked on PRIDE PXD014777 (HYE124 samples A and B, one 120-min run each on a 20
 | **Integration** | How each run's intensity is taken from the chosen peak, for SILAC and the XNova 2.5 tracing.<br>• sum over the peak (default): the run's trace summed between the peak's bounds, an area<br>• apex: the run's trace at the peak's apex |
 | **Charge states** | On: sum all charge states into one intensity per peptide / crosslink (default). Off: report each charge state separately. |
 
-#### Isobaric labels (TMT)
+#### Isobaric labels (TMT, iTRAQ, DiLeu)
 
 | Option | What it does |
 |---|---|
-| **TMT** | Isobaric labelling kit used. Reporter ions are integrated into tmt.tsv (crosslink searches: columns tmt_1 … of crosslinks.sage.tsv).<br>Add the matching TMT modifications on the Modifications tab: Fixed on the peptide N-terminus (^). On K: Fixed for linear searches, but Variable for crosslink searches, since a crosslinked lysine carries no label and a fixed label would block every lysine link. |
-| **TMT MS level** | MS level of the reporter ions: 2 for MS2 methods, 3 for SPS-MS3 (default 3). |
-| **Signal-to-noise** | Report reporter signal-to-noise instead of intensity. Needs mzML files with noise arrays: convert Thermo .raw files first with ThermoRawFileParser (Files > Programs > Thermo .raw files: convert to mzML first), as .raw files read directly have no noise data. |
+| **Label type** | The isobaric labelling kit (FragPipe's label types). Reporter ions are read into tmt.tsv, one row per scan (crosslink searches: columns tmt_1 … of crosslinks.sage.tsv), and with TMT-Integrator below into its reports. Reporter m/z come from the reagents' isotope compositions: TMT and TMTpro as Thermo Fisher lists them, TMT-35's deuterated channels 2.9 mDa above their partners, iTRAQ and DiLeu from their reporters' formulas. sCLIP-6, IBT-16, DeAla-13 and Trp-2 have no masses built in: give them below, as for custom masses.<br>Add the label's modifications on the Modifications tab: Fixed on the peptide N-terminus (^). On K: Fixed for linear searches, but Variable for crosslink searches, since a crosslinked lysine carries no label and a fixed label would block every lysine link. |
+| **Reporter m/z** | The reporter ions' m/z, one per channel in the label type's order, separated by commas (custom masses: as many channels as m/z). |
+| **Quant level** | Where the reporter ions are read:<br>• MS2: the identification's MS2 scan<br>• MS3: its SPS-MS3 scan (default, as XNova 2.6 and earlier)<br>• ZOOM-HR: the high-resolution quantification scan the Orbitrap Astral Zoom's TMT HR mode takes of the same precursor (the scan of the pair with the narrower m/z range). Untested: no public data yet.<br>Reporters are read from every centroid of the scan, before the search keeps its most intense peaks. |
+| **Mass tolerance** | Reporter ion tolerance: the most intense peak within it is taken. Default 20 ppm (FragPipe's; 10 in its Astral workflow). |
+| **Signal-to-noise** | Reporter signal-to-noise instead of intensity: Thermo .raw files read directly take each reporter's noise from the file's centroid data (as do TMT-Integrator's min resolution and min SNR); mzML files need noise arrays (ThermoRawFileParser -N). |
+| **TMT-Integrator** | Integrate the reporter ions into reports at the gene, protein, peptide and site levels with TMT-Integrator's seven steps (Chang et al., Nat Commun 2026): PSM filters, ratios to a reference, grouping, outlier removal, aggregation, normalization and abundances. Reports go to tmt-report/ with FragPipe's file names and columns (ratio_<level>_<normalization>.tsv, abundance_<level>_<normalization>.tsv, experiment_annotation.tsv), with tmt_psms.tsv listing every PSM and what the filters made of it. Off: tmt.tsv only. |
+| **Presets** | FragPipe 24's TMT workflows: label type, quant level and TMT-Integrator's settings (TMT10, TMT10-MS3, TMT10-bridge, TMT10-phospho, TMT16, TMT16-MS3, TMT18-Astral, TMT35, iTRAQ4). Defaults: sage.exe's, FragPipe's TMT10 workflow values. Neither changes the plexes' channels. |
+| **Define reference** | What each PSM's ratios are taken to (TMT-Integrator's step 2):<br>• reference sample: one channel of each plex, the sample whose name holds the ref sample tag (a pooled bridge sample)<br>• virtual (default, FragPipe's workflows): the mean of the PSM's channels above 0<br>• virtual sum, virtual median: their sum, their median (TMT-Integrator's config-only choices)<br>• none: no ratios, the reporter intensities themselves are aggregated (TMT-Integrator's raw abundance, add_Ref -2; Analysis type abundance)<br>TMT-35's deuterated and non-deuterated channels are two sub-plexes, each with its own reference. |
+| **Ref sample tag** | Part of the reference sample's name, found in exactly one channel of each plex. Default Bridge. |
+| **Ref D sample tag (TMT-35)** | The same for TMT-35's deuterated sub-plex. Default Pool. |
+| **Group by** | The levels reports are written at (step 3): all (default; gene, protein, peptide and modified peptide, with a mod tag also multi-site and single-site), or one. Genes come from the FASTA headers (GN=); a protein without one counts under its accession. |
+| **Normalization** | Step 6, at each level:<br>• None<br>• MD (default): each sample's median ratio taken off<br>• GN: MD, then each sample scaled to the median MAD of all<br>• SL+IRS: sample loading, then internal reference scaling (Plubell et al. 2017), on abundances; an abundance report only<br>• All: None, MD and GN, a report each |
+| **Log2 transform** | Ratios and abundances on the log2 scale (default on). |
+| **MSstatsTMT** | Also write tmt-report/msstats_tmt.csv: the PSMs step 1 kept, each channel's reporter intensity, in MSstatsTMT's input format (ProteinName, PeptideSequence, Charge, PSM, Mixture, TechRepMixture, Run, Fraction, Channel, Condition, BioReplicate, Intensity). A reference sample is its condition Norm. |
+
+#### Plexes and channels
+
+| Option | What it does |
+|---|---|
+| **Runs** | Each run's plex: the runs (fractions) of one plex share its name, as FragPipe's experiments. With no plex set, all runs are one plex, plex1; once one is set, a run left empty is a plex of its own, named by its file. This is the experiment design of label-free quantification. |
+
+#### PTM reports
+
+| Option | What it does |
+|---|---|
+| **Mod tag** | The modification of PTM reports, as residue(mass) separated by commas: S(79.9663),T(79.9663),Y(79.9663) for phospho, K(114.0429) for ubiquitin; none (default) for global reports. With a tag, only PSMs carrying it count, and the multi-site and single-site reports are added. |
+| **Min site probability** | A site is localized at this localization probability or more (Site localization, Scoring & output tab): -1 global reports (default); 0 sites as the search placed them; above 0 (e.g. 0.75) XNova's localization probability. Multi-site and single-site reports are untested on data. |
+
+#### Filtering and aggregation
+
+| Option | What it does |
+|---|---|
+| **Peptide-gene uniqueness** | Step 1:<br>• keep all PSMs (default)<br>• no PSMs mapping to multiple genes in the dataset (another gene the PSMs show)<br>• no PSMs mapping to multiple genes in the FASTA |
+| **Peptide-protein uniqueness** | Step 1: unique+razor (default; a shared peptide counts for the protein group with the most peptides) or unique only. |
+| **Min PSM probability** | Step 1: PSMs below this probability (1 - posterior error probability; crosslinks: 1 - their q-value) are left out, on top of the 1% FDR. Default 0.9. |
+| **Min purity** | Step 1: the precursor's share of the MS1 intensity in its isolation window (the MS1 scan before the MS2 scan; its isotopes within 10 ppm). PSMs below are left out. Default 0.5. Not computed for timsTOF runs, whose PSMs are kept. |
+| **Min intensity (percent)** | Step 1: the share of each plex's PSMs with the lowest summed reporter intensity left out. Default 0.05 (5%; FragPipe's phospho workflows 0.025). |
+| **Min resolution** | Step 1, Thermo .raw files: a PSM is left out if a channel with S/N 1 or more has a lower resolution. Default 0 (FragPipe's Astral workflow 45,000). |
+| **Min SNR** | Step 1, Thermo .raw files: a PSM is left out if its channels' summed S/N is lower. Default 0 (FragPipe's Astral workflow 1,000). |
+| **Min best peptide probability** | A report lists an entry only if its best PSM's probability reaches this. Default 0.9 (FragPipe's workflows; its tab shows 0). |
+| **Min NTT** | Step 1: the enzymatic termini a peptide needs (2 for a fully enzymatic one, 1 for a semi-enzymatic one). Default 0. |
+| **Aggregation method** | Step 5: each group's ratio per channel is the median of its PSMs' (default), or their median weighted by precursor intensity (better for large fold changes in MS2 data, Chang et al. 2026). |
+| **Best PSM** | Step 1: of the PSMs of one peptide ion (sequence, charge and mass) in one run, only the one with the highest summed reporter intensity counts (default on). |
+| **PSM norm** | Step 2: each channel's ratios normalized by retention time, in 10 bins per plex (default off). |
+| **Allow overlabel** | Step 1: keep PSMs labelled on S (when the search allowed it; default on). |
+| **Allow unlabeled** | Step 1: keep PSMs without the label (default off). DiLeu, DeAla and custom masses have no tag mass to check: every PSM counts as labelled. |
+| **Outlier removal** | Step 4: per group, plex and channel, ratios outside Q1 - 1.5 IQR and Q3 + 1.5 IQR left out (groups of 4 PSMs or more; default on). |
+| **Exclude proteins** | Step 1: PSMs of proteins whose accession holds one of these, separated by commas (e.g. sp\|,tr\|); none (default). Contaminants (contam_) are always left out. |
+
+#### Ratio to abundance
+
+| Option | What it does |
+|---|---|
+| **Reference intensity** | Step 7: abundance = ratio + log2 of each entry's reference intensity, the mean over plexes of the summed intensity of its 3 most intense PSMs, each:<br>• MS1 (default): its precursor's MS1 peak (its ion's own peak in its run), weighted by the reference's share of the reporter intensity<br>• MS2: the reference's reporter intensity |
+| **Print reference intensity** | Add each plex's reference intensity (RefInt_<plex>) to the reports. |
+| **Analysis type** | TMT-Integrator's config-only abn_type: ratio (default) takes every PSM's ratios to the reference; abundance aggregates the reporter intensities themselves (no ratios; normalization None or SL+IRS; raw2abundance_ reports). |
+
+#### Isobaric crosslinks
+
+| Option | What it does |
+|---|---|
+| **Crosslink levels** | Reports of the crosslinks (their CSMs at 1% CSM and crosslink FDR, through the same steps): per crosslinked species (the peptide pair with its modifications), per residue pair (a unique crosslink) and per protein pair (abundance_crosslink-species_MD.tsv, abundance_crosslink-residue-pair_MD.tsv, abundance_crosslink-protein-pair_MD.tsv). |
+| **Normalize with linear peptides** | MD and GN take each channel's median (and MAD) from the linear search's proteins of the same plexes when it quantified 100 or more (crosslinks are few); otherwise the crosslinks' own. |
 <!-- /options:quantification -->
 
 <!-- pager -->

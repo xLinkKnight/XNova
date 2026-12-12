@@ -223,7 +223,8 @@ struct Range {
 }
 
 /// Peptide pair identity, independent of link sites and alpha/beta order
-fn species_key(m: &CrosslinkMatch) -> (u32, u32) {
+/// A crosslinked species: its two peptides, or the loop-linked one
+pub fn species_key(m: &CrosslinkMatch) -> (u32, u32) {
     match (m.kind, m.beta) {
         (LinkKind::Inter, Some(b)) => (m.alpha.0.min(b.0), m.alpha.0.max(b.0)),
         _ => (m.alpha.0, u32::MAX),

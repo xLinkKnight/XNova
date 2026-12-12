@@ -18,7 +18,7 @@ use sage_core::{
     spectrum::{Precursor, RawSpectrum, Representation},
 };
 use sage_plus_raw::{scan_metadata, try_extract_spectrum, PrecursorInfo, RawFileReader, SpectrumRecord};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -139,6 +139,59 @@ impl ThermoRaw {
 /// Read a whole Thermo RAW file
 pub fn read(path: &Path, file_id: usize, ms1: bool) -> sage_plus_raw::Result<Vec<RawSpectrum>> {
     ThermoRaw::open(path, file_id)?.read_all(ms1)
+}
+
+/// The resolution and noise of a scan's peaks at the given m/z (0: no peak),
+/// from the FT label data the instrument stores with each centroid (Orbitrap
+/// and Astral scans); for isobaric reporters' S/N and resolution
+/// (TMT-Integrator's min SNR and min resolution)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PeakLabels {
+    pub resolution: Vec<f32>,
+    pub noise: Vec<f32>,
+}
+
+/// [`PeakLabels`] of the scans `(native id, m/z)` of a Thermo .raw file; a
+/// scan without label data (ion trap) or that cannot be read is left out
+pub fn peak_labels(path: &Path, scans: &[(String, Vec<f32>)]) -> sage_plus_raw::Result<HashMap<String, PeakLabels>> {
+    let raw = RawFileReader::open_path(path)?;
+    let found = scans
+        .par_chunks(CHUNK)
+        .map(|chunk| {
+            let mut source = BufReader::new(File::open(path)?);
+            let mut out = Vec::with_capacity(chunk.len());
+            for (id, mzs) in chunk {
+                let Some(scan) = scan_number(id) else { continue };
+                let Ok(packet) = raw.read_scan_labels(&mut source, scan) else { continue };
+                if packet.noise_nodes.is_empty() && packet.resolutions.is_empty() {
+                    continue;
+                }
+                let mut labels = PeakLabels { resolution: vec![0.0; mzs.len()], noise: vec![0.0; mzs.len()] };
+                for (k, &mz) in mzs.iter().enumerate() {
+                    if mz <= 0.0 {
+                        continue;
+                    }
+                    // the centroid the reporter was read from: the nearest, within 1 ppm
+                    let at = packet.peaks.partition_point(|p| p.mz < mz as f64);
+                    let nearest = [at.checked_sub(1), Some(at)]
+                        .into_iter()
+                        .flatten()
+                        .filter(|&i| i < packet.peaks.len())
+                        .min_by(|&a, &b| {
+                            (packet.peaks[a].mz - mz as f64).abs().total_cmp(&(packet.peaks[b].mz - mz as f64).abs())
+                        });
+                    let Some(i) = nearest.filter(|&i| ((packet.peaks[i].mz - mz as f64) / mz as f64).abs() <= 1e-6) else {
+                        continue;
+                    };
+                    labels.resolution[k] = packet.resolutions.get(i).copied().unwrap_or(0.0);
+                    labels.noise[k] = packet.noise_at(packet.peaks[i].mz).map_or(0.0, |(noise, _)| noise);
+                }
+                out.push((id.clone(), labels));
+            }
+            Ok(out)
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    Ok(found.into_iter().flatten().collect())
 }
 
 fn convert(record: SpectrumRecord, file_id: usize) -> RawSpectrum {

@@ -454,6 +454,19 @@ fn guide_pictures() {
     // and with XNova 2.5's tracing, whose rows only it shows
     let mut xnova25 = with_lfq.clone();
     xnova25.ms1.detection = sage_core::ms1quant::PeakDetection::Xnova25;
+    // isobaric labels: TMT-16 on a linear search (the second picture);
+    // TMT-35 with a reference sample on the crosslink search (its tags and the
+    // crosslink levels); custom reporter masses (their row)
+    let mut tmt = s.clone();
+    tmt.crosslink.enabled = false;
+    tmt.tmt = Tmt::Tmt16;
+    tmt.tmt_level = sage_core::tmt::QuantLevel::Ms2;
+    let mut tmt_xl = s.clone();
+    tmt_xl.tmt = Tmt::Tmt35;
+    tmt_xl.iso.reference = sage_core::tmt_integrator::Reference::Sample;
+    let mut tmt_custom = tmt.clone();
+    tmt_custom.tmt = Tmt::Custom;
+    tmt_custom.iso.reporter_mz = vec![126.127726, 127.124761];
     let pages = [
         (Tab::Files, "files"),
         (Tab::Database, "database"),
@@ -467,9 +480,12 @@ fn guide_pictures() {
         let mut sections = Sections::new();
         let shown = if tab == Tab::Quant { &with_lfq } else { &s };
         merge(&mut sections, &tab_picture(&images, &format!("tab-{key}"), tab, shown, &sage, true));
+        if tab == Tab::Quant {
+            merge(&mut sections, &tab_picture(&images, "tab-quantification-isobaric", tab, &tmt, &sage, true));
+        }
         let mut variants = vec![&linear, &other, &disulfide];
         if tab == Tab::Quant {
-            variants.extend([&silac, &dimethyl, &xnova25]);
+            variants.extend([&silac, &dimethyl, &xnova25, &tmt_xl, &tmt_custom]);
         }
         for variant in variants {
             merge(&mut sections, &tab_picture(&images, "", tab, variant, &sage, false));

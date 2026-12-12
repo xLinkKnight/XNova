@@ -15,7 +15,6 @@ use sage_core::crosslink::{
     LinkKind, Overlap, PairClass,
 };
 use sage_core::crosslink_quant::{quantify_lfq, CrosslinkLfq};
-use sage_core::mass::Tolerance;
 use sage_core::scoring::Scorer;
 use sage_core::spectrum::ProcessedSpectrum;
 use std::collections::HashMap;
@@ -378,7 +377,7 @@ impl Runner {
 
     /// Whether the crosslink search keeps the MS1 spectra (LFQ, SILAC)
     fn crosslink_needs_ms1(&self) -> bool {
-        self.parameters.quant.lfq || self.database.silac.is_some()
+        self.parameters.quant.lfq || self.database.silac.is_some() || self.tmt_integrator_on()
     }
 
     /// Search one chunk's MS2 spectra for crosslinks, adding the candidate
@@ -391,17 +390,7 @@ impl Runner {
         files: std::ops::Range<usize>,
         found: &mut CrosslinkChunks,
     ) {
-        if let Some(isobaric) = &self.parameters.quant.tmt {
-            // MS3 reporters are keyed by their MS2 precursor scan, like the CSMs
-            let level = self.parameters.quant.tmt_settings.level;
-            let quant = sage_core::tmt::quantify(msn, isobaric, Tolerance::Ppm(-20.0, 20.0), level);
-            found.reporters.extend(
-                quant
-                    .into_iter()
-                    .map(|q| ((q.file_id, q.spec_id), (q.ion_injection_time, q.peaks))),
-            );
-        }
-
+        // the isobaric reporters were read with the spectra (`Runner::read_reporters`)
         let start = Instant::now();
         // `skip_linear_spectra`: not the spectra a linear peptide explained
         let explained = |spec: &ProcessedSpectrum| {
@@ -666,7 +655,17 @@ impl Runner {
             csm_report, members, unique_report, FILE as REPORT, MEDIUM, UNIQUE_FILE as UNIQUE,
         };
         info!("=== crosslink results ===");
-        let CrosslinkChunks { mut matches, ms1_spectra, reporters, searched } = found;
+        let CrosslinkChunks { mut matches, ms1_spectra, mut reporters, searched } = found;
+        // the isobaric reporters read with the spectra (MS3 and ZOOM-HR ones
+        // under their MS2 scan, like the CSMs), with their resolution and noise
+        if self.parameters.quant.tmt.is_some() {
+            self.read_peak_labels();
+            reporters = self
+                .reporter_list()
+                .iter()
+                .map(|q| ((q.file_id, q.spec_id.clone()), (q.ion_injection_time, self.reporter_values(q))))
+                .collect();
+        }
         // telemetry counts the spectra searched for crosslinks
         self.spectra_searched.store(searched, Ordering::Relaxed);
         let silac = self.database.silac.is_some();
@@ -703,7 +702,8 @@ impl Runner {
                 + !reread.is_empty() as usize
                 + annotator as usize
                 + lfq as usize
-                + silac as usize,
+                + silac as usize
+                + (tmt.is_some() && self.tmt_integrator_on()) as usize,
             i: 0,
         };
 
@@ -1064,6 +1064,31 @@ impl Runner {
             let part = parts.start("SILAC ratios of the crosslinks", 0, "", false);
             if let Some(path) = self.write_silac_crosslinks(&matches, &settings, &ms1_spectra, &filenames)? {
                 self.parameters.output_paths.push(path);
+            }
+            part.done();
+        }
+
+        if tmt.is_some() && self.tmt_integrator_on() {
+            let part = parts.start("isobaric quantification of the crosslinks (tmt-report/)", 0, "", false);
+            let ctx = ExportContext {
+                db: &self.database,
+                settings: &settings,
+                files: &files,
+                proteins: &proteins,
+                fasta_name: &fasta_name,
+                fragment_tol: self.parameters.fragment_tol,
+                ion_kinds: &self.database.ion_kinds,
+                static_mods: &static_mods,
+                variable_mods: &variable_mods,
+                precursor_tol: self.parameters.precursor_tol,
+                version: &version,
+                progress: Default::default(),
+                starts: Default::default(),
+                ion_mobility: matches.iter().any(|m| m.ims > 0.0),
+            };
+            match self.quantify_tmt_crosslinks(&ctx, &matches, &settings, &ms1_spectra, &filenames) {
+                Ok(paths) => self.parameters.output_paths.extend(paths),
+                Err(e) => log::error!("isobaric quantification of the crosslinks: {e:#}; no crosslink reports"),
             }
             part.done();
         }
@@ -1430,6 +1455,7 @@ mod test {
     use super::*;
     use sage_core::crosslink::Species;
     use sage_core::fasta::Fasta;
+    use sage_core::mass::Tolerance;
     use sage_core::ion_series::Kind;
     use std::collections::HashSet;
     use std::sync::Arc;

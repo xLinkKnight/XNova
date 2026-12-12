@@ -44,6 +44,7 @@ mod library;
 mod sites;
 pub use qc::QcReport;
 mod silac_tables;
+mod tmt_quant;
 mod summary_tables;
 mod xlink_proteins;
 
@@ -87,6 +88,13 @@ pub struct Runner {
     /// `mass_calibration`: each file's mass errors, measured when it is first
     /// read (`None`: too few matches to measure them)
     mass_calibrations: std::sync::Mutex<std::collections::BTreeMap<usize, Option<sage_core::mass_calibration::MassCalibration>>>,
+    /// Isobaric reporter ions of every MS2 scan, read from its MS2, MS3 or
+    /// ZOOM-HR scan's centroids as the files are read, keyed by (file id,
+    /// MS2 scan id)
+    reporters: std::sync::Mutex<HashMap<(usize, String), TmtQuant>>,
+    /// The linear search's protein-level channel medians and MADs per plex,
+    /// for normalizing the crosslinks' isobaric ratios
+    tmt_linear: Option<sage_core::tmt_integrator::ChannelScale>,
 }
 
 #[derive(Default)]
@@ -421,6 +429,8 @@ impl Runner {
                         precursor_lists: None,
                         annotator_files: Default::default(),
                         mass_calibrations: Default::default(),
+                        reporters: Default::default(),
+                        tmt_linear: None,
                     };
                     let peptides = mini_runner.prefilter_peptides(parallel, fasta);
                     parameters.database.clone().build_from_peptides(peptides)
@@ -450,6 +460,8 @@ impl Runner {
             precursor_lists,
             annotator_files: Default::default(),
             mass_calibrations: Default::default(),
+            reporters: Default::default(),
+            tmt_linear: None,
         })
     }
 
@@ -950,23 +962,11 @@ impl Runner {
         ms1_spectra: Vec<ProcessedSpectrum>,
         features: Vec<Feature>,
     ) -> SageResults {
-        let quant = self
-            .parameters
-            .quant
-            .tmt
-            .as_ref()
-            .map(|isobaric| {
-                let level = self.parameters.quant.tmt_settings.level;
-                if level != 2 && level != 3 {
-                    log::warn!("TMT quant level set at {}, is this correct?", level);
-                }
-                sage_core::tmt::quantify(&msn_spectra, isobaric, Tolerance::Ppm(-20.0, 20.0), level)
-            })
-            .unwrap_or_default();
-
+        // the reporter ions were read with the spectra ([`Self::reporter_list`])
+        drop(msn_spectra);
         SageResults {
             features,
-            quant,
+            quant: Vec::new(),
             ms1: ms1_spectra,
         }
     }
@@ -975,7 +975,7 @@ impl Runner {
         // SILAC ratios come from MS1 too. The precursor finder needs none read
         // on purpose: Thermo .raw and mzML files bring their MS1 scans anyway,
         // and it leaves Bruker .d files out.
-        self.parameters.quant.lfq || self.database.silac.is_some()
+        self.parameters.quant.lfq || self.database.silac.is_some() || self.tmt_integrator_on()
     }
 
     /// Does the crosslink search correct the instrument's precursors
@@ -1189,6 +1189,8 @@ impl Runner {
                 started.elapsed().as_millis()
             );
         }
+        // isobaric reporters from every centroid, before processing keeps the top peaks
+        self.read_reporters(&spectra.msn);
         let msn_spectra = spectra
             .msn
             .into_par_iter()
@@ -1429,6 +1431,12 @@ impl Runner {
             _ => None,
         };
 
+        // the reporter ions read with the spectra, with their resolution and noise
+        if self.parameters.quant.tmt.is_some() {
+            self.read_peak_labels();
+            outputs.quant = self.reporter_list();
+        }
+
         log::info!(
             "discovered {} target peptide-spectrum matches at 1% FDR",
             q_spectrum
@@ -1448,9 +1456,12 @@ impl Runner {
         if parquet {
             log::warn!("parquet output format is currently unstable! There may be failures or schema changes!");
 
+            // the reporters as tmt.tsv gives them (S/N with `sn`)
+            let reporters: Vec<TmtQuant> =
+                outputs.quant.iter().map(|q| TmtQuant { peaks: self.reporter_values(q), ..q.clone() }).collect();
             let bytes = sage_cloudpath::parquet::serialize_features(
                 &outputs.features,
-                &outputs.quant,
+                &reporters,
                 &filenames,
                 &self.database,
             )?;
@@ -1507,6 +1518,16 @@ impl Runner {
         // Peptide- and protein-level tables (1% FDR)
         let tables = self.write_summary_tables(&outputs.features, &filenames, areas.as_ref())?;
         self.parameters.output_paths.extend(tables);
+
+        // isobaric quantification at TMT-Integrator's level (tmt-report/)
+        if self.tmt_integrator_on() {
+            let started = Instant::now();
+            match self.quantify_tmt_linear(&outputs.features, &outputs.ms1, &outputs.quant, &filenames) {
+                Ok(paths) => self.parameters.output_paths.extend(paths),
+                Err(e) => log::error!("isobaric quantification: {e:#}; no {} reports", tmt_quant::REPORT_DIR),
+            }
+            log::trace!("isobaric quantification took {} ms", started.elapsed().as_millis());
+        }
 
         // SILAC: ratios of every channel to light, per peptide and protein
         if self.database.silac.is_some() {
@@ -2099,8 +2120,9 @@ impl Runner {
                 record.push_field(filenames[q.file_id].as_bytes());
                 record.push_field(q.spec_id.as_bytes());
                 record.push_field(ryu::Buffer::new().format(q.ion_injection_time).as_bytes());
-                for peak in &q.peaks {
-                    record.push_field(ryu::Buffer::new().format(*peak).as_bytes());
+                // S/N with `sn` (a Thermo .raw file's from its noise)
+                for peak in self.reporter_values(q) {
+                    record.push_field(ryu::Buffer::new().format(peak).as_bytes());
                 }
                 record
             })

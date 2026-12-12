@@ -931,33 +931,106 @@ impl Crosslink {
     }
 }
 
+/// The isobaric label type (`quant.tmt`): FragPipe's label types, or
+/// reporter masses of one's own
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tmt {
     None,
+    Tmt0,
+    Tmt2,
     Tmt6,
     Tmt10,
     Tmt11,
     Tmt16,
     Tmt18,
+    Tmt35,
+    IodoTmt6,
+    Itraq4,
+    Itraq8,
+    Sclip6,
+    Ibt16,
+    DiLeu12,
+    DiLeu1,
+    DeAla13,
+    Trp2,
+    /// Reporter m/z given (`{"User": [...]}`)
+    Custom,
 }
 
 impl Tmt {
-    pub const ALL: [Tmt; 6] = [Tmt::None, Tmt::Tmt6, Tmt::Tmt10, Tmt::Tmt11, Tmt::Tmt16, Tmt::Tmt18];
+    pub const ALL: [Tmt; 19] = [
+        Tmt::None,
+        Tmt::Tmt0,
+        Tmt::Tmt2,
+        Tmt::Tmt6,
+        Tmt::Tmt10,
+        Tmt::Tmt11,
+        Tmt::Tmt16,
+        Tmt::Tmt18,
+        Tmt::Tmt35,
+        Tmt::IodoTmt6,
+        Tmt::Itraq4,
+        Tmt::Itraq8,
+        Tmt::Sclip6,
+        Tmt::Ibt16,
+        Tmt::DiLeu12,
+        Tmt::DiLeu1,
+        Tmt::DeAla13,
+        Tmt::Trp2,
+        Tmt::Custom,
+    ];
 
-    /// Name used in the Sage JSON, `None` for no TMT quantification
+    /// Name used in the Sage JSON, `None` for no TMT quantification (and for
+    /// custom masses, written as `{"User": [...]}`)
     pub fn key(self) -> Option<&'static str> {
         match self {
-            Tmt::None => None,
+            Tmt::None | Tmt::Custom => None,
+            Tmt::Tmt0 => Some("Tmt0"),
+            Tmt::Tmt2 => Some("Tmt2"),
             Tmt::Tmt6 => Some("Tmt6"),
             Tmt::Tmt10 => Some("Tmt10"),
             Tmt::Tmt11 => Some("Tmt11"),
             Tmt::Tmt16 => Some("Tmt16"),
             Tmt::Tmt18 => Some("Tmt18"),
+            Tmt::Tmt35 => Some("Tmt35"),
+            Tmt::IodoTmt6 => Some("IodoTmt6"),
+            Tmt::Itraq4 => Some("Itraq4"),
+            Tmt::Itraq8 => Some("Itraq8"),
+            Tmt::Sclip6 => Some("Sclip6"),
+            Tmt::Ibt16 => Some("Ibt16"),
+            Tmt::DiLeu12 => Some("DiLeu12"),
+            Tmt::DiLeu1 => Some("DiLeu1"),
+            Tmt::DeAla13 => Some("DeAla13"),
+            Tmt::Trp2 => Some("Trp2"),
         }
     }
 
+    /// sage-core's label type (custom: the given masses)
+    pub fn isobaric(self, custom: &[f64]) -> Option<sage_core::tmt::Isobaric> {
+        match self {
+            Tmt::None => None,
+            Tmt::Custom => Some(sage_core::tmt::Isobaric::User(custom.iter().map(|&m| m as f32).collect())),
+            other => serde_json::from_value(json!(other.key()?)).ok(),
+        }
+    }
+
+    /// FragPipe's name (`TMT-10`)
     pub fn label(self) -> &'static str {
-        self.key().unwrap_or("None")
+        match self {
+            Tmt::None => "None",
+            Tmt::Custom => "custom masses",
+            other => other.isobaric(&[]).map_or("?", |i| i.name()),
+        }
+    }
+
+    /// The channels' names
+    pub fn channels(self, custom: &[f64]) -> Vec<String> {
+        self.isobaric(custom).map(|i| i.channels()).unwrap_or_default()
+    }
+
+    /// Reporter masses are built in (else the settings give them)
+    pub fn has_masses(self) -> bool {
+        !matches!(self, Tmt::Custom) && self.isobaric(&[]).is_some_and(|i| i.has_masses())
     }
 }
 
@@ -1521,8 +1594,11 @@ pub struct Settings {
     /// Each run's own peaks, match-between-runs, proteins (`peak_detection: "features"`)
     pub ms1: Ms1Quant,
     pub tmt: Tmt,
-    pub tmt_level: u8,
+    /// Where the reporter ions are read: MS2, MS3 or ZOOM-HR
+    pub tmt_level: sage_core::tmt::QuantLevel,
     pub tmt_sn: bool,
+    /// TMT-Integrator's settings, the reporter tolerance and masses, the plexes' channels
+    pub iso: crate::isobaric::IsoSettings,
     pub silac: Silac,
     /// Label masses (K, R) of the medium (triplex) and heavy channels; 0: unlabelled
     pub silac_medium: (f64, f64),
@@ -1634,8 +1710,9 @@ impl Default for Settings {
             lfq_mobility_pct: 1.0,
             ms1: Ms1Quant::default(),
             tmt: Tmt::None,
-            tmt_level: 3,
+            tmt_level: sage_core::tmt::QuantLevel::Ms3,
             tmt_sn: false,
+            iso: Default::default(),
             silac: Silac::Off,
             silac_medium: (4.025107, 6.020129),
             silac_heavy: (8.014199, 10.008269),
@@ -2094,12 +2171,26 @@ impl Settings {
             }
         }
         quant.insert("lfq_settings".into(), Value::Object(lfq));
-        if let Some(tmt) = self.tmt.key() {
-            quant.insert("tmt".into(), json!(tmt));
-            quant.insert(
-                "tmt_settings".into(),
-                json!({ "level": self.tmt_level, "sn": self.tmt_sn }),
-            );
+        if self.tmt != Tmt::None {
+            match self.tmt.key() {
+                Some(tmt) => quant.insert("tmt".into(), json!(tmt)),
+                None => quant.insert("tmt".into(), json!({ "User": self.iso.reporter_mz })),
+            };
+            use sage_core::tmt::QuantLevel;
+            let level = if self.tmt_level == QuantLevel::Ms3 { 3 } else { 2 };
+            let mut tmt = Map::new();
+            tmt.insert("level".into(), json!(level));
+            if self.tmt_level == QuantLevel::ZoomHr {
+                tmt.insert("quant_level".into(), json!("ZoomHr"));
+            }
+            tmt.insert("sn".into(), json!(self.tmt_sn));
+            // custom masses are the label type itself
+            let mut iso = self.iso.clone();
+            if self.tmt == Tmt::Custom || self.tmt.has_masses() {
+                iso.reporter_mz.clear();
+            }
+            iso.write(&mut tmt);
+            quant.insert("tmt_settings".into(), Value::Object(tmt));
         }
 
         let mut top = self.extra.clone();
@@ -2247,14 +2338,24 @@ impl Settings {
 
         let (enzymes, custom_enzymes, nonspecific) = parse_enzymes(enzyme);
 
-        let tmt = quant
-            .and_then(|q| q.get("tmt"))
-            .and_then(Value::as_str)
-            .and_then(|t| Tmt::ALL.iter().find(|x| x.key() == Some(t)).copied())
-            .unwrap_or(Tmt::None);
+        let tmt_value = quant.and_then(|q| q.get("tmt"));
+        // custom reporter masses: `{"User": [...]}`
+        let user_masses: Option<Vec<f64>> =
+            tmt_value.and_then(|t| t.get("User")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect());
+        let tmt = match &user_masses {
+            Some(_) => Tmt::Custom,
+            None => tmt_value
+                .and_then(|t| serde_json::from_value::<sage_core::tmt::Isobaric>(t.clone()).ok())
+                .and_then(|i| Tmt::ALL.iter().find(|x| x.isobaric(&[]).as_ref() == Some(&i)).copied())
+                .unwrap_or(Tmt::None),
+        };
         let tmt_settings = quant
             .and_then(|q| q.get("tmt_settings"))
             .and_then(Value::as_object);
+        let mut iso = crate::isobaric::IsoSettings::read(tmt_settings);
+        if let Some(m) = user_masses {
+            iso.reporter_mz = m;
+        }
 
         Ok(Settings {
             fasta: str_or(dbv("fasta"), ""),
@@ -2353,12 +2454,16 @@ impl Settings {
             lfq_mobility_pct: f64_or(lv("mobility_pct_tolerance"), d.lfq_mobility_pct),
             ms1: Ms1Quant::read(lfq_settings, quant),
             tmt,
-            tmt_level: tmt_settings
-                .and_then(|t| t.get("level"))
-                .and_then(Value::as_u64)
-                .map(|x| x as u8)
-                .unwrap_or(d.tmt_level),
+            tmt_level: match (
+                tmt_settings.and_then(|t| t.get("quant_level")).and_then(|v| serde_json::from_value::<sage_core::tmt::QuantLevel>(v.clone()).ok()),
+                tmt_settings.and_then(|t| t.get("level")).and_then(Value::as_u64),
+            ) {
+                (Some(level), _) => level,
+                (None, Some(level)) => sage_core::tmt::QuantLevel::from_level(level as u8),
+                (None, None) => d.tmt_level,
+            },
             tmt_sn: bool_or(tmt_settings.and_then(|t| t.get("sn")), d.tmt_sn),
+            iso,
             silac: silac.0,
             silac_medium: silac.1,
             silac_heavy: silac.2,
@@ -2923,6 +3028,57 @@ mod test {
     /// Label-free quantification with each run's own peaks: nothing written
     /// at sage.exe's defaults, changes written as sage.exe reads them (the
     /// nested objects partially), the experiment design under `quant`
+    /// The isobaric settings: every label type's key is sage.exe's, custom
+    /// masses are `{"User": [...]}`, ZOOM-HR its quant level, and
+    /// TMT-Integrator's options read as sage.exe reads them
+    #[test]
+    fn isobaric_settings_round_trip() {
+        use sage_core::tmt::{Isobaric, QuantLevel};
+        // each label type as sage.exe names it
+        for t in Tmt::ALL.into_iter().filter(|t| !matches!(t, Tmt::None | Tmt::Custom)) {
+            let core: Isobaric = serde_json::from_value(json!(t.key().unwrap())).unwrap();
+            assert_eq!(Some(core.clone()), t.isobaric(&[]), "{t:?}");
+            assert_eq!(t.label(), core.name());
+        }
+        let mut s = Settings::default();
+        s.tmt = Tmt::Tmt35;
+        s.tmt_level = QuantLevel::ZoomHr;
+        s.iso.reference = sage_core::tmt_integrator::Reference::Sample;
+        s.iso.ref_tag = "pool".into();
+        s.iso.min_resolution = 45000.0;
+        s.iso.group_by = crate::isobaric::GroupBy::Protein;
+        s.iso.normalization = crate::isobaric::NormChoice::All;
+        let v = s.to_json(&[]);
+        assert_eq!(v["quant"]["tmt"], json!("Tmt35"));
+        let t = &v["quant"]["tmt_settings"];
+        assert_eq!((t["level"].clone(), t["quant_level"].clone()), (json!(2), json!("ZoomHr")));
+        assert_eq!((t["reference"].clone(), t["normalization"].clone(), t["group_by"].clone()), (json!("sample"), json!("all"), json!("protein")));
+        assert!(t.get("min_probability").is_none(), "defaults are not written");
+        let back = Settings::from_json(&v).unwrap();
+        assert_eq!((back.tmt, back.tmt_level), (Tmt::Tmt35, QuantLevel::ZoomHr));
+        assert_eq!(back.iso, s.iso);
+        // custom masses
+        let mut c = Settings::default();
+        c.tmt = Tmt::Custom;
+        c.iso.reporter_mz = vec![126.1, 127.1];
+        let v = c.to_json(&[]);
+        assert_eq!(v["quant"]["tmt"], json!({"User": [126.1, 127.1]}));
+        assert!(v["quant"]["tmt_settings"].get("reporter_mz").is_none());
+        let back = Settings::from_json(&v).unwrap();
+        assert_eq!((back.tmt, back.iso.reporter_mz.clone()), (Tmt::Custom, vec![126.1, 127.1]));
+        // a label type without built-in masses carries them in the settings
+        let mut d = Settings::default();
+        d.tmt = Tmt::DeAla13;
+        d.iso.reporter_mz = vec![100.0; 13];
+        let v = d.to_json(&[]);
+        assert_eq!(v["quant"]["tmt_settings"]["reporter_mz"].as_array().map(Vec::len), Some(13));
+        // XNova 2.6's files: level 2 or 3, no other key
+        let old = json!({"quant": {"tmt": "Tmt10", "tmt_settings": {"level": 2, "sn": true}}});
+        let back = Settings::from_json(&old).unwrap();
+        assert_eq!((back.tmt, back.tmt_level, back.tmt_sn), (Tmt::Tmt10, QuantLevel::Ms2, true));
+        assert_eq!(back.iso, crate::isobaric::IsoSettings::default());
+    }
+
     #[test]
     fn ms1_quant_settings() {
         let defaults = Settings::default().to_json(&[]);
@@ -3714,7 +3870,7 @@ P1	3	S	UNIMOD:21
         quant.crosslink.enabled = true;
         quant.lfq = true;
         quant.tmt = Tmt::Tmt6;
-        quant.tmt_level = 2;
+        quant.tmt_level = sage_core::tmt::QuantLevel::Ms2;
         cases.push(("xl_quant", quant));
         let mut clixlink = Settings::default();
         clixlink.crosslink.enabled = true;

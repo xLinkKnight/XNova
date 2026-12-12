@@ -6,3 +6,4 @@ pub mod progress;
 pub mod runner;
 pub mod summary;
 pub mod telemetry;
+pub mod tmt_input;

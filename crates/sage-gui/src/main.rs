@@ -7,6 +7,8 @@ mod clock;
 mod display;
 #[cfg(test)]
 mod guide;
+mod isobaric;
+mod isobaric_ui;
 mod library;
 mod logview;
 mod progress;
@@ -800,14 +802,9 @@ impl SageGui {
                     .into(),
             );
         }
+        // reporter S/N: a .raw file read directly has its noise; a converted
+        // mzML needs noise arrays
         let tmt_sn = self.s.tmt != Tmt::None && self.s.tmt_sn;
-        if has_raw && !self.convert_raw && self.s.tmt != Tmt::None {
-            if tmt_sn {
-                errors.push(TMT_SN_RAW.into());
-            } else {
-                warnings.push(TMT_RAW.into());
-            }
-        }
         if convert && tmt_sn && !runner::is_thermorawfileparser(Path::new(&self.converter_exe)) {
             warnings.push(
                 "TMT signal-to-noise: Sage divides each reporter intensity by the mzML's noise array. \
@@ -1812,15 +1809,6 @@ impl SageGui {
                     },
                 );
             }
-            let raw_files = self.s.spectra.iter().any(|f| Settings::is_thermo_raw(f));
-            if raw_files && !self.convert_raw && self.s.tmt != Tmt::None {
-                let (color, text) = if self.s.tmt_sn {
-                    (theme::status_of(ui).bad, TMT_SN_RAW)
-                } else {
-                    (theme::status_of(ui).warn, TMT_RAW)
-                };
-                ui.label(RichText::new(format!("⚠ {text}")).color(color));
-            }
             row(
                 ui,
                 "Usage statistics",
@@ -2520,16 +2508,6 @@ const RAW_TIP: &str = "How Thermo .raw files are searched.\n\
     signal-to-noise, which divides reporter intensities by the noise arrays ThermoRawFileParser \
     writes; also a fallback for files the built-in reader cannot decode, or to match an existing \
     mzML pipeline.";
-
-/// TMT with Thermo .raw files read directly
-const TMT_RAW: &str = "TMT with Thermo .raw files read directly: reporter ions are quantified from the \
-    instrument's centroid intensities, as in a converted mzML. To quantify signal-to-noise, or to match \
-    a ThermoRawFileParser-based workflow, choose \"convert to mzML first\" under Files > Programs.";
-
-/// TMT signal-to-noise with Thermo .raw files read directly
-const TMT_SN_RAW: &str = "TMT signal-to-noise needs the noise arrays of a converted mzML, which Thermo .raw \
-    files read directly do not have: choose \"convert to mzML first\" with ThermoRawFileParser under \
-    Files > Programs (sage-gui asks it for its noise data), or turn S/N off (Quantification tab).";
 
 fn spectrum_kind(path: &str) -> (&'static str, &'static str) {
     let lower = path.to_ascii_lowercase();
@@ -3629,32 +3607,7 @@ fn quant_tab(ui: &mut Ui, s: &mut Settings) {
         }
     });
 
-    heading(ui, "Isobaric labels (TMT)");
-    grid(ui, "quant_tmt", |ui| {
-        row(ui, "TMT", "Isobaric labelling kit used. Reporter ions are integrated into tmt.tsv \
-            (crosslink searches: columns tmt_1 … of crosslinks.sage.tsv).\n\
-            Add the matching TMT modifications on the Modifications tab: Fixed on the peptide N-terminus (^). \
-            On K: Fixed for linear searches, but Variable for crosslink searches, since a crosslinked lysine \
-            carries no label and a fixed label would block every lysine link.",
-            |ui| {
-                ComboBox::from_id_salt("tmt")
-                    .selected_text(s.tmt.label())
-                    .show_ui(ui, |ui| {
-                        for t in Tmt::ALL {
-                            ui.selectable_value(&mut s.tmt, t, t.label());
-                        }
-                    })
-                    .response
-            });
-        if s.tmt != Tmt::None {
-            row(ui, "TMT MS level", "MS level of the reporter ions: 2 for MS2 methods, 3 for SPS-MS3 (default 3).",
-                |ui| num(ui, &mut s.tmt_level, 2..=3, 1.0));
-            row(ui, "Signal-to-noise", "Report reporter signal-to-noise instead of intensity. Needs mzML files with \
-                noise arrays: convert Thermo .raw files first with ThermoRawFileParser (Files > Programs > Thermo .raw \
-                files: convert to mzML first), as .raw files read directly have no noise data.",
-                |ui| ui.checkbox(&mut s.tmt_sn, "use S/N"));
-        }
-    });
+    isobaric_ui::isobaric_sections(ui, s);
 }
 
 /// The Quantification tab's label-free sections with each run's own peaks
@@ -5836,8 +5789,8 @@ mod screenshots {
     }
 
     /// Thermo .raw files are read directly by default; converting them first
-    /// is a choice under Files > Programs, and TMT with .raw files read
-    /// directly is warned about (an error for signal-to-noise)
+    /// is a choice under Files > Programs. TMT reporters, their S/N too, are
+    /// read from .raw files directly: no warning either way
     #[test]
     fn thermo_raw_read_directly_or_converted() {
         use egui_kittest::kittest::Queryable;
@@ -5858,28 +5811,21 @@ mod screenshots {
                 new.convert_raw = false;
                 new.s.spectra = vec![raw_path.clone()];
                 new.s.tmt = Tmt::Tmt10;
-                new.s.tmt_sn = false;
+                new.s.tmt_sn = true;
                 *app = Some(new);
                 return;
             };
             app.files_tab(ui);
         });
         harness.run_steps(4);
-        let warning = "TMT with Thermo .raw files read directly";
         assert!(harness.query_by_label("read directly (sage.exe)").is_some());
         assert!(harness.query_by_label("RAW converter").is_none(), "no converter needed to read .raw files");
-        assert!(harness.query_by_label_contains(warning).is_some(), "TMT with .raw read directly is pointed out");
-        // signal-to-noise cannot use .raw files read directly
-        state.borrow_mut().as_mut().unwrap().s.tmt_sn = true;
-        harness.run_steps(4);
-        assert!(harness.query_by_label_contains("TMT signal-to-noise needs the noise arrays").is_some());
-        // converting first: the converter is asked for, the warnings go
+        assert!(harness.query_by_label_contains("TMT signal-to-noise needs").is_none(), "S/N from .raw files read directly");
+        // converting first: the converter is asked for
         harness.get_by_label("convert to mzML first").click();
         harness.run_steps(4);
         assert!(state.borrow().as_ref().unwrap().convert_raw);
         assert!(harness.query_by_label("RAW converter").is_some());
-        assert!(harness.query_by_label_contains(warning).is_none());
-        assert!(harness.query_by_label_contains("TMT signal-to-noise needs the noise arrays").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

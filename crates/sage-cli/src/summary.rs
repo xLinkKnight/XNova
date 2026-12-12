@@ -464,6 +464,16 @@ fn quantification(list: &mut List, mut q: Map<String, Value>) {
     match take(&mut q, "tmt") {
         Some(Value::Null) | None => list.item("TMT", "off".into()),
         Some(tmt) => {
+            // the plexes' channel annotation in a word: results.json has it whole
+            let settings = settings.map(|mut s| {
+                if let Some(Value::Array(plexes)) = s.get("plexes").cloned() {
+                    if let Some(m) = s.as_object_mut() {
+                        let n = plexes.len();
+                        m.insert("plexes".into(), Value::String(format!("{n} annotated")));
+                    }
+                }
+                s
+            });
             let s = settings.map(|s| format!(" ({})", text(&s))).unwrap_or_default();
             list.item("TMT", format!("{}{s}", text(&tmt)));
         }

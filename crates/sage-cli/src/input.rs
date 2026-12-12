@@ -241,36 +241,7 @@ impl From<LfqOptions> for LfqSettings {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-pub struct TmtOptions {
-    pub level: Option<u8>,
-    pub sn: Option<bool>,
-}
-
-#[derive(Copy, Clone, Serialize, Debug)]
-pub struct TmtSettings {
-    pub level: u8,
-    pub sn: bool,
-}
-
-impl From<TmtOptions> for TmtSettings {
-    fn from(value: TmtOptions) -> Self {
-        let default = Self::default();
-        Self {
-            level: value.level.unwrap_or(default.level),
-            sn: value.sn.unwrap_or(default.sn),
-        }
-    }
-}
-
-impl Default for TmtSettings {
-    fn default() -> Self {
-        Self {
-            level: 3,
-            sn: false,
-        }
-    }
-}
+pub use crate::tmt_input::{TmtOptions, TmtSettings};
 
 #[derive(Serialize, Deserialize, Default, Debug)]
 pub struct QuantOptions {
@@ -618,23 +589,26 @@ impl Input {
             .map(|s| sage_cloudpath::to_url(s))
             .collect::<Result<Vec<_>, _>>()?;
 
-        // TMT signal-to-noise divides each intensity by the mzML's noise array;
-        // a Thermo .raw file read directly has none, so its S/N would be wrong
-        let tmt_sn = self.quant.as_ref().is_some_and(|q| {
-            q.tmt.is_some() && q.tmt_options.as_ref().and_then(|t| t.sn).unwrap_or(false)
-        });
-        if tmt_sn {
+        // TMT signal-to-noise: an mzML's noise arrays divide its intensities as
+        // they are read; a Thermo .raw file's noise comes with its centroids.
+        // Other files have none.
+        if let Some(q) = self.quant.as_ref().filter(|q| q.tmt.is_some()) {
             use sage_cloudpath::util::FileFormat;
-            if let Some(raw) = mzml_paths
-                .iter()
-                .find(|url| FileFormat::from(url.as_str()) == FileFormat::ThermoRaw)
-            {
-                anyhow::bail!(
-                    "TMT signal-to-noise (quant.tmt_settings.sn) needs the noise arrays of an mzML, which \
-                     a Thermo .raw file read directly does not have ({raw}). Convert the .raw files to \
-                     mzML with ThermoRawFileParser and its noise data (-N), or set sn to false to \
-                     quantify reporter intensities."
-                );
+            let sn = q.tmt_options.as_ref().and_then(|t| t.sn).unwrap_or(false);
+            if sn {
+                if let Some(other) = mzml_paths.iter().find(|url| {
+                    !matches!(FileFormat::from(url.as_str()), FileFormat::ThermoRaw | FileFormat::MzML)
+                }) {
+                    log::warn!(
+                        "TMT signal-to-noise (quant.tmt_settings.sn) needs noise data, which {other} does not have: \
+                         its reporters are intensities"
+                    );
+                }
+            }
+            // a label type without built-in reporter masses needs them given
+            let settings: TmtSettings = q.tmt_options.clone().unwrap_or_default().into();
+            if let Some(isobaric) = &q.tmt {
+                settings.reporters(isobaric)?;
             }
         }
 
