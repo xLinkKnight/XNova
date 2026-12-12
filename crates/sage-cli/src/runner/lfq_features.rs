@@ -78,7 +78,7 @@ impl Runner {
         let f = summary.faims.as_ref()?;
         let voltages: Vec<String> = f.voltages.iter().map(|v| v.to_string()).collect();
         Some(format!(
-            "- FAIMS: MS1 scans traced per compensation voltage ({} V); {} of {} identifications at their voltage with a peak; an ion's voltages summed in each run",
+            "- FAIMS: MS1 scans traced per compensation voltage ({} V), around each PSM (the most intense peak kept); {} of {} identifications at their voltage with a peak; an ion's voltages summed in each run",
             voltages.join(", "),
             f.peaks,
             f.identifications

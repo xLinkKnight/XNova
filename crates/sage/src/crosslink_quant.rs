@@ -124,7 +124,7 @@ pub fn quantify_features(
         })
         .collect();
     // one identification per species, charge and run (and FAIMS voltage),
-    // where its matches place it
+    // where its matches place it (on FAIMS runs at each of them)
     let mut places: HashMap<(usize, u8, usize, Option<i32>), (Option<f32>, Vec<(f32, f32)>)> = HashMap::new();
     let mut keys = Vec::new();
     for (s, csms) in species.iter().enumerate() {
@@ -141,10 +141,11 @@ pub fn quantify_features(
     }
     let ids: Vec<Identification> = keys
         .iter()
-        .map(|key| {
+        .flat_map(|key| {
             let (cv, at) = &places[key];
-            let (rt, mobility) = crate::ms1quant::median_place(at);
-            Identification { analyte: key.0, charge: key.1, file_id: key.2, rt, mobility, faims_cv: *cv }
+            crate::ms1quant::places(at, cv.is_some())
+                .into_iter()
+                .map(move |(rt, mobility)| Identification { analyte: key.0, charge: key.1, file_id: key.2, rt, mobility, faims_cv: *cv })
         })
         .collect();
     let mut engine = *lfq;

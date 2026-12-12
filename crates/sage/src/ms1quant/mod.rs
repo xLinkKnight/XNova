@@ -25,7 +25,8 @@
 //! ([`Ms1Source::faims_cv`]), its peak is looked for in that voltage's MS1
 //! scans, and match-between-runs transfers within a voltage. An ion seen at
 //! several voltages of a run gets their peaks summed there, as the fractions
-//! of a sample are.
+//! of a sample are. On FAIMS runs an identification is traced around each
+//! of its PSMs, the most intense peak kept ([`places`]).
 
 pub mod linear;
 pub mod mbr;
@@ -39,6 +40,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 pub use trace::{Ms1Source, ScanVoltages};
 use trace::{voltage_key, Detected, Query, ISOTOPES};
+
+/// PSMs closer in time than this (minutes) to a better one of their ion are
+/// not traced again ([`places`])
+const SAME_PLACE: f32 = 0.02;
 
 /// How MS1 peaks are found (`lfq_settings.peak_detection`)
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,7 +173,9 @@ pub struct Analyte {
 }
 
 /// An identification of an analyte at one charge (and FAIMS voltage) in one
-/// run: where its PSMs there place it ([`median_place`])
+/// run: where its PSMs there place it ([`places`]). Several of the same
+/// analyte, charge, run and voltage are places to trace it at, of which
+/// [`quantify`] keeps the most intense peak
 #[derive(Clone, Copy, Debug)]
 pub struct Identification {
     pub analyte: usize,
@@ -204,6 +211,29 @@ pub fn median_place(psms: &[(f32, f32)]) -> (f32, f32) {
     };
     let mobilities: Vec<f32> = psms.iter().map(|p| p.1).filter(|&m| m > 0.0).collect();
     (median(psms.iter().map(|p| p.0).collect()), median(mobilities))
+}
+
+/// Where an ion's PSMs in one run, as (minutes, 1/K0) best first, have it
+/// traced: at their medians ([`median_place`]), or on a FAIMS run (`faims`)
+/// at each PSM's time (one within [`SAME_PLACE`] of a better one's left out),
+/// [`quantify`] keeping the most intense peak. A median can fall off the
+/// ion's peak, as data-dependent acquisition picks an ion again on a long
+/// tail: on PRIDE PXD019926 (Fusion Lumos, FAIMS) a BSA peptide's three PSMs
+/// at 32.5, 33.1 and 34.3 min placed it at 33.1, 0.6 min past its apex and
+/// so outside the apex window, and a peak 800 times smaller was taken. The
+/// best-scoring PSM would not do either: it was the one at 34.3 min.
+pub fn places(psms: &[(f32, f32)], faims: bool) -> Vec<(f32, f32)> {
+    let (rt, mobility) = median_place(psms);
+    if !faims || psms.is_empty() {
+        return vec![(rt, mobility)];
+    }
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    for &(t, _) in psms {
+        if !out.iter().any(|o| (o.0 - t).abs() < SAME_PLACE) {
+            out.push((t, mobility));
+        }
+    }
+    out
 }
 
 /// Where a run's intensity of an ion comes from
@@ -286,7 +316,8 @@ pub fn quantify(
 ) -> Quantified {
 
     // ions, one per analyte, charge and FAIMS voltage (a single voltage,
-    // `None`, without FAIMS), and their identifications per run
+    // `None`, without FAIMS), and the places their identifications give them
+    // in each run
     let mut slot: HashMap<(usize, u8, Option<i32>), usize> = HashMap::new();
     let mut ions: Vec<Ion> = Vec::new();
     let mut voltages: Vec<Option<f32>> = Vec::new();
@@ -297,39 +328,17 @@ pub fn quantify(
             voltages.push(id.faims_cv);
             ions.len() - 1
         });
-        if id.file_id < n_files && !ions[i].identified[id.file_id] {
+        if id.file_id < n_files {
             ions[i].identified[id.file_id] = true;
             found.push((i, *id));
         }
     }
+    let at_voltages: usize = ions.iter().map(|ion| ion.identified.iter().filter(|&&x| x).count()).sum();
 
-    // each identification's own peak: the one around its MS2 scan
-    let queries: Vec<Query> = found
-        .iter()
-        .map(|&(_, id)| {
-            let analyte = &analytes[id.analyte];
-            let mobility = (source.has_mobility(id.file_id) && id.mobility > 0.0)
-                .then(|| (id.mobility - settings.mobility_tolerance, id.mobility + settings.mobility_tolerance));
-            Query {
-                file: id.file_id,
-                mass: analyte.mass,
-                charge: id.charge,
-                envelope: analyte.envelope,
-                apex_lo: id.rt - settings.rt_tolerance,
-                apex_hi: id.rt + settings.rt_tolerance,
-                margin: 1.0,
-                mobility,
-                anchor: Some(id.rt),
-                faims_cv: id.faims_cv,
-            }
-        })
-        .collect();
-    let peaks: Vec<(usize, usize, Detected)> = source
-        .detect(&queries, settings)
-        .into_iter()
-        .zip(&found)
-        .filter_map(|(d, &(ion, id))| d.map(|d| (ion, id.file_id, d)))
-        .collect();
+    // each identification's own peak: the one around its MS2 scan, the most
+    // intense of its places
+    let queries: Vec<Query> = found.iter().map(|&(_, id)| own_query(&analytes[id.analyte], &id, source, settings)).collect();
+    let peaks = strongest(source.detect(&queries, settings), &found);
 
     let area = match settings.intensity_mode {
         IntensityMode::Apex => false,
@@ -356,7 +365,7 @@ pub fn quantify(
         let mut all: Vec<f32> = (0..n_files).flat_map(|file| source.voltages(file)).collect();
         all.sort_by(f32::total_cmp);
         all.dedup_by(|a, b| trace::same_voltage(Some(*a), Some(*b)));
-        FaimsSummary { voltages: all, identifications: found.len(), peaks: ms2_peaks }
+        FaimsSummary { voltages: all, identifications: at_voltages, peaks: ms2_peaks }
     });
     let mut ions = merge_voltages(ions, &voltages, n_files);
 
@@ -374,6 +383,47 @@ pub fn quantify(
         faims,
     };
     Quantified { ions, summary }
+}
+
+/// Where to look for an identification's own peak: around its time, at its
+/// voltage, within its 1/K0 window on runs with ion mobility
+fn own_query(analyte: &Analyte, id: &Identification, source: &Ms1Source, settings: &LfqSettings) -> Query {
+    let mobility = (source.has_mobility(id.file_id) && id.mobility > 0.0)
+        .then(|| (id.mobility - settings.mobility_tolerance, id.mobility + settings.mobility_tolerance));
+    Query {
+        file: id.file_id,
+        mass: analyte.mass,
+        charge: id.charge,
+        envelope: analyte.envelope,
+        apex_lo: id.rt - settings.rt_tolerance,
+        apex_hi: id.rt + settings.rt_tolerance,
+        margin: 1.0,
+        mobility,
+        anchor: Some(id.rt),
+        faims_cv: id.faims_cv,
+    }
+}
+
+/// The peaks found for `found` (ion, identification), one per ion and run:
+/// the highest apex of its places, in the order the pairs first have one
+fn strongest(detected: Vec<Option<Detected>>, found: &[(usize, Identification)]) -> Vec<(usize, usize, Detected)> {
+    let mut out: Vec<(usize, usize, Detected)> = Vec::new();
+    let mut at: HashMap<(usize, usize), usize> = HashMap::new();
+    for (d, &(ion, id)) in detected.into_iter().zip(found) {
+        let Some(d) = d else { continue };
+        match at.get(&(ion, id.file_id)) {
+            Some(&k) => {
+                if d.apex > out[k].2.apex {
+                    out[k].2 = d;
+                }
+            }
+            None => {
+                at.insert((ion, id.file_id), out.len());
+                out.push((ion, id.file_id, d));
+            }
+        }
+    }
+    out
 }
 
 /// An analyte's ions at one charge and several FAIMS voltages merged into
@@ -518,6 +568,58 @@ mod tests {
         let q = quantify(&analytes, &[id(-60.0)], &source, 1, &alignments, &s);
         let f = q.ions[0].runs[0].as_ref().unwrap();
         assert!((f.intensity / (2.0 * unit) - 1.0).abs() < 0.05, "{} vs {}", f.intensity, 2.0 * unit);
+    }
+
+    /// A FAIMS identification whose PSMs lie at the ion's apex (4.0 min) and
+    /// far down its tail (4.9 to 5.0 min, where a small bump of the same m/z
+    /// elutes): at their median (4.905) the bump would be taken; traced at
+    /// each PSM, the apex's peak is the most intense and kept. Without FAIMS
+    /// the place is the median, as before
+    #[test]
+    fn a_faims_identification_keeps_the_most_intense_peak_of_its_psms() {
+        let psms = [(4.9, 0.0), (4.0, 0.0), (4.91, 0.0), (5.0, 0.0)];
+        let median = places(&psms, false);
+        assert!(median.len() == 1 && (median[0].0 - 4.905).abs() < 1e-4, "{median:?}");
+        assert_eq!(places(&psms, true), vec![(4.9, 0.0), (4.0, 0.0), (5.0, 0.0)]);
+        assert_eq!(places(&[(10.0, 1.27), (10.2, 1.04), (10.1, 1.05)], true), vec![(10.0, 1.05), (10.2, 1.05), (10.1, 1.05)]);
+
+        let spectra: Vec<_> = (0..1000)
+            .map(|k| {
+                let rt = k as f32 * 0.01;
+                let gauss = |apex: f32, height: f32| height * (-(rt - apex).powi(2) / (2.0 * 0.05f32.powi(2))).exp();
+                let total = gauss(4.0, 1e6) + gauss(4.95, 2e4);
+                let mut peaks = vec![(250.0 + k as f32 * 0.001, 1000.0)];
+                if total > 1.0 {
+                    for (i, &e) in ENVELOPE.iter().enumerate() {
+                        peaks.push(((1500.0 + i as f32 * NEUTRON) / 2.0 + PROTON, total * e));
+                    }
+                }
+                let mut s = ms1(0, rt, &peaks);
+                s.faims_cv = Some(-40.0);
+                s
+            })
+            .collect();
+        let analytes = [Analyte { mass: 1500.0, envelope: ENVELOPE, peptide_group: 0, protein_group: 0 }];
+        let mut s = settings();
+        s.normalize = false;
+        s.intensity_mode = IntensityMode::Area;
+        let source = Ms1Source::new(&spectra, 1);
+        let alignments = [Alignment::identity(0, 10.0)];
+        let unit = 1.85e6 * 0.05 * (2.0 * std::f64::consts::PI).sqrt();
+        let id = |rt: f32| Identification { analyte: 0, charge: 2, file_id: 0, rt, mobility: 0.0, faims_cv: Some(-40.0) };
+
+        let ids: Vec<Identification> = places(&psms, true).into_iter().map(|(rt, _)| id(rt)).collect();
+        let q = quantify(&analytes, &ids, &source, 1, &alignments, &s);
+        let f = q.ions[0].runs[0].as_ref().unwrap();
+        assert!((f.peak.apex_rt - 4.0).abs() < 0.015 && (f.intensity / unit - 1.0).abs() < 0.05, "{f:?}");
+        // one identification, with a peak, though traced at three places
+        assert_eq!((q.summary.identifications, q.summary.ms2_peaks), (1, 1));
+        let faims = q.summary.faims.as_ref().unwrap();
+        assert_eq!((faims.identifications, faims.peaks), (1, 1));
+
+        let q = quantify(&analytes, &[id(median[0].0)], &source, 1, &alignments, &s);
+        let f = q.ions[0].runs[0].as_ref().unwrap();
+        assert!((f.peak.apex_rt - 4.95).abs() < 0.02 && f.intensity < unit / 10.0, "{f:?}");
     }
 
     #[test]

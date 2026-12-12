@@ -23,10 +23,11 @@ pub struct LinearInputs {
 }
 
 /// Target rank-1 PSMs at the cutoff (PSM and peptide q-value): each
-/// peptide's per charge and run, one identification ([`super::median_place`]),
-/// and with FAIMS one per voltage, each PSM's from `faims_cv(run, scan id,
-/// time)` ([`super::Ms1Source::faims_cv`]); its isotope envelope from its
-/// residues and modifications (`formulas`)
+/// peptide's per charge and run, one identification at their medians, and
+/// with FAIMS one per voltage, each PSM's from `faims_cv(run, scan id, time)`
+/// ([`super::Ms1Source::faims_cv`]), placed at each of its PSMs
+/// ([`super::places`]); its isotope envelope from its residues and
+/// modifications (`formulas`)
 pub fn inputs(
     db: &IndexedDatabase,
     features: &[Feature],
@@ -75,8 +76,9 @@ pub fn inputs(
     }
     for key in order {
         let (cv, psms) = &places[&key];
-        let (rt, mobility) = super::median_place(psms);
-        out.identifications.push(Identification { analyte: key.0, charge: key.1, file_id: key.2, rt, mobility, faims_cv: *cv });
+        for (rt, mobility) in super::places(psms, cv.is_some()) {
+            out.identifications.push(Identification { analyte: key.0, charge: key.1, file_id: key.2, rt, mobility, faims_cv: *cv });
+        }
     }
     out
 }
