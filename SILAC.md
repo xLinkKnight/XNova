@@ -103,10 +103,22 @@ first three isotopes at every precursor charge, around the aligned retention
 time of its best identification, in every run. The traces are smoothed and
 time-warped as in LFQ (a run's channels, which co-elute, by one warp), and all
 channels and runs are integrated over **one shared peak**, so the ratios compare
-like with like. With `requantify` (default) a species identified in one channel
-only is quantified in the others too; without it, a channel keeps its intensity
-only in the runs that identified it. Runs are aligned on species identified in
-several runs.
+like with like. A run's most intense channel keeps its area; each other channel
+takes that area times its ratio to it, the median of the ratios of their
+matching isotope peaks in each scan of the peak (weighted by intensity, as
+MaxQuant takes a SILAC ratio), which interference on one isotope or one scan
+moves much less than a sum. A channel is quantified in a run only where its own
+peak is one (at least `min_scans` MS1 scans with its monoisotopic peak,
+`min_isotopes` isotopes and an isotope envelope at the min spectral angle) and
+where its trace follows the most intense channel's (Pearson correlation at least
+`min_channel_correlation`, default 0; -1 turns it off): labels co-elute, so a
+trace that does not follow is another ion or noise. With `requantify` (default) a
+species identified in one channel only is quantified in the others too; without
+it, a channel keeps its intensity only in the runs that identified it. Runs are
+aligned on species identified in several runs. FAIMS runs are traced at the
+compensation voltages each species was identified at (its MS2 scans' own), as
+label-free quantification traces them: a FAIMS run's other voltages pass other
+ions.
 
 Tables (needs MS1 spectra in the files):
 
@@ -147,13 +159,13 @@ for unequal mixing.
 * **Checked on PRIDE PXD022659** (Pino et al., J Proteome Res 2021): HeLa
   Lys8/Arg10, heavy and light lysates mixed at 70, 50, 30, 10, 1 and 0.1% heavy,
   one DDA run each (Q Exactive HF-X). The label tables' peptide medians of log2
-  H/L came out at +1.20, -0.15, -1.46 and -3.50 from 70 to 10% heavy (designed
-  +1.22, 0, -1.22, -3.17; FragPipe on the same series +1.19, -0.17, -1.58, -3.66),
-  for about 15,000 peptides from 70 to 30% heavy, as FragPipe's. Like FragPipe's,
-  ratios below 10-fold are not measured with re-quantify on (a re-quantified
-  heavy channel at 1% heavy is mostly another ion at its m/z); with re-quantify
-  off, half as many peptides, a little closer, and 1% heavy at -7.36 (188
-  peptides; designed -6.63). Details: [the quantification guide](docs/quantification.md#labeling-silac-dimethyl-and-other-ms1-labels).
+  H/L came out at +1.18, -0.14, -1.42, -3.44 and -6.84 from 70 to 1% heavy
+  (designed +1.22, 0, -1.22, -3.17, -6.63; FragPipe on the same series +1.19,
+  -0.17, -1.58, -3.66, -3.96), for about 14,500 peptides from 70 to 30% heavy
+  (FragPipe about 15,500), within 0.46 to 0.54 of the design (root mean square;
+  FragPipe about 0.5). With re-quantify off, half as many peptides, within 0.35
+  to 0.42, and 1% heavy at -7.32 (180 peptides). Details: [the quantification
+  guide](docs/quantification.md#labeling-silac-dimethyl-and-other-ms1-labels).
 * Tested on synthetic data: label states and masses (residues, N- and C-terminal
   labels), the label notation, labelled lysines linking and same-channel pairing
   (cpu and reflect backends), a 1 : 2 light : heavy MS1 trace read as a ratio of
@@ -170,12 +182,18 @@ for unequal mixing.
   isotopes off (their b ions are the same in both states). Expect such heavy
   calls in light-only data and check heavy identifications against their MS1
   ratio.
+* FAIMS: tested on synthetic data (two voltages, another ion at the heavy m/z
+  at the other voltage: the ratio read as at its own voltage) and on PRIDE
+  PXD019926 (unlabelled DSSO crosslinks, Orbitrap Fusion Lumos, three voltages
+  per run) searched as a duplex: all 256 crosslinked species traced at their
+  voltages, light intensities closer between replicates (mean absolute log2
+  deviation 0.88 and 0.82, against 0.96 and 0.85 over all voltages), and a heavy
+  value (noise) for 37 to 45 species instead of 124 to 141. No FAIMS SILAC data
+  with known ratios was found.
 * Not tested: dimethyl and C-terminal (18O) labels on real data, labelled
   crosslinks (no public SILAC crosslink data was used), timsTOF SILAC data, and
   FragPipe-Analyst or other readers of the label tables.
 * Arginine-to-proline conversion and incomplete labelling are not modelled.
-* FAIMS runs are traced over all their MS1 scans together (the log warns), not
-  one compensation voltage at a time as label-free quantification does.
 
 # Isotope-labelled proteins (¹⁵N, ¹³C)
 

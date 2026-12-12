@@ -16,7 +16,12 @@
 //! [`quantify`] traces each identified species (a peptide, a peptide ion at
 //! one charge, or a crosslinked species) in MS1 in every channel at once, with
 //! the isotope grids, smoothing and time warping of LFQ, and integrates all
-//! channels over one shared peak, so their ratios compare like with like.
+//! channels over one shared peak, so their ratios compare like with like. A
+//! run's most intense channel keeps its area; each other channel takes it times
+//! the median ratio of their matching isotope peaks across the peak's scans,
+//! and is left out of a run where its trace does not follow the most intense
+//! channel's (`min_channel_correlation`). FAIMS runs are traced at the
+//! compensation voltages each species was identified at.
 //! Species identified in one channel are quantified in the others too
 //! (IonQuant's re-quantify); [`keep_identified`] undoes that for the channels
 //! without an identification of their own. With details, each channel's
@@ -33,10 +38,11 @@
 //! The peptide C-terminus (`"$"`, IonQuant's `c`, e.g. 18O labelling) works
 //! the same way.
 
-use crate::lfq::{Grid, LfqSettings, Peak, GRID_SIZE, N_ISOTOPES, RT_TOL};
+use crate::lfq::{Grid, LfqSettings, Peak, Traces, GRID_SIZE, N_ISOTOPES, RT_TOL};
 use crate::mass::{Tolerance, NEUTRON, VALID_AA};
 use crate::ml::retention_alignment::Alignment;
 use crate::modification::{ModId, ModName, ModificationError, ModificationSpecificity, Modifications};
+use crate::ms1quant::trace::voltage_key;
 use crate::peptide::Peptide;
 use crate::spectrum::ProcessedSpectrum;
 use dashmap::DashMap;
@@ -723,6 +729,10 @@ pub struct Identified {
     /// Trace this precursor charge only (a peptide ion); `None`: every
     /// charge of the search, summed
     pub charge: Option<u8>,
+    /// The FAIMS compensation voltage of its MS2 scan (`None` without FAIMS).
+    /// A FAIMS run's voltages each pass other ions, so a species is traced in
+    /// the MS1 scans of its identifications' voltages only
+    pub faims_cv: Option<f32>,
 }
 
 /// What one channel of a species shows in one run, over the shared peak
@@ -785,6 +795,76 @@ pub fn pair_index(a: usize, b: usize, n: usize) -> usize {
 
 /// Runs need at least this many shared species for a retention-time fit
 const MIN_ALIGNMENT_POINTS: usize = 3;
+
+/// Weighted median of `(value, weight)` points
+fn weighted_median(points: &mut Vec<(f64, f64)>) -> Option<f64> {
+    points.retain(|p| p.0.is_finite() && p.1 > 0.0);
+    if points.is_empty() {
+        return None;
+    }
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total: f64 = points.iter().map(|p| p.1).sum();
+    let mut acc = 0.0;
+    for p in points.iter() {
+        acc += p.1;
+        if acc >= total / 2.0 {
+            return Some(p.0);
+        }
+    }
+    points.last().map(|p| p.0)
+}
+
+/// Each (run, channel) row's intensity over the integrated window (rows come
+/// in groups of `n_ch` per run). A run's most intense channel keeps its area
+/// (the envelope-weighted sum of its isotopes, as label-free); each other
+/// channel takes that area times its ratio to it, the median of the ratios of
+/// their isotope peaks (those of at least a fifth of the envelope's largest)
+/// in each time bin of the peak, weighted by sqrt(a b), as MaxQuant takes a
+/// SILAC ratio from the ratios of matching isotope peaks. Interference adds to
+/// some isotopes and some scans; it moves this median much less than the sum.
+/// On PRIDE PXD022659 (SILAC dilutions, 70 to 10% heavy) it took the peptide
+/// ratios' mean absolute deviation from 0.36-0.69 to 0.35-0.68 and put the
+/// 30% and 10% heavy medians 0.04-0.09 closer to the design.
+fn robust_areas(grid: &Grid, traces: &Traces, n_ch: usize) -> Option<Vec<f64>> {
+    let (left, right) = traces.window?;
+    let rows = traces.dot_product.rows;
+    let cols = traces.dot_product.cols as isize;
+    let e = grid.distribution;
+    let top = e.iter().copied().fold(0.0f32, f32::max);
+    let isotopes: Vec<usize> = (0..N_ISOTOPES).filter(|&k| e[k] > 0.0 && e[k] >= top / 5.0).collect();
+    let warps = traces.warps();
+    let value = |row: usize, k: usize, i: usize| -> f64 {
+        let j = i as isize + warps.get(row).copied().unwrap_or(0);
+        match j >= 0 && j < cols {
+            true => grid.matrix[(row * N_ISOTOPES + k, j as usize)],
+            false => 0.0,
+        }
+    };
+    let mut out: Vec<f64> = (0..rows).map(|row| traces.dot_product.row_slice(row)[left..=right].iter().sum()).collect();
+    for run in 0..rows / n_ch.max(1) {
+        let Some(best) = (0..n_ch).max_by(|&a, &b| out[run * n_ch + a].total_cmp(&out[run * n_ch + b])) else { continue };
+        let reference = run * n_ch + best;
+        if out[reference] <= 0.0 {
+            continue;
+        }
+        for c in (0..n_ch).filter(|&c| c != best) {
+            let row = run * n_ch + c;
+            let mut points = Vec::new();
+            for &k in &isotopes {
+                for i in left..=right {
+                    let (a, b) = (value(reference, k, i), value(row, k, i));
+                    if a > 0.0 && b > 0.0 {
+                        points.push(((b / a).ln(), (a * b).sqrt()));
+                    }
+                }
+            }
+            if let Some(r) = weighted_median(&mut points) {
+                out[row] = out[reference] * r.exp();
+            }
+        }
+    }
+    Some(out)
+}
 
 fn aligned(a: &Alignment, rt: f32) -> f32 {
     a.transform(rt)
@@ -876,8 +956,12 @@ struct Seen {
 /// Quantify every identified species in all channels. Each species is traced
 /// at every precursor charge (or its own, [`Identified::charge`]) and the
 /// first isotopes of each channel's mass, around the (aligned) retention time
-/// of its best identification, in every run; all channels and runs are
-/// integrated over one peak. With `details`, each channel's scans, isotopes,
+/// of its best identification, in every run (FAIMS runs: at the voltages it
+/// was identified at); all channels and runs are integrated over one peak, the
+/// weaker channels by their robust ratio to a run's most intense one
+/// ([`robust_areas`]), and a weaker channel whose trace correlates less than
+/// `min_channel_correlation` with the most intense one's is left out of that
+/// run. With `details`, each channel's scans, isotopes,
 /// apex, envelope divergence and the channels' correlations are measured too
 /// (a second pass over the MS1 spectra), and a channel keeps its intensity in
 /// a run only where its own peak passes [`ChannelPeak::passes`].
@@ -905,6 +989,27 @@ pub fn quantify(
         species[slot].push(i);
     }
     let alignments = align(ids, &species, ms1, n_files, lfq.alignment);
+    // FAIMS: each species at the voltages it was identified at (in any run;
+    // none known: every MS1 scan, as without FAIMS)
+    let voltages: Vec<HashSet<i32>> = species
+        .iter()
+        .map(|members| members.iter().filter_map(|&i| voltage_key(ids[i].faims_cv)).collect())
+        .collect();
+    let traced_by_voltage = voltages.iter().filter(|v| !v.is_empty()).count();
+    if traced_by_voltage > 0 {
+        let mut all: Vec<i32> = voltages.iter().flatten().copied().collect::<HashSet<_>>().into_iter().collect();
+        all.sort_unstable();
+        let shown: Vec<String> = all.iter().map(|&v| format!("{}", v as f32 / 100.0)).collect();
+        log::info!(
+            "SILAC: FAIMS: {traced_by_voltage} of {} species traced at the compensation voltages they were identified at ({} V)",
+            species.len(),
+            shown.join(", ")
+        );
+    }
+    let at_voltage = |s: usize, cv: Option<i32>| match cv {
+        Some(v) => voltages[s].is_empty() || voltages[s].contains(&v),
+        None => true,
+    };
 
     let ppm = Tolerance::Ppm(-lfq.ppm_tolerance, lfq.ppm_tolerance);
     let mut ranges = Vec::new();
@@ -944,10 +1049,11 @@ pub fn quantify(
     ms1.par_iter().for_each(|spectrum| {
         let Some(a) = alignments.get(spectrum.file_id) else { return };
         let rt = aligned(a, spectrum.scan_start_time);
+        let cv = voltage_key(spectrum.faims_cv);
         for (k, (&mass, &intensity)) in spectrum.masses.iter().zip(spectrum.intensities.iter()).enumerate() {
             let mobility = spectrum.mobilities.get(k).copied();
             for r in hits(&ranges, max_width, mass, mobility) {
-                if (rt - r.rt).abs() > RT_TOL {
+                if (rt - r.rt).abs() > RT_TOL || !at_voltage(r.species, cv) {
                     continue;
                 }
                 let reference = &ids[species[r.species][0]];
@@ -969,12 +1075,32 @@ pub fn quantify(
     });
 
     let n_pairs = n_ch * n_ch.saturating_sub(1) / 2;
+    let min_correlation = (lfq.min_channel_correlation > -1.0).then_some(lfq.min_channel_correlation as f64);
     let mut found: Vec<(usize, SilacQuant)> = grids
         .into_par_iter()
         .filter_map(|(s, mut grid)| {
             let mut traces = grid.summarize_traces();
             // a run's channels co-elute: one time warp for all of them
             let (peak, flat) = traces.integrate_grouped(lfq, n_ch)?;
+            let mut flat = robust_areas(&grid, &traces, n_ch).unwrap_or(flat);
+            // co-eluting channels rise and fall together: a weaker channel
+            // whose trace does not follow the run's strongest one is another
+            // ion (or noise), and is not quantified in that run
+            // (`min_channel_correlation`)
+            if let (Some(m), Some((left, right))) = (min_correlation, traces.window) {
+                for run in 0..n_files {
+                    let row = |c: usize| run * n_ch + c;
+                    let Some(best) = (0..n_ch).max_by(|&a, &b| flat[row(a)].total_cmp(&flat[row(b)])) else { continue };
+                    let weaker: Vec<usize> = (0..n_ch).filter(|&c| c != best && flat[row(c)] > 0.0).collect();
+                    for c in weaker {
+                        let x = &traces.dot_product.row_slice(row(c))[left..=right];
+                        let y = &traces.dot_product.row_slice(row(best))[left..=right];
+                        if !crate::ms1quant::trace::pearson(x, y).is_some_and(|r| r >= m) {
+                            flat[row(c)] = 0.0;
+                        }
+                    }
+                }
+            }
             let areas = flat.chunks(n_ch).map(|c| c.to_vec()).collect();
             let mut correlations = Vec::new();
             if let (true, Some((left, right))) = (details, traces.window) {
@@ -1005,10 +1131,14 @@ pub fn quantify(
         ms1.par_iter().for_each(|spectrum| {
             let Some(a) = alignments.get(spectrum.file_id) else { return };
             let rt = aligned(a, spectrum.scan_start_time);
+            let cv = voltage_key(spectrum.faims_cv);
             let mut here: Vec<(usize, usize, usize, f32)> = Vec::new();
             for (k, (&mass, &intensity)) in spectrum.masses.iter().zip(spectrum.intensities.iter()).enumerate() {
                 let mobility = spectrum.mobilities.get(k).copied();
                 for r in hits(&ranges, max_width, mass, mobility) {
+                    if !at_voltage(r.species, cv) {
+                        continue;
+                    }
                     let Some(&f) = at.get(&r.species) else { continue };
                     let slot = spectrum.file_id * n_ch + r.channel;
                     let Some(bounds) = found[f].1.peak.files.get(slot) else { continue };
@@ -1326,6 +1456,7 @@ mod test {
             masses: vec![light_mass, heavy_mass],
             envelope: [1.0, 0.7, 0.3],
             charge: None,
+            faims_cv: None,
         };
         let lfq = LfqSettings { spectral_angle: 0.5, ..Default::default() };
         let found = quantify(std::slice::from_ref(&id), &lfq, &ms1, 1, (charge, charge), false);
@@ -1395,6 +1526,73 @@ mod test {
         // a charge that was not traced finds nothing
         let other = Identified { charge: Some(3), ..ion };
         assert!(quantify(&[other], &lfq, &ms1, 1, (1, 4), true).is_empty());
+    }
+
+    /// FAIMS: a species is traced in the MS1 scans of its own voltage. Here
+    /// the run alternates -40 V and -60 V; light and heavy (1:2) pass at
+    /// -40 V, and at -60 V another ion sits at the heavy m/z
+    #[test]
+    fn faims_species_are_traced_at_their_voltage() {
+        let light_mass = 1500.0f32;
+        let heavy_mass = light_mass + 8.014199;
+        let charge = 2u8;
+        let mut ms1: Vec<ProcessedSpectrum> = Vec::new();
+        for scan in 0..240 {
+            let rt = 47.0 + scan as f32 * 0.025;
+            let cv = if scan % 2 == 0 { -40.0f32 } else { -60.0 };
+            let profile = (-((rt - 50.0) / 0.12).powi(2)).exp();
+            let present: &[(f32, f32)] = match scan % 2 {
+                0 => &[(light_mass, 1000.0), (heavy_mass, 2000.0)],
+                _ => &[(heavy_mass, 20000.0)],
+            };
+            let mut pairs: Vec<(f32, f32)> = Vec::new();
+            for &(mass, scale) in present {
+                for (iso, abundance) in [1.0f32, 0.7, 0.3].iter().enumerate() {
+                    pairs.push(((mass + iso as f32 * NEUTRON) / charge as f32, scale * abundance * profile + 1.0));
+                }
+            }
+            pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            ms1.push(ProcessedSpectrum {
+                level: 1,
+                id: scan.to_string(),
+                file_id: 0,
+                scan_start_time: rt,
+                ion_injection_time: 0.0,
+                precursors: Vec::new(),
+                masses: pairs.iter().map(|p| p.0).collect(),
+                intensities: pairs.iter().map(|p| p.1).collect(),
+                charges: vec![1; pairs.len()],
+                mobilities: Vec::new(),
+                total_ion_current: 0.0,
+                markers: 0,
+                faims_cv: Some(cv),
+            });
+        }
+        // the run's end (the grid spans 1% of the run)
+        ms1.push(ProcessedSpectrum { scan_start_time: 100.0, masses: vec![], intensities: vec![], charges: vec![], ..ms1[0].clone() });
+        let ion = Identified {
+            key: "PEPTIDEK/2".into(),
+            channel: 0,
+            file_id: 0,
+            rt: 50.0,
+            ims: 0.0,
+            score: 30.0,
+            masses: vec![light_mass, heavy_mass],
+            envelope: [1.0, 0.7, 0.3],
+            charge: Some(charge),
+            faims_cv: Some(-40.0),
+        };
+        let lfq = LfqSettings { spectral_angle: 0.5, ..Default::default() };
+        let found = quantify(std::slice::from_ref(&ion), &lfq, &ms1, 1, (1, 4), true);
+        assert_eq!(found.len(), 1);
+        let a = &found[0].areas[0];
+        let r = ratio(a[1], a[0]).unwrap();
+        assert!((r - 2.0).abs() < 0.15, "heavy / light at -40 V: {r} ({a:?})");
+        // traced over both voltages (no voltage known), the other ion counts
+        let blind = Identified { faims_cv: None, ..ion };
+        let found = quantify(&[blind], &lfq, &ms1, 1, (1, 4), true);
+        let a = &found[0].areas[0];
+        assert!(ratio(a[1], a[0]).unwrap() > 5.0, "{a:?}");
     }
 
     /// IonQuant's label notation: residues, n, c and *, masses; read and written

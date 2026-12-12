@@ -10,8 +10,9 @@
 //!   divergence of its isotope envelope and best PSM probability (1 - PEP);
 //!   the log2 ratios ML, HL, HM and the Pearson correlations LM, LH, MH of
 //!   the channels' traces;
-//! - `peptide_label_quant.tsv`: per modified peptide, log2 ratios of each
-//!   channel's highest ion intensity, best correlations and probabilities;
+//! - `peptide_label_quant.tsv`: per modified peptide, the log2 ratios of its
+//!   ions' summed intensities, over the ions that have both channels of the
+//!   ratio; best correlations and probabilities;
 //! - `protein_label_quant.tsv`: per protein group, the number of ion ratios
 //!   and their median, the ions' peptides picked by Peptide-protein
 //!   uniqueness (unique+razor, unique or all, as the label-free tables).
@@ -49,6 +50,8 @@ pub(super) struct LinearPsm {
     pub proteins: String,
     /// Its protein groups (`/` within a group)
     pub groups: Vec<String>,
+    /// Its MS2 scan's FAIMS compensation voltage (`None` without FAIMS)
+    pub faims_cv: Option<f32>,
 }
 
 /// What the tables are made from
@@ -321,8 +324,19 @@ pub(super) fn tables(ctx: &Context, sample: usize) -> anyhow::Result<Tables> {
     let mut peptide_ratios: Vec<Vec<Option<f64>>> = peptides
         .values()
         .map(|members| {
-            let top: Vec<f64> = (0..n_ch).map(|c| members.iter().map(|&i| ions[i].intensity[c]).fold(0.0, f64::max)).collect();
-            ratio_pairs.iter().map(|&(i, j)| (top[i] > 0.0 && top[j] > 0.0).then(|| (top[i] / top[j]).log2())).collect()
+            // both channels from the same ions: an ion missing one of them
+            // would pair one charge state's light with another's heavy
+            ratio_pairs
+                .iter()
+                .map(|&(i, j)| {
+                    let (a, b) = members
+                        .iter()
+                        .map(|&m| (ions[m].intensity[i], ions[m].intensity[j]))
+                        .filter(|&(a, b)| a > 0.0 && b > 0.0)
+                        .fold((0.0, 0.0), |(x, y), (a, b)| (x + a, y + b));
+                    (a > 0.0 && b > 0.0).then(|| (a / b).log2())
+                })
+                .collect()
         })
         .collect();
     centre(&mut peptide_ratios);
@@ -442,6 +456,7 @@ mod test {
             probability,
             proteins: groups.join(";"),
             groups: groups.iter().map(|g| g.to_string()).collect(),
+            faims_cv: None,
         };
         let both = ["sp|P1|ONE_HUMAN", "sp|P2|TWO_HUMAN"];
         let psms = vec![

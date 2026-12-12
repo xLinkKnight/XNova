@@ -22,10 +22,14 @@
 //! FragPipe's label tables (`fragpipe_tables`, on by default; [`super::label_tables`]).
 //!
 //! Identifications pass at the LFQ `peptide_q_value` (spectrum and peptide
-//! q-values; crosslinks: crosslink q-value), rank 1, targets only. All
-//! channels of a species are integrated over one MS1 peak
-//! ([`sage_core::silac::quantify`]); with `requantify` off, only the channels
-//! a run identified itself keep their intensity there
+//! q-values; crosslinks: crosslink q-value), rank 1, targets only, each with
+//! its MS2 scan's FAIMS voltage. All channels of a species are integrated over
+//! one MS1 peak ([`sage_core::silac::quantify`]), the weaker ones by their
+//! robust ratio to a run's most intense one, and a channel keeps its intensity
+//! in a run only where its own peak is one (min scans, min isotopes, min
+//! spectral angle; as in the label tables) and its trace follows the most
+//! intense channel's (`min_channel_correlation`); with `requantify` off, only
+//! the channels a run identified itself keep their intensity there
 //! ([`sage_core::silac::keep_identified`]).
 
 use super::crosslink_export::ExportContext;
@@ -83,9 +87,13 @@ pub(super) fn species_channel(db: &IndexedDatabase, peptides: &[PeptideIx]) -> S
     }
 }
 
+/// The FAIMS compensation voltage of an identification: its run, MS2 scan id
+/// and retention time (`None` without FAIMS)
+type VoltageOf<'a> = &'a dyn Fn(usize, &str, f32) -> Option<f32>;
+
 /// Linear PSMs to quantify: targets of rank 1 at the q-value cutoff with a
 /// labelled site
-fn linear_psms(db: &IndexedDatabase, labels: &Labels, features: &[Feature], q: f32) -> Vec<LinearPsm> {
+fn linear_psms(db: &IndexedDatabase, labels: &Labels, features: &[Feature], q: f32, voltage: VoltageOf) -> Vec<LinearPsm> {
     let mut psms = Vec::new();
     for f in features.iter().filter(|f| f.label == 1 && f.rank == 1 && f.spectrum_q <= q && f.peptide_q <= q) {
         let peptide = &db[f.peptide_idx];
@@ -112,6 +120,7 @@ fn linear_psms(db: &IndexedDatabase, labels: &Labels, features: &[Feature], q: f
             probability: 1.0 - 10f32.powf(f.posterior_error),
             proteins: peptide.proteins(&db.decoy_tag, db.generate_decoys),
             groups,
+            faims_cv: voltage(f.file_id, &f.spec_id, f.rt),
         });
     }
     psms
@@ -134,6 +143,7 @@ fn identified(labels: &Labels, psms: &[LinearPsm], by_ion: bool) -> Vec<Identifi
             masses: masses(labels, std::slice::from_ref(&p.light), 0.0),
             envelope: envelope(std::iter::once(&p.light.sequence[..]), (0, 0)),
             charge: by_ion.then_some(p.charge),
+            faims_cv: p.faims_cv,
         })
         .collect()
 }
@@ -177,6 +187,7 @@ fn crosslink_ids(
     matches: &[CrosslinkMatch],
     settings: &CrosslinkSettings,
     q: f32,
+    voltage: VoltageOf,
 ) -> (Vec<Identified>, Vec<Named>, Vec<usize>, usize) {
     let (linker_c, linker_s) = settings.linker_composition();
     let mut ids = Vec::new();
@@ -218,6 +229,7 @@ fn crosslink_ids(
             masses: masses(labels, &lights, settings.linker_mass() * links as f32),
             envelope: envelope(lights.iter().map(|p| &p.sequence[..]), (linker_c * links, linker_s * links)),
             charge: None,
+            faims_cv: voltage(m.file_id, &m.spec_id, m.rt),
         });
         named.push(Named { kind, name, proteins });
         csms.push(index);
@@ -533,13 +545,18 @@ impl Runner {
     ) -> anyhow::Result<Vec<Url>> {
         let Some(labels) = self.database.silac.clone() else { return Ok(Vec::new()) };
         let lfq = &self.parameters.quant.lfq_settings;
-        let psms = linear_psms(&self.database, &labels, features, lfq.peptide_q_value);
+        let voltages = self.recorded_voltages();
+        let source = sage_core::ms1quant::Ms1Source::new(ms1, filenames.len()).with_scan_voltages(&voltages);
+        let psms = linear_psms(&self.database, &labels, features, lfq.peptide_q_value, &|f, s, rt| source.faims_cv(f, s, rt));
+        drop(source);
+        drop(voltages);
         let ids = identified(&labels, &psms, false);
         if ms1.is_empty() {
             log::warn!("SILAC: no MS1 spectra, so no ratios");
         }
-        Self::warn_faims(ms1, "SILAC quantification");
-        let mut quants = silac::quantify(&ids, lfq, ms1, filenames.len(), self.parameters.precursor_charge, false);
+        // each channel's own peak must be one (min scans, min isotopes, min
+        // spectral angle), as in the label tables
+        let mut quants = silac::quantify(&ids, lfq, ms1, filenames.len(), self.parameters.precursor_charge, true);
         if !lfq.requantify {
             silac::keep_identified(&mut quants, &ids);
         }
@@ -651,9 +668,14 @@ impl Runner {
     ) -> anyhow::Result<Vec<Url>> {
         let Some(labels) = self.database.silac.clone() else { return Ok(Vec::new()) };
         let lfq = &self.parameters.quant.lfq_settings;
-        let (ids, named, csms, mixed) = crosslink_ids(&self.database, &labels, matches, settings, lfq.peptide_q_value);
-        Self::warn_faims(ms1, "SILAC quantification of the crosslinks");
-        let mut quants = silac::quantify(&ids, lfq, ms1, filenames.len(), self.parameters.precursor_charge, false);
+        let voltages = self.recorded_voltages();
+        let source = sage_core::ms1quant::Ms1Source::new(ms1, filenames.len()).with_scan_voltages(&voltages);
+        let (ids, named, csms, mixed) = crosslink_ids(&self.database, &labels, matches, settings, lfq.peptide_q_value, &|f, s, rt| {
+            source.faims_cv(f, s, rt)
+        });
+        drop(source);
+        drop(voltages);
+        let mut quants = silac::quantify(&ids, lfq, ms1, filenames.len(), self.parameters.precursor_charge, true);
         if !lfq.requantify {
             silac::keep_identified(&mut quants, &ids);
         }
@@ -705,6 +727,7 @@ mod test {
             masses: vec![1000.0, 1008.0],
             envelope: [1.0, 0.5, 0.2],
             charge: None,
+            faims_cv: None,
         }];
         let named = vec![Named { kind: "linear", name: "PEPTIDEK".into(), proteins: "sp|P1|A".into() }];
         let quants = vec![quant(vec![vec![100.0, 300.0], vec![0.0, 50.0]])];

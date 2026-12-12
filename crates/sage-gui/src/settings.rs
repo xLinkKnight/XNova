@@ -1146,6 +1146,9 @@ pub struct Ms1Quant {
     pub timstof_ppm: f64,
     /// Labeling: quantify the channels without an identification of their own
     pub requantify: bool,
+    /// Labeling: the trace correlation a weaker channel needs with a run's
+    /// most intense one (-1: no check)
+    pub min_channel_correlation: f64,
     /// (file name, experiment, replicate) of the runs given one
     pub experiments: Vec<(String, String, Option<u32>)>,
 }
@@ -1185,6 +1188,7 @@ impl Default for Ms1Quant {
             timstof_ms1: d.timstof_ms1,
             timstof_ppm: d.timstof_ppm_tolerance as f64,
             requantify: d.requantify,
+            min_channel_correlation: d.min_channel_correlation as f64,
             experiments: Vec::new(),
         }
     }
@@ -1227,6 +1231,7 @@ impl Ms1Quant {
         put("timstof_ms1", json!(self.timstof_ms1), json!(d.timstof_ms1));
         put("timstof_ppm_tolerance", f32_json(self.timstof_ppm), f32_json(d.timstof_ppm));
         put("requantify", json!(self.requantify), json!(d.requantify));
+        put("min_channel_correlation", f32_json(self.min_channel_correlation), f32_json(d.min_channel_correlation));
         let mut mbr = Map::new();
         for (key, value, default) in [
             ("enabled", json!(self.mbr), json!(d.mbr)),
@@ -1330,6 +1335,7 @@ impl Ms1Quant {
             timstof_ms1: lv("timstof_ms1").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(d.timstof_ms1),
             timstof_ppm: f64_or(lv("timstof_ppm_tolerance"), d.timstof_ppm),
             requantify: bool_or(lv("requantify"), d.requantify),
+            min_channel_correlation: f64_or(lv("min_channel_correlation"), d.min_channel_correlation).clamp(-1.0, 1.0),
             experiments,
         }
     }
@@ -1854,6 +1860,7 @@ const LFQ_KEYS: &[&str] = &[
     "timstof_ms1",
     "timstof_ppm_tolerance",
     "requantify",
+    "min_channel_correlation",
 ];
 
 /// The search modifications' Unimod formulas, in IonQuant's notation
@@ -3446,6 +3453,12 @@ mod test {
         let v = s.to_json(&[]);
         assert_eq!(v["quant"]["lfq_settings"]["requantify"], json!(false));
         assert!(!Settings::from_json(&v).unwrap().ms1.requantify);
+        // the channel correlation check: written only when not 0
+        assert!(v["quant"]["lfq_settings"].get("min_channel_correlation").is_none());
+        s.ms1.min_channel_correlation = 0.5;
+        let v = s.to_json(&[]);
+        assert_eq!(v["quant"]["lfq_settings"]["min_channel_correlation"], json!(0.5));
+        assert_eq!(Settings::from_json(&v).unwrap().ms1.min_channel_correlation, 0.5);
     }
 
     /// Position, motif and neutral losses are written as Sage reads them, and

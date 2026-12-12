@@ -185,6 +185,10 @@ pub struct LfqOptions {
     /// Labeling: quantify the channels without an identification of their
     /// own too (IonQuant's `--requantify`, default true)
     pub requantify: Option<bool>,
+    /// Labeling: the Pearson correlation a weaker channel's MS1 trace needs
+    /// with a run's most intense channel's to be quantified there (default 0;
+    /// -1 turns the check off)
+    pub min_channel_correlation: Option<f32>,
 }
 
 impl From<LfqOptions> for LfqSettings {
@@ -221,6 +225,10 @@ impl From<LfqOptions> for LfqSettings {
             timstof_ms1: value.timstof_ms1.unwrap_or(default.timstof_ms1),
             timstof_ppm_tolerance: value.timstof_ppm_tolerance.unwrap_or(default.timstof_ppm_tolerance).abs(),
             requantify: value.requantify.unwrap_or(default.requantify),
+            min_channel_correlation: value
+                .min_channel_correlation
+                .unwrap_or(default.min_channel_correlation)
+                .clamp(-1.0, 1.0),
         };
         if settings.ppm_tolerance > 20.0 {
             log::warn!("lfq_settings.ppm_tolerance is higher than expected");

@@ -110,6 +110,13 @@ pub struct LfqSettings {
     /// identified in a run are quantified there
     #[serde(default = "default_true")]
     pub requantify: bool,
+    /// Labeling: a channel other than a run's most intense one is quantified
+    /// there only when its MS1 trace over the shared peak correlates (Pearson)
+    /// at least this well with the most intense channel's. Co-eluting labels
+    /// rise and fall together, so a trace that does not follow is another ion
+    /// or noise. 0 by default; -1 turns the check off
+    #[serde(default)]
+    pub min_channel_correlation: f32,
 }
 
 fn default_long_form() -> bool {
@@ -172,6 +179,7 @@ impl Default for LfqSettings {
             timstof_ms1: Default::default(),
             timstof_ppm_tolerance: default_timstof_ppm(),
             requantify: true,
+            min_channel_correlation: 0.0,
         }
     }
 }
@@ -514,6 +522,11 @@ impl Traces {
         Self::apply_time_warps(&mut self.spectral_angle, &time_warps);
         Self::apply_time_warps(&mut self.dot_product, &time_warps);
         self.warps = time_warps;
+    }
+
+    /// Each row's time warp (bins): warped bin `i` holds the row's bin `i + warp`
+    pub fn warps(&self) -> &[isize] {
+        &self.warps
     }
 
     /// This run's view of the peak integrated over `left..=right` (warped

@@ -3848,15 +3848,24 @@ fn labeling_section(ui: &mut Ui, s: &mut Settings) {
             peak. Off: a channel is quantified only in the runs where it was identified itself, so a ratio needs both \
             channels identified.",
             |ui| ui.checkbox(&mut s.ms1.requantify, "quantify the channels without an identification of their own"));
-        row(ui, "Min scans", "FragPipe's label tables: a channel keeps its intensity in a run only where its own \
-            peak has at least this many MS1 scans with its monoisotopic peak, and at least Min isotopes isotopes, and \
-            its isotope envelope reaches the Min spectral angle (MS1 peak tracing, below); otherwise it counts as \
-            missing (IonQuant's feature criteria). On a SILAC dilution series (PRIDE PXD022659) they cut the 1:1 \
+        row(ui, "Min channel correlation", "A channel other than a run's most intense one is quantified there \
+            only when its MS1 trace over the shared peak follows the most intense channel's: their Pearson \
+            correlation is at least this (-1 to 1). Labels co-elute, so a trace that does not follow is another \
+            ion, or noise. Default 0; -1 turns the check off. On a SILAC dilution series (PRIDE PXD022659, \
+            re-quantify on) the check kept 95% of the peptides from 70 to 30% heavy and took their ratios from \
+            within 0.57-0.67 to within 0.50-0.58 of the design (root mean square), and it measured the 1% heavy \
+            mix at log2 -6.8 (designed -6.6), where re-quantified heavy channels of other ions otherwise gave -4.7. \
+            Higher values keep fewer peptides with ratios a little closer (0.5: 86% of them, within 0.48 to 0.55).",
+            |ui| theme::number(ui, &mut s.ms1.min_channel_correlation, -1.0..=1.0, 0.05, |d| d.max_decimals(2)));
+        row(ui, "Min scans", "Labeling (FragPipe's label tables and XNova's own): a channel keeps its intensity \
+            in a run only where its own peak has at least this many MS1 scans with its monoisotopic peak, and at \
+            least Min isotopes isotopes, and its isotope envelope reaches the Min spectral angle (MS1 peak tracing, \
+            below); otherwise it counts as missing (IonQuant's feature criteria). On a SILAC dilution series (PRIDE PXD022659) they cut the 1:1 \
             peptide ratios off by more than 2-fold from 12.5% to 7.3%. Default 3; the same setting as Min scans of \
             label-free quantification.",
             |ui| num(ui, &mut s.ms1.min_scans, 1..=100, 1.0));
-        row(ui, "Min isotopes", "FragPipe's label tables: the isotope peaks (of the first three) a channel's peak \
-            needs in a run. Default 2; the same setting as Min isotopes of label-free quantification.",
+        row(ui, "Min isotopes", "Labeling: the isotope peaks (of the first three) a channel's peak needs in a \
+            run. Default 2; the same setting as Min isotopes of label-free quantification.",
             |ui| num(ui, &mut s.ms1.min_isotopes, 1..=3, 1.0));
         if s.crosslink.enabled {
             row(ui, "Mixed crosslinks", "Off (default): a crosslink joins peptides of one channel, since they come \

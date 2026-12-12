@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Min channel correlation** (`lfq_settings.min_channel_correlation`, sage-gui: Quantification tab, Labeling): a SILAC or dimethyl channel other than a run's most intense one is quantified there only when its MS1 trace over the shared peak follows the most intense channel's, with a Pearson correlation of at least this (default 0; -1 turns the check off). Labels co-elute, so a trace that does not follow is another ion or noise.
+
+### Changed
+- **SILAC and dimethyl ratios are measured robustly.** A run's most intense channel keeps its area; each other channel takes that area times its ratio to it, the median of the ratios of their matching isotope peaks in each scan of the peak, weighted by intensity (as MaxQuant takes a SILAC ratio), where it was each channel's own area over the peak. Interference on one isotope or in a few scans moves the median much less than the sum. With the channel correlation check, on PRIDE PXD022659 (HeLa Lys8/Arg10, heavy and light mixed at known shares, one DDA run each; re-quantify on): peptide ratios within 0.46 to 0.54 of the design (root mean square) from 70 to 30% heavy, where they were within 0.61 to 0.73 (FragPipe on the same series: about 0.5), for 5% fewer peptides (14,505 to 14,576); mean absolute deviation 0.26 to 0.30 (0.31 to 0.37); proteins (`protein_label_quant.tsv`) within 0.41 to 0.43 (0.51 to 0.57); at 10% heavy within 0.86 (1.24; FragPipe about 1.1); the 1% heavy mix measured at log2 -6.84 (designed -6.63), where re-quantified heavy channels of other ions gave -4.92 (FragPipe -3.96). With re-quantify off, peptides within 0.35 to 0.42 (0.56 to 0.64), mean absolute deviation 0.20 to 0.22.
+- **XNova's own SILAC tables** (`silac.sage.tsv`, `silac_proteins.sage.tsv`, `crosslinks.silac.tsv`) apply the per-channel criteria of the label tables (min scans, min isotopes, min spectral angle): on PXD022659 `silac_proteins.sage.tsv` lies within 0.60 to 0.71 of the design from 70 to 30% heavy, where it was within 1.9 to 2.0, for 3,103 to 3,248 proteins (4,336 to 4,348).
+- `peptide_label_quant.tsv` takes each ratio from the summed intensities of the peptide's ions that have both channels, where it took each channel's highest ion intensity (which could pair one charge state's light with another's heavy).
+
+### Fixed
+- **FAIMS runs: SILAC and dimethyl quantification traces each species at the compensation voltages it was identified at** (its MS2 scans' own), as label-free quantification does, where it read the MS1 scans of all voltages together: a FAIMS run's other voltages pass other ions. On PRIDE PXD019926 (unlabelled DSSO crosslinks, Orbitrap Fusion Lumos, three voltages per run, searched as a duplex) all 256 crosslinked species were traced at their voltages; light intensities came closer between replicates (mean absolute log2 deviation 0.88 and 0.82, against 0.96 and 0.85), and the absent heavy channel got a value (noise) for 37 to 45 species instead of 124 to 141. No public FAIMS SILAC data with known ratios was found to check ratios on.
+
 ## [v2.6.5] - 2026-12-12
 
 ### Added
