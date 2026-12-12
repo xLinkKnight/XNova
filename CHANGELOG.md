@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - sage-gui no longer warns about TMT with Thermo .raw files read directly, or asks to convert them for signal-to-noise.
 
+### Fixed
+- **FAIMS runs: the MS1 precursor finder of crosslink searches merges each MS2 scan's MS1 scan with the next one at the same compensation voltage** (`crosslink.precursors: "ms1"`, the default). It took the next MS1 scan of the file, on a FAIMS run another voltage's, which passes other ions. On PRIDE PXD019926 (Schnirch et al. 2020; Orbitrap Fusion Lumos; eight proteins prepared one by one, then their digests mixed; per crosslinker four 60-min runs at three voltages each), crosslink-spectrum matches at 1% FDR went from 1,419 to 1,464 with DSSO and from 499 to 507 with DSS, those explained by a precursor the finder added from 164 to 215 and from 44 to 54; unique residue pairs at 1% from 191 to 193 (DSSO) and from 108 to 102 (DSS: six pairs of one CSM each moved from q 0.008 to 0.012-0.025); neither build reported a link between two different proteins other than hemoglobin's alpha and beta chains. On PRIDE PXD054559 (Orbitrap Exploris 480, FAIMS at -40, -60 and -80 V; a TMT sample, 12 runs, 390,652 MS2 scans), each precursor the finder adds was checked against the ions the linear search identified at 1% FDR in the same run (same charge, mass within 10 ppm, a PSM within 0.5 min): 141,297 precursors for 117,568 spectra instead of 177,859 for 139,849; 6,266 of them are ions identified by MS2 scans at the spectrum's voltage (3,892 before) and 1,274 ions identified only at other voltages (8,670 before). Linear searches never ran the finder: PXD054559's TMT-35 search gives the same 97,123 PSMs, 69,347 peptides and 8,594 proteins at 1% and the same ratios. Runs without FAIMS are unchanged (PXD005486, PXD014415 and the DSSO example run).
+
 ## [v2.6.0] - 2026-12-11
 
 ### Changed

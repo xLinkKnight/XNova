@@ -105,7 +105,10 @@ struct RawSpectrumAccumulator {
 
 /// `precursors` `ms1`: each MS2 spectrum's precursors found in its MS1
 /// scans, after the instrument's: the MS1 scan its precursor names (else the
-/// last one before it in its file) merged with the next MS1 scan of its file.
+/// last one before it in its file) merged with the next MS1 scan of its file
+/// at that scan's FAIMS compensation voltage. A FAIMS method cycles its MS1
+/// scans through the voltages, each passing other ions, so the next MS1 scan
+/// of the file is another voltage's; without FAIMS it is simply the next one.
 /// The spectra of the files in `skip` (Bruker `.d`) are left as they are.
 /// Returns (spectra given any, precursors added).
 fn add_ms1_precursors(
@@ -114,12 +117,17 @@ fn add_ms1_precursors(
     msn: &mut [RawSpectrum],
     skip: &HashSet<usize>,
 ) -> (usize, usize) {
+    use sage_core::ms1quant::trace::voltage_key;
     let by_id: HashMap<(usize, &str), usize> = ms1.iter().enumerate().map(|(i, s)| ((s.file_id, s.id.as_str()), i)).collect();
+    // each file's MS1 scans in time order, all of them and those of each
+    // voltage (one series, `None`, without FAIMS)
     let mut by_time: HashMap<usize, Vec<(f32, usize)>> = HashMap::new();
+    let mut by_voltage: HashMap<(usize, Option<i32>), Vec<(f32, usize)>> = HashMap::new();
     for (i, s) in ms1.iter().enumerate() {
         by_time.entry(s.file_id).or_default().push((s.scan_start_time, i));
+        by_voltage.entry((s.file_id, voltage_key(s.faims_cv))).or_default().push((s.scan_start_time, i));
     }
-    for scans in by_time.values_mut() {
+    for scans in by_time.values_mut().chain(by_voltage.values_mut()) {
         scans.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
     // the finder needs centroids in m/z order, as Thermo and mzML give them
@@ -131,11 +139,19 @@ fn add_ms1_precursors(
                 return (0, 0);
             };
             let named = precursor.spectrum_ref.as_deref().and_then(|id| by_id.get(&(s.file_id, id))).copied();
-            let in_file = by_time.get(&s.file_id);
-            let k = in_file.map_or(0, |scans| scans.partition_point(|x| x.0 <= s.scan_start_time));
-            let before = || in_file.and_then(|scans| k.checked_sub(1).map(|k| scans[k].1));
-            let next = in_file.and_then(|scans| scans.get(k)).map(|x| x.1);
-            let scans: Vec<&RawSpectrum> = [named.or_else(before), next]
+            let parent = named.or_else(|| {
+                let scans = by_time.get(&s.file_id)?;
+                let k = scans.partition_point(|x| x.0 <= s.scan_start_time);
+                k.checked_sub(1).map(|k| scans[k].1)
+            });
+            // the next MS1 scan at the parent's voltage (without a parent, the
+            // MS2 scan's own)
+            let cv = parent.map_or(s.faims_cv, |i| ms1[i].faims_cv);
+            let next = by_voltage
+                .get(&(s.file_id, voltage_key(cv)))
+                .and_then(|scans| scans.get(scans.partition_point(|x| x.0 <= s.scan_start_time)))
+                .map(|x| x.1);
+            let scans: Vec<&RawSpectrum> = [parent, next]
                 .into_iter()
                 .flatten()
                 .filter(|&i| sorted[i])
@@ -2806,6 +2822,82 @@ mod precursor_list_test {
         assert_eq!(msn[n - 2].precursors[0].allowed_charges, Some((1 << 2) | (1 << 4)));
         assert_eq!(msn[n - 1].precursors[0].allowed_charges, None);
         assert_eq!(msn[0].precursors[0].allowed_charges, None, "a recorded charge is left as it is");
+    }
+
+    /// `precursors` `ms1` on a FAIMS run: the parent MS1 scan merged with the
+    /// next one at its compensation voltage, not the next of the file (another
+    /// voltage's, with other ions); without FAIMS the next of the file
+    #[test]
+    fn ms1_precursors_follow_the_faims_voltage() {
+        use sage_core::mass::PROTON;
+        use sage_core::precursor_finder::{averagine, PrecursorFinder, ISOTOPE_SPACING};
+        use sage_core::spectrum::Precursor;
+        // an MS1 scan with the averagine envelope of each (mass, charge, height)
+        let scan = |id: &str, time: f32, cv: f32, envelopes: &[(f32, u8, f32)]| {
+            let mut peaks: Vec<(f32, f32)> = Vec::new();
+            for &(mass, z, height) in envelopes {
+                for (k, rel) in averagine(mass, 14).into_iter().enumerate() {
+                    if rel >= 0.02 {
+                        peaks.push((mass / z as f32 + PROTON + k as f32 * ISOTOPE_SPACING / z as f32, rel * height));
+                    }
+                }
+            }
+            peaks.sort_by(|a, b| a.0.total_cmp(&b.0));
+            RawSpectrum {
+                ms_level: 1,
+                id: id.to_string(),
+                scan_start_time: time,
+                faims_cv: Some(cv),
+                mz: peaks.iter().map(|p| p.0).collect(),
+                intensity: peaks.iter().map(|p| p.1).collect(),
+                ..Default::default()
+            }
+        };
+        // the instrument's precursor, a 4+ ion; in its isolation window a 6+
+        // ion that only -60 V passes, and a 5+ one at -40 V rising after the
+        // parent scan
+        let a = (3600.4f32, 4u8, 1e6f32);
+        let mz_a = a.0 / a.1 as f32 + PROTON;
+        let other = ((mz_a + 0.43 - PROTON) * 6.0, 6u8, 8e5f32);
+        let rising = ((mz_a + 0.31 - PROTON) * 5.0, 5u8, 8e5f32);
+        let ms1 = vec![
+            scan("1", 1.00, -40.0, &[a]),
+            scan("2", 1.01, -60.0, &[other]),
+            scan("3", 1.02, -40.0, &[(a.0, a.1, 0.8e6), rising]),
+            scan("4", 1.03, -60.0, &[other]),
+        ];
+        let ms2 = |time: f32, cv: Option<f32>, parent: Option<&str>| RawSpectrum {
+            ms_level: 2,
+            scan_start_time: time,
+            faims_cv: cv,
+            precursors: vec![Precursor {
+                mz: mz_a,
+                charge: Some(a.1),
+                isolation_window: Some(Tolerance::Da(-0.7, 0.7)),
+                isolation_target: Some(mz_a + 0.2),
+                spectrum_ref: parent.map(str::to_string),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // an ion among the precursors the finder added
+        let found = |s: &RawSpectrum, ion: (f32, u8, f32)| {
+            s.precursors.iter().skip(1).any(|q| q.charge == Some(ion.1) && ((q.mz - PROTON) * ion.1 as f32 - ion.0).abs() < 0.02)
+        };
+        let finder = PrecursorFinder::default();
+        // at -40 V, its parent named or the last MS1 scan before it; at -60 V
+        // before any MS1 scan, no parent: the first MS1 scan at its own voltage
+        let mut msn = vec![ms2(1.005, Some(-40.0), Some("1")), ms2(1.005, Some(-40.0), None), ms2(0.99, Some(-60.0), None)];
+        assert_eq!(add_ms1_precursors(&finder, &ms1, &mut msn, &HashSet::new()).0, 3);
+        for s in &msn[..2] {
+            assert!(found(s, rising) && !found(s, other), "{:?}", s.precursors);
+        }
+        assert!(found(&msn[2], other) && !found(&msn[2], rising), "{:?}", msn[2].precursors);
+        // the same scans without FAIMS: the next MS1 scan of the file
+        let plain: Vec<RawSpectrum> = ms1.into_iter().map(|s| RawSpectrum { faims_cv: None, ..s }).collect();
+        let mut msn = vec![ms2(1.005, None, Some("1"))];
+        assert_eq!(add_ms1_precursors(&finder, &plain, &mut msn, &HashSet::new()).0, 1);
+        assert!(found(&msn[0], other) && !found(&msn[0], rising), "{:?}", msn[0].precursors);
     }
 
     #[test]

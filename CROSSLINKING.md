@@ -222,7 +222,9 @@ spectrum keeps its best match, and the `precursor` column of
 - **`ms1`** (the default): XNova's own finder.
   - For each MS2 scan it takes the MS1 peaks inside the isolation window, in
     the MS1 scan the instrument names and the next one, and follows isotope
-    envelopes there at charges 2 to 8.
+    envelopes there at charges 2 to 8. On FAIMS runs the next one is the next
+    MS1 scan at the same compensation voltage: the scans in between are the
+    other voltages', which pass other ions.
   - It fits each envelope to the averagine pattern of its mass to place its
     monoisotopic peak, and searches up to 3 of the strongest besides the
     instrument's own.
