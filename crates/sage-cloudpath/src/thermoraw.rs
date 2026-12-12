@@ -229,6 +229,8 @@ fn convert(record: SpectrumRecord, file_id: usize) -> RawSpectrum {
         mz: record.mz.into_iter().map(|mz| mz as f32).collect(),
         intensity: record.intensity,
         mobility: None,
+        // set only while the scan's FAIMS voltage was on
+        faims_cv: record.faims_cv.map(|cv| cv as f32),
     }
 }
 

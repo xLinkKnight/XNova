@@ -539,6 +539,7 @@ mod tests {
                     margin: 1.0,
                     mobility: Some((v[3] - 0.05, v[3] + 0.05)),
                     anchor: Some(v[2]),
+                    faims_cv: None,
                 }
             })
             .collect();
@@ -598,6 +599,7 @@ mod tests {
                     margin: 1.0,
                     mobility: Some((v[3] - 0.05, v[3] + 0.05)),
                     anchor: Some(v[2]),
+                    faims_cv: None,
                 }
             })
             .collect();
@@ -653,6 +655,7 @@ mod tests {
             margin: 1.0,
             mobility: Some((v[3] - 0.05, v[3] + 0.05)),
             anchor: Some(v[2]),
+            faims_cv: None,
         };
         let pos = run.between(v[2] - 0.02, v[2] + 0.02).start;
         let reader = run.reader().unwrap();
@@ -694,6 +697,7 @@ mod tests {
                     margin: 1.0,
                     mobility: Some((v[3] - 0.05, v[3] + 0.05)),
                     anchor: Some(v[2]),
+                    faims_cv: None,
                 }
             })
             .collect();

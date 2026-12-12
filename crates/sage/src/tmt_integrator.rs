@@ -423,8 +423,9 @@ fn reference_of(values: &[f64], reference: Reference, reference_value: Option<f6
 /// Which plexes take their reference intensities from MS1: half or more of
 /// their used PSMs have a precursor intensity. TMT-Integrator falls back on the
 /// reporters' when a plex has none at all; XNova also when most PSMs have
-/// none (FAIMS runs, whose MS1 traces XNova does not yet follow), since
-/// entries without would all sit at the smallest reference intensity.
+/// none (before XNova traced FAIMS runs per compensation voltage, only 20% of
+/// PXD054559's had one), since entries without would all sit at the smallest
+/// reference intensity.
 pub fn ms1_plexes(psms: &[QuantPsm], fates: &[Fate], plexes: &[Plex]) -> Vec<(bool, usize, usize)> {
     (0..plexes.len())
         .map(|k| {

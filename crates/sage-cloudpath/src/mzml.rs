@@ -196,6 +196,20 @@ const ISO_WINDOW_UPPER: &[u8] = b"MS:1000829";
 
 const INVERSE_ION_MOBILITY: &[u8] = b"MS:1002815";
 
+// FAIMS: the compensation voltage, at spectrum or scan level; else the `cv=`
+// of a Thermo filter string (`FTMS + p NSI cv=-45.00 Full ms [...]`)
+const FAIMS_CV: &[u8] = b"MS:1001581";
+const FILTER_STRING: &[u8] = b"MS:1000512";
+
+/// The FAIMS compensation voltage a Thermo filter string names
+fn filter_faims_cv(filter: &str) -> Option<f32> {
+    filter
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("cv="))
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|cv| cv.is_finite())
+}
+
 pub struct MzMLReader {
     ms_level: Option<u8>,
     // If set to Some(level) and noise intensities are present in the MzML file,
@@ -273,6 +287,9 @@ impl MzMLReader {
         let mut precursor = Precursor::default();
         let mut iso_window_lo: Option<f32> = None;
         let mut iso_window_hi: Option<f32> = None;
+        // the spectrum's FAIMS voltage from its filter string, kept if no
+        // cvParam gives it
+        let mut filter_cv: Option<f32> = None;
         let mut spectra = Vec::new();
 
         macro_rules! extract {
@@ -371,6 +388,8 @@ impl MzMLReader {
                                     spectrum.total_ion_current = value;
                                 }
                             }
+                            FAIMS_CV => spectrum.faims_cv = Some(extract_value!(ev)),
+                            FILTER_STRING => filter_cv = filter_faims_cv(&String::from_utf8_lossy(&extract!(ev, b"value"))),
                             _ => {}
                         }
                     }
@@ -432,6 +451,8 @@ impl MzMLReader {
                             INVERSE_ION_MOBILITY => {
                                 precursor.inverse_ion_mobility = Some(extract_value!(ev));
                             }
+                            FAIMS_CV => spectrum.faims_cv = Some(extract_value!(ev)),
+                            FILTER_STRING => filter_cv = filter_faims_cv(&String::from_utf8_lossy(&extract!(ev, b"value"))),
                             _ => {}
                         }
                     }
@@ -480,6 +501,10 @@ impl MzMLReader {
                         }
                         (Some(State::Scan), b"scan") => Some(State::Spectrum),
                         (_, b"spectrum") => {
+                            if spectrum.faims_cv.is_none() {
+                                spectrum.faims_cv = filter_cv;
+                            }
+                            filter_cv = None;
                             let allow = self
                                 .ms_level
                                 .as_ref()
@@ -626,6 +651,41 @@ mod test {
         assert!((s.scan_start_time - 25.066).abs() < 0.0001);
         assert_eq!(s.ion_injection_time, 0.0);
         assert_eq!(s.intensity.len(), s.mz.len());
+        Ok(())
+    }
+
+    /// The FAIMS voltage of a scan: its cvParam at scan or spectrum level,
+    /// else the `cv=` of its filter string; none without either
+    #[tokio::test]
+    async fn faims_compensation_voltages() -> Result<(), MzMLError> {
+        let spectrum = |id: &str, top: &str, scan: &str| {
+            format!(
+                r#"<spectrum id="{id}" index="0" defaultArrayLength="0">
+            <cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="1" />
+            <cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum" />{top}
+            <scanList count="1">
+                <scan>
+                    <cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="60" unitAccession="UO:0000010" unitName="second" unitCvRef="UO" />{scan}
+                </scan>
+            </scanList>
+        </spectrum>"#
+            )
+        };
+        let cv = |v: &str| format!(r#"<cvParam cvRef="MS" accession="MS:1001581" name="FAIMS compensation voltage" value="{v}" unitCvRef="UO" unitAccession="UO:0000218" unitName="volt"/>"#);
+        let filter = |f: &str| format!(r#"<cvParam cvRef="MS" accession="MS:1000512" name="filter string" value="{f}"/>"#);
+        let file = [
+            spectrum("scan=1", "", &(filter("FTMS + p NSI cv=-40.00 Full ms [350.0000-1400.0000]") + &cv("-45"))),
+            spectrum("scan=2", &cv("-60.0"), ""),
+            spectrum("scan=3", "", &filter("FTMS + p NSI cv=-80.00 Full ms [350.0000-1400.0000]")),
+            spectrum("scan=4", "", &filter("FTMS + p NSI Full ms [350.0000-1400.0000]")),
+        ]
+        .join("\n");
+        let spectra = MzMLReader::with_file_id(0).parse(file.as_bytes()).await?;
+        let cvs: Vec<(&str, Option<f32>)> = spectra.iter().map(|s| (s.id.as_str(), s.faims_cv)).collect();
+        assert_eq!(
+            cvs,
+            vec![("scan=1", Some(-45.0)), ("scan=2", Some(-60.0)), ("scan=3", Some(-80.0)), ("scan=4", None)]
+        );
         Ok(())
     }
 

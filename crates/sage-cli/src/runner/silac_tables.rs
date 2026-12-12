@@ -265,6 +265,7 @@ impl Runner {
         if ms1.is_empty() {
             log::warn!("SILAC: no MS1 spectra, so no ratios");
         }
+        Self::warn_faims(ms1, "SILAC quantification");
         let quants = silac::quantify(&ids, lfq, ms1, filenames.len(), self.parameters.precursor_charge);
         let path = self.make_path("silac.sage.tsv");
         sage_cloudpath::write_bytes_sync(&path, species_tsv(&quants, &ids, &named, &labels.names, filenames, false)?)?;
@@ -291,6 +292,7 @@ impl Runner {
         let Some(labels) = self.database.silac.clone() else { return Ok(None) };
         let lfq = &self.parameters.quant.lfq_settings;
         let (ids, named) = crosslink_ids(&self.database, &labels, matches, settings, lfq.peptide_q_value);
+        Self::warn_faims(ms1, "SILAC quantification of the crosslinks");
         let quants = silac::quantify(&ids, lfq, ms1, filenames.len(), self.parameters.precursor_charge);
         let path = self.make_path("crosslinks.silac.tsv");
         sage_cloudpath::write_bytes_sync(&path, species_tsv(&quants, &ids, &named, &labels.names, filenames, true)?)?;

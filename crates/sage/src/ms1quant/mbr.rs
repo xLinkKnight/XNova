@@ -8,7 +8,8 @@
 //! 2. Transfers: an ion the acceptor did not identify is looked for at the
 //!    time its best donor saw it, shifted by the median shift of the ions
 //!    both runs detect within `rt_tolerance` of it, in a window of twice
-//!    their spread (likewise in 1/K0).
+//!    their spread (likewise in 1/K0); with FAIMS, in the acceptor's MS1
+//!    scans at the ion's compensation voltage only.
 //! 3. Decoys: every transfer is also looked for at the same time and
 //!    mobility but at an m/z 11 x 1.0005 higher, stepping down by 1.0005 to
 //!    no less than 4 x 1.0005 until a peak is found.
@@ -89,10 +90,14 @@ struct Traced {
     decoy: Option<Detected>,
 }
 
+/// Match-between-runs for `ions`, each at its FAIMS voltage in `voltages`
+/// (`None` without FAIMS)
+#[allow(clippy::too_many_arguments)]
 pub fn transfer(
     source: &Ms1Source,
     analytes: &[Analyte],
     ions: &mut [Ion],
+    voltages: &[Option<f32>],
     n_files: usize,
     alignments: &[Alignment],
     settings: &LfqSettings,
@@ -213,6 +218,7 @@ pub fn transfer(
                     margin: 1.0,
                     mobility: c.mobility,
                     anchor: None,
+                    faims_cv: voltages[c.ion],
                 };
                 // an m/z shift of `step` x 1.0005, as a neutral mass
                 std::iter::once(q).chain(
@@ -763,9 +769,9 @@ mod tests {
             (0..n_ions).map(|i| Analyte { mass: mass(i), envelope: ENVELOPE, peptide_group: i as u32, protein_group: 0 }).collect();
         let mut ids = Vec::new();
         for i in 0..n_ions {
-            ids.push(Identification { analyte: i, charge: 2, file_id: 0, rt: apex(i), mobility: 0.0 });
+            ids.push(Identification { analyte: i, charge: 2, file_id: 0, rt: apex(i), mobility: 0.0, faims_cv: None });
             if i % 2 == 0 {
-                ids.push(Identification { analyte: i, charge: 2, file_id: 1, rt: apex(i) + 0.3, mobility: 0.0 });
+                ids.push(Identification { analyte: i, charge: 2, file_id: 1, rt: apex(i) + 0.3, mobility: 0.0, faims_cv: None });
             }
         }
         let alignments = [Alignment::identity(0, 10.0), Alignment::identity(1, 10.0)];
@@ -791,5 +797,74 @@ mod tests {
         assert!(transferred >= 44, "{transferred} transferred; {mbr:?}");
         // run 0 identified everything: nothing is transferred into it
         assert!(q.ions.iter().all(|ion| ion.runs[0].as_ref().is_none_or(|f| f.origin == Origin::Ms2)));
+    }
+
+    /// The runs of the test above on a FAIMS instrument: MS1 scans alternate
+    /// between -40 and -60 V, every ion passes at -40 V and is identified
+    /// there, but in run 1 every fifth odd ion passes at -60 V instead. The
+    /// odd ions are transferred into run 1 at -40 V; those at -60 V there
+    /// are not, though their m/z and time are right
+    #[test]
+    fn faims_transfers_stay_within_a_voltage() {
+        let n_ions = 120;
+        let mass = |i: usize| 800.0 + i as f32 * 7.31;
+        let apex = |i: usize| 0.5 + i as f32 * 0.075;
+        let elsewhere = |i: usize| i % 10 == 1;
+        let mut spectra = Vec::new();
+        for (file, shift) in [(0usize, 0.0f32), (1, 0.3)] {
+            for k in 0..1000 {
+                let rt = k as f32 * 0.01;
+                let cv = if k % 2 == 0 { -40.0 } else { -60.0 };
+                let mut peaks = vec![(250.0 + k as f32 * 0.001, 1000.0)];
+                for i in 0..n_ions {
+                    let g = (-(rt - apex(i) - shift).powi(2) / (2.0 * 0.05f32.powi(2))).exp();
+                    if g < 1e-3 {
+                        continue;
+                    }
+                    let mz = mass(i) / 2.0 + PROTON;
+                    let passes = if file == 1 && elsewhere(i) { -60.0 } else { -40.0 };
+                    if cv == passes {
+                        for (iso, &e) in ENVELOPE.iter().enumerate() {
+                            peaks.push((mz + iso as f32 * NEUTRON / 2.0, 1e6 * g * e));
+                        }
+                    }
+                    // the interference of the test above, at both voltages
+                    for (iso, &e) in [1.0f32, 0.15, 0.02].iter().enumerate() {
+                        peaks.push((mz + 7.0 * 1.0005 + iso as f32 * NEUTRON / 2.0, 3e5 * g * e));
+                    }
+                }
+                let mut s = ms1(file, rt, &peaks);
+                s.faims_cv = Some(cv);
+                spectra.push(s);
+            }
+        }
+        let analytes: Vec<Analyte> =
+            (0..n_ions).map(|i| Analyte { mass: mass(i), envelope: ENVELOPE, peptide_group: i as u32, protein_group: 0 }).collect();
+        let mut ids = Vec::new();
+        for i in 0..n_ions {
+            ids.push(Identification { analyte: i, charge: 2, file_id: 0, rt: apex(i), mobility: 0.0, faims_cv: Some(-40.0) });
+            if i % 2 == 0 {
+                ids.push(Identification { analyte: i, charge: 2, file_id: 1, rt: apex(i) + 0.3, mobility: 0.0, faims_cv: Some(-40.0) });
+            }
+        }
+        let alignments = [Alignment::identity(0, 10.0), Alignment::identity(1, 10.0)];
+        let settings = LfqSettings { ppm_tolerance: 10.0, normalize: false, ..Default::default() };
+        let q = quantify(&analytes, &ids, &super::super::Ms1Source::new(&spectra, 2), 2, &alignments, &settings);
+        let mbr = q.summary.mbr.as_ref().unwrap();
+        assert!(mbr.decoys >= 30 && mbr.training >= 30, "{mbr:?}");
+        let by_analyte = |a: usize| q.ions.iter().find(|ion| ion.analyte == a).unwrap();
+        let mut transferred = 0;
+        for i in (1..n_ions).step_by(2) {
+            let run1 = &by_analyte(i).runs[1];
+            if elsewhere(i) {
+                assert!(run1.is_none(), "ion {i} is at -60 V in run 1: {run1:?}");
+            } else if let Some(f) = run1 {
+                assert_eq!(f.origin, Origin::Mbr);
+                assert!((f.peak.apex_rt - (apex(i) + 0.3)).abs() < 0.03, "ion {i}: {:?}", f.peak);
+                transferred += 1;
+            }
+        }
+        assert!(transferred >= 44, "{transferred} transferred; {mbr:?}");
+        assert_eq!(q.summary.faims.as_ref().unwrap().voltages, vec![-60.0, -40.0]);
     }
 }

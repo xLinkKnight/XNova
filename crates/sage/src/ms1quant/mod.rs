@@ -19,6 +19,13 @@
 //! `"xnova25"` keeps XNova 2.5's tracing ([`crate::lfq`]). MS1 traces come
 //! from an [`Ms1Source`]: each run's MS1 spectra, or a timsTOF run's raw ion
 //! events ([`trace::RawRun`]).
+//!
+//! FAIMS runs are traced one compensation voltage at a time, as IonQuant
+//! does: an identification takes the voltage of its MS2 scans
+//! ([`Ms1Source::faims_cv`]), its peak is looked for in that voltage's MS1
+//! scans, and match-between-runs transfers within a voltage. An ion seen at
+//! several voltages of a run gets their peaks summed there, as the fractions
+//! of a sample are.
 
 pub mod linear;
 pub mod mbr;
@@ -31,7 +38,7 @@ use crate::ml::retention_alignment::Alignment;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 pub use trace::Ms1Source;
-use trace::{Detected, Query, ISOTOPES};
+use trace::{voltage_key, Detected, Query, ISOTOPES};
 
 /// How MS1 peaks are found (`lfq_settings.peak_detection`)
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,8 +167,8 @@ pub struct Analyte {
     pub protein_group: u32,
 }
 
-/// An identification of an analyte at one charge in one run: where its PSMs
-/// there place it ([`median_place`])
+/// An identification of an analyte at one charge (and FAIMS voltage) in one
+/// run: where its PSMs there place it ([`median_place`])
 #[derive(Clone, Copy, Debug)]
 pub struct Identification {
     pub analyte: usize,
@@ -171,6 +178,9 @@ pub struct Identification {
     pub rt: f32,
     /// 1/K0 of the precursor, 0 without ion mobility
     pub mobility: f32,
+    /// FAIMS compensation voltage of its MS2 scans ([`Ms1Source::faims_cv`]),
+    /// `None` without FAIMS
+    pub faims_cv: Option<f32>,
 }
 
 /// Where an ion's PSMs in one run place it, as (minutes, 1/K0): the medians
@@ -235,7 +245,8 @@ pub struct Ion {
 pub struct Summary {
     /// Ions with an MS2 identification in at least one run
     pub ions: usize,
-    /// MS2 identifications and how many had a peak
+    /// MS2 identifications (an ion in a run) and how many had a peak (at
+    /// one of their FAIMS voltages at least)
     pub identifications: usize,
     pub ms2_peaks: usize,
     /// Intensity taken as area (or apex)
@@ -243,6 +254,19 @@ pub struct Summary {
     pub mbr: Option<mbr::MbrSummary>,
     /// The run the others were normalized to
     pub reference_run: Option<usize>,
+    /// FAIMS runs: what was traced per compensation voltage
+    pub faims: Option<FaimsSummary>,
+}
+
+/// How [`quantify`] traced FAIMS runs
+#[derive(Clone, Debug, Default)]
+pub struct FaimsSummary {
+    /// The compensation voltages of the runs, in increasing order
+    pub voltages: Vec<f32>,
+    /// MS2 identifications at their voltages (an ion in a run at a voltage)
+    /// and how many had a peak there
+    pub identifications: usize,
+    pub peaks: usize,
 }
 
 pub struct Quantified {
@@ -261,13 +285,16 @@ pub fn quantify(
     settings: &LfqSettings,
 ) -> Quantified {
 
-    // ions, and their identifications per run
-    let mut slot: HashMap<(usize, u8), usize> = HashMap::new();
+    // ions, one per analyte, charge and FAIMS voltage (a single voltage,
+    // `None`, without FAIMS), and their identifications per run
+    let mut slot: HashMap<(usize, u8, Option<i32>), usize> = HashMap::new();
     let mut ions: Vec<Ion> = Vec::new();
+    let mut voltages: Vec<Option<f32>> = Vec::new();
     let mut found: Vec<(usize, Identification)> = Vec::new();
     for id in ids {
-        let i = *slot.entry((id.analyte, id.charge)).or_insert_with(|| {
+        let i = *slot.entry((id.analyte, id.charge, voltage_key(id.faims_cv))).or_insert_with(|| {
             ions.push(Ion { analyte: id.analyte, charge: id.charge, runs: vec![None; n_files], identified: vec![false; n_files] });
+            voltages.push(id.faims_cv);
             ions.len() - 1
         });
         if id.file_id < n_files && !ions[i].identified[id.file_id] {
@@ -293,6 +320,7 @@ pub fn quantify(
                 margin: 1.0,
                 mobility,
                 anchor: Some(id.rt),
+                faims_cv: id.faims_cv,
             }
         })
         .collect();
@@ -321,19 +349,85 @@ pub fn quantify(
     }
 
     let mbr = (settings.mbr.enabled && n_files > 1)
-        .then(|| mbr::transfer(source, analytes, &mut ions, n_files, alignments, settings, area));
+        .then(|| mbr::transfer(source, analytes, &mut ions, &voltages, n_files, alignments, settings, area));
+
+    // FAIMS: each ion's voltages merged into one ion per analyte and charge
+    let faims = voltages.iter().any(Option::is_some).then(|| {
+        let mut all: Vec<f32> = (0..n_files).flat_map(|file| source.voltages(file)).collect();
+        all.sort_by(f32::total_cmp);
+        all.dedup_by(|a, b| trace::same_voltage(Some(*a), Some(*b)));
+        FaimsSummary { voltages: all, identifications: found.len(), peaks: ms2_peaks }
+    });
+    let mut ions = merge_voltages(ions, &voltages, n_files);
 
     let reference_run = if settings.normalize { normalize::normalize(&mut ions, n_files) } else { None };
 
+    let identified = |ion: &Ion| ion.identified.iter().filter(|&&x| x).count();
+    let with_peak = |ion: &Ion| ion.runs.iter().filter(|f| f.as_ref().is_some_and(|f| f.origin == Origin::Ms2)).count();
     let summary = Summary {
         ions: ions.len(),
-        identifications: found.len(),
-        ms2_peaks,
+        identifications: ions.iter().map(identified).sum(),
+        ms2_peaks: ions.iter().map(with_peak).sum(),
         area,
         mbr,
         reference_run,
+        faims,
     };
     Quantified { ions, summary }
+}
+
+/// An analyte's ions at one charge and several FAIMS voltages merged into
+/// one: per run, their intensities summed (as the fractions of a sample
+/// are), the peak of the most intense one (its apex and area the sums), an
+/// MS2 identification if one of them was. Ions are kept in the order they
+/// first appear; without FAIMS (every voltage `None`) nothing changes.
+fn merge_voltages(ions: Vec<Ion>, voltages: &[Option<f32>], n_files: usize) -> Vec<Ion> {
+    if voltages.iter().all(Option::is_none) {
+        return ions;
+    }
+    let mut slot: HashMap<(usize, u8), usize> = HashMap::new();
+    let mut groups: Vec<Vec<Ion>> = Vec::new();
+    for ion in ions {
+        let k = *slot.entry((ion.analyte, ion.charge)).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[k].push(ion);
+    }
+    groups
+        .into_iter()
+        .map(|mut group| {
+            if group.len() == 1 {
+                return group.pop().expect("one ion");
+            }
+            let mut merged = Ion {
+                analyte: group[0].analyte,
+                charge: group[0].charge,
+                runs: vec![None; n_files],
+                identified: vec![false; n_files],
+            };
+            for run in 0..n_files {
+                merged.identified[run] = group.iter().any(|ion| ion.identified[run]);
+                let features: Vec<&RunFeature> = group.iter().filter_map(|ion| ion.runs[run].as_ref()).collect();
+                let Some(top) = features.iter().copied().max_by(|a, b| a.intensity.total_cmp(&b.intensity)) else {
+                    continue;
+                };
+                let ms2 = features.iter().any(|f| f.origin == Origin::Ms2);
+                let mut peak = top.peak;
+                peak.apex = features.iter().map(|f| f.peak.apex).sum();
+                peak.area = features.iter().map(|f| f.peak.area).sum();
+                merged.runs[run] = Some(RunFeature {
+                    origin: if ms2 { Origin::Ms2 } else { Origin::Mbr },
+                    intensity: features.iter().map(|f| f.intensity).sum(),
+                    normalized: features.iter().map(|f| f.normalized).sum(),
+                    peak,
+                    probability: if ms2 { 1.0 } else { features.iter().map(|f| f.probability).fold(0.0, f32::max) },
+                    q: if ms2 { 0.0 } else { features.iter().map(|f| f.q).fold(1.0, f32::min) },
+                });
+            }
+            merged
+        })
+        .collect()
 }
 
 /// Each run's normalization factor: the median of its ions' normalized over
@@ -360,8 +454,9 @@ pub fn run_factors(quantified: &Quantified, n_files: usize) -> Vec<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::trace::tests::run;
+    use super::trace::tests::{ms1, run};
     use super::*;
+    use crate::mass::{NEUTRON, PROTON};
 
     const ENVELOPE: [f32; ISOTOPES] = [1.0, 0.6, 0.25];
 
@@ -377,14 +472,62 @@ mod tests {
         assert_eq!(median_place(&[(5.0, 1.0), (7.0, 1.2)]), (6.0, 1.1));
     }
 
+    /// A FAIMS run, MS1 scans alternating between -40 and -60 V, where the
+    /// ion passes at both (twice as much at -60 V): identified at both, it
+    /// is one ion with the two voltages' peaks summed; identified at one,
+    /// that voltage's peak
+    #[test]
+    fn an_ion_at_two_voltages_is_summed() {
+        let spectra: Vec<_> = (0..1000)
+            .map(|k| {
+                let rt = k as f32 * 0.01;
+                let (cv, height) = if k % 2 == 0 { (-40.0, 1e6) } else { (-60.0, 2e6) };
+                let g = (-(rt - 4.0f32).powi(2) / (2.0 * 0.05f32.powi(2))).exp();
+                let mut peaks = vec![(250.0 + k as f32 * 0.001, 1000.0)];
+                if g > 1e-3 {
+                    for (i, &e) in ENVELOPE.iter().enumerate() {
+                        peaks.push(((1500.0 + i as f32 * NEUTRON) / 2.0 + PROTON, height * g * e));
+                    }
+                }
+                let mut s = ms1(0, rt, &peaks);
+                s.faims_cv = Some(cv);
+                s
+            })
+            .collect();
+        let analytes = [Analyte { mass: 1500.0, envelope: ENVELOPE, peptide_group: 0, protein_group: 0 }];
+        let id = |cv: f32| Identification { analyte: 0, charge: 2, file_id: 0, rt: 4.0, mobility: 0.0, faims_cv: Some(cv) };
+        let mut s = settings();
+        s.normalize = false;
+        s.intensity_mode = IntensityMode::Area;
+        let source = Ms1Source::new(&spectra, 1);
+        assert_eq!(source.faims_cv(0, 4.005), Some(-40.0));
+        let alignments = [Alignment::identity(0, 10.0)];
+        // a Gaussian's area per unit of height (the isotopes summed)
+        let unit = 1.85e6 * 0.05 * (2.0 * std::f64::consts::PI).sqrt();
+
+        let q = quantify(&analytes, &[id(-40.0), id(-60.0)], &source, 1, &alignments, &s);
+        assert_eq!(q.ions.len(), 1);
+        let f = q.ions[0].runs[0].as_ref().unwrap();
+        assert_eq!(f.origin, Origin::Ms2);
+        assert!((f.intensity / (3.0 * unit) - 1.0).abs() < 0.05, "{} vs {}", f.intensity, 3.0 * unit);
+        assert_eq!(f.intensity, f.peak.area);
+        assert_eq!((q.summary.identifications, q.summary.ms2_peaks), (1, 1));
+        let faims = q.summary.faims.as_ref().unwrap();
+        assert_eq!((faims.voltages.clone(), faims.identifications, faims.peaks), (vec![-60.0, -40.0], 2, 2));
+
+        let q = quantify(&analytes, &[id(-60.0)], &source, 1, &alignments, &s);
+        let f = q.ions[0].runs[0].as_ref().unwrap();
+        assert!((f.intensity / (2.0 * unit) - 1.0).abs() < 0.05, "{} vs {}", f.intensity, 2.0 * unit);
+    }
+
     #[test]
     fn identified_ions_get_their_own_peaks() {
         let mut spectra = run(0, 1500.0, 2, 4.0, 1e6, ENVELOPE);
         spectra.extend(run(1, 1500.0, 2, 4.2, 2e6, ENVELOPE));
         let analytes = [Analyte { mass: 1500.0, envelope: ENVELOPE, peptide_group: 0, protein_group: 0 }];
         let ids = [
-            Identification { analyte: 0, charge: 2, file_id: 0, rt: 4.05, mobility: 0.0 },
-            Identification { analyte: 0, charge: 2, file_id: 1, rt: 4.1, mobility: 0.0 },
+            Identification { analyte: 0, charge: 2, file_id: 0, rt: 4.05, mobility: 0.0, faims_cv: None },
+            Identification { analyte: 0, charge: 2, file_id: 1, rt: 4.1, mobility: 0.0, faims_cv: None },
         ];
         let alignments = [Alignment::identity(0, 10.0), Alignment::identity(1, 10.0)];
         let mut s = settings();

@@ -814,6 +814,7 @@ mod test {
                 mobilities: Vec::new(),
                 total_ion_current: 0.0,
                 markers: 0,
+                faims_cv: None,
             });
         }
         let id = Identified {

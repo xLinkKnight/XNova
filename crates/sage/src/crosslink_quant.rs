@@ -123,24 +123,28 @@ pub fn quantify_features(
             }
         })
         .collect();
-    // one identification per species, charge and run, where its matches place it
-    let mut places: HashMap<(usize, u8, usize), Vec<(f32, f32)>> = HashMap::new();
+    // one identification per species, charge and run (and FAIMS voltage),
+    // where its matches place it
+    let mut places: HashMap<(usize, u8, usize, Option<i32>), (Option<f32>, Vec<(f32, f32)>)> = HashMap::new();
     let mut keys = Vec::new();
     for (s, csms) in species.iter().enumerate() {
         for &i in csms {
             let m = &matches[i];
-            let at = places.entry((s, m.charge, m.file_id)).or_default();
-            if at.is_empty() {
-                keys.push((s, m.charge, m.file_id));
+            let cv = source.faims_cv(m.file_id, m.rt);
+            let key = (s, m.charge, m.file_id, crate::ms1quant::trace::voltage_key(cv));
+            let at = places.entry(key).or_insert_with(|| (cv, Vec::new()));
+            if at.1.is_empty() {
+                keys.push(key);
             }
-            at.push((m.rt, m.ims));
+            at.1.push((m.rt, m.ims));
         }
     }
     let ids: Vec<Identification> = keys
         .iter()
-        .map(|&(s, charge, file_id)| {
-            let (rt, mobility) = crate::ms1quant::median_place(&places[&(s, charge, file_id)]);
-            Identification { analyte: s, charge, file_id, rt, mobility }
+        .map(|key| {
+            let (cv, at) = &places[key];
+            let (rt, mobility) = crate::ms1quant::median_place(at);
+            Identification { analyte: key.0, charge: key.1, file_id: key.2, rt, mobility, faims_cv: *cv }
         })
         .collect();
     let mut engine = *lfq;

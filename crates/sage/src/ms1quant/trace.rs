@@ -6,6 +6,11 @@
 //! timsTOF run, straight from its raw ion events ([`RawRun`]: every event,
 //! within the ion's own peak along 1/K0, as IonQuant reads timsTOF data).
 //! [`Ms1Source`] holds both and finds many peaks at once, run by run.
+//!
+//! A FAIMS run's MS1 scans are traced one compensation voltage at a time, as
+//! IonQuant does (Yu et al. 2021): an ion's trace reads the scans of its own
+//! voltage ([`Query::faims_cv`]), not those of the voltages in between, which
+//! hold other ions.
 
 use crate::lfq::LfqSettings;
 use crate::spectrum::ProcessedSpectrum;
@@ -22,43 +27,113 @@ const EDGE: f64 = 0.05;
 /// An isotope counts when its trace follows the monoisotopic one this well
 const MIN_ISOTOPE_CORRELATION: f64 = 0.5;
 
-/// Every run's MS1 spectra in time order (indices into the spectra)
+/// A FAIMS compensation voltage as a key, to 0.01 V (`None`: no FAIMS)
+pub fn voltage_key(cv: Option<f32>) -> Option<i32> {
+    cv.map(|v| (v * 100.0).round() as i32)
+}
+
+/// Whether two FAIMS compensation voltages are the same setting
+pub fn same_voltage(a: Option<f32>, b: Option<f32>) -> bool {
+    voltage_key(a) == voltage_key(b)
+}
+
+/// One run's MS1 scans at one FAIMS compensation voltage (all of them
+/// without FAIMS), in time order
+struct Series {
+    cv: Option<f32>,
+    /// Indices into the spectra
+    scans: Vec<usize>,
+    times: Vec<f32>,
+}
+
+impl Series {
+    /// The scans between `lo` and `hi` minutes, as positions in the series
+    fn window(&self, lo: f32, hi: f32) -> Range<usize> {
+        self.times.partition_point(|&t| t < lo)..self.times.partition_point(|&t| t <= hi)
+    }
+}
+
+/// Every run's MS1 spectra in time order, one series per FAIMS compensation
+/// voltage (a single one without FAIMS)
 pub struct Ms1Index<'a> {
     spectra: &'a [ProcessedSpectrum],
-    runs: Vec<Vec<usize>>,
-    times: Vec<Vec<f32>>,
+    runs: Vec<Vec<Series>>,
 }
 
 impl<'a> Ms1Index<'a> {
     pub fn new(spectra: &'a [ProcessedSpectrum], n_files: usize) -> Self {
-        let mut runs = vec![Vec::new(); n_files];
+        let mut all = vec![Vec::new(); n_files];
         for (i, s) in spectra.iter().enumerate() {
             if s.level == 1 {
-                if let Some(run) = runs.get_mut(s.file_id) {
+                if let Some(run) = all.get_mut(s.file_id) {
                     run.push(i);
                 }
             }
         }
-        for run in &mut runs {
-            run.sort_by(|&a, &b| spectra[a].scan_start_time.total_cmp(&spectra[b].scan_start_time));
-        }
-        let times = runs.iter().map(|run| run.iter().map(|&i| spectra[i].scan_start_time).collect()).collect();
-        Self { spectra, runs, times }
+        let runs = all
+            .into_iter()
+            .map(|mut run| {
+                run.sort_by(|&a, &b| spectra[a].scan_start_time.total_cmp(&spectra[b].scan_start_time));
+                let mut series: Vec<Series> = Vec::new();
+                for i in run {
+                    let cv = spectra[i].faims_cv;
+                    let k = match series.iter().position(|s| same_voltage(s.cv, cv)) {
+                        Some(k) => k,
+                        None => {
+                            series.push(Series { cv, scans: Vec::new(), times: Vec::new() });
+                            series.len() - 1
+                        }
+                    };
+                    series[k].scans.push(i);
+                    series[k].times.push(spectra[i].scan_start_time);
+                }
+                series
+            })
+            .collect();
+        Self { spectra, runs }
     }
 
     pub fn has_run(&self, file: usize) -> bool {
-        self.runs.get(file).is_some_and(|r| !r.is_empty())
+        self.runs.get(file).is_some_and(|r| r.iter().any(|s| !s.scans.is_empty()))
     }
 
     /// Whether the run's MS1 peaks carry ion mobility
     pub fn has_mobility(&self, file: usize) -> bool {
-        self.runs.get(file).and_then(|r| r.first()).is_some_and(|&i| !self.spectra[i].mobilities.is_empty())
+        self.runs
+            .get(file)
+            .and_then(|r| r.first())
+            .and_then(|s| s.scans.first())
+            .is_some_and(|&i| !self.spectra[i].mobilities.is_empty())
     }
 
-    /// The scans of `file` between `lo` and `hi` minutes, as positions in the run
-    fn window(&self, file: usize, lo: f32, hi: f32) -> Range<usize> {
-        let times = &self.times[file];
-        times.partition_point(|&t| t < lo)..times.partition_point(|&t| t <= hi)
+    /// The run's FAIMS compensation voltages (none without FAIMS)
+    pub fn voltages(&self, file: usize) -> Vec<f32> {
+        self.runs.get(file).map_or_else(Vec::new, |r| r.iter().filter_map(|s| s.cv).collect())
+    }
+
+    /// The FAIMS compensation voltage of an MS2 scan of `file` at `rt`: that
+    /// of the run's last MS1 scan at or before it, its parent (a FAIMS method
+    /// acquires each voltage's MS1 scan and the MS2 scans it selects
+    /// together), else of the run's first MS1 scan; `None` without FAIMS
+    pub fn faims_cv(&self, file: usize, rt: f32) -> Option<f32> {
+        let series = self.runs.get(file)?;
+        if series.iter().all(|s| s.cv.is_none()) {
+            return None;
+        }
+        let latest = |set: &mut dyn Iterator<Item = (f32, Option<f32>)>| set.max_by(|a, b| a.0.total_cmp(&b.0));
+        let before = latest(&mut series.iter().filter_map(|s| {
+            let k = s.times.partition_point(|&t| t <= rt);
+            (k > 0).then(|| (s.times[k - 1], s.cv))
+        }));
+        match before {
+            Some((_, cv)) => cv,
+            None => series.iter().filter_map(|s| s.times.first().map(|&t| (t, s.cv))).min_by(|a, b| a.0.total_cmp(&b.0))?.1,
+        }
+    }
+
+    /// The run's MS1 scans at this voltage (`None` if it has none there)
+    fn series(&self, file: usize, cv: Option<f32>) -> Option<&Series> {
+        self.runs.get(file)?.iter().find(|s| same_voltage(s.cv, cv))
     }
 
     /// Summed intensity of the peaks within `ppm` of `mass` (m/z - proton,
@@ -106,6 +181,9 @@ pub struct Query {
     /// A time the peak must hold (an MS2 identification's): the peak around
     /// it is taken, not the highest in the window
     pub anchor: Option<f32>,
+    /// FAIMS compensation voltage whose MS1 scans are read (`None` without
+    /// FAIMS); a run without scans at it has no trace
+    pub faims_cv: Option<f32>,
 }
 
 impl Query {
@@ -188,6 +266,25 @@ impl<'a> Ms1Source<'a> {
         self.is_raw(file) || self.index.has_mobility(file)
     }
 
+    /// The FAIMS compensation voltage of an MS2 scan of `file` at `rt`
+    /// ([`Ms1Index::faims_cv`]; a raw run, timsTOF, has none)
+    pub fn faims_cv(&self, file: usize, rt: f32) -> Option<f32> {
+        if self.is_raw(file) {
+            None
+        } else {
+            self.index.faims_cv(file, rt)
+        }
+    }
+
+    /// The run's FAIMS compensation voltages (none without FAIMS)
+    pub fn voltages(&self, file: usize) -> Vec<f32> {
+        if self.is_raw(file) {
+            Vec::new()
+        } else {
+            self.index.voltages(file)
+        }
+    }
+
     /// The peak of every query ([`detect_in`]), run by run: a raw run's
     /// traces are read in one pass over its data and dropped once its peaks
     /// are found. The m/z tolerance is `ppm_tolerance`, or for raw runs
@@ -252,22 +349,19 @@ pub struct Detected {
     pub mobility: f32,
 }
 
-/// An ion's traces from a run's MS1 spectra in memory (`None`: no scans in
-/// the query's span)
+/// An ion's traces from a run's MS1 spectra in memory, at its FAIMS voltage
+/// (`None`: no scans in the query's span, or none at its voltage)
 pub fn trace(index: &Ms1Index, q: &Query, ppm: f32) -> Option<Traces> {
-    if !index.has_run(q.file) {
-        return None;
-    }
+    let series = index.series(q.file, q.faims_cv)?;
     let (from, to) = q.span();
-    let window = index.window(q.file, from, to);
+    let window = series.window(from, to);
     if window.is_empty() {
         return None;
     }
-    let run = &index.runs[q.file];
-    let mut t = Traces::new(index.times[q.file][window.clone()].to_vec());
+    let mut t = Traces::new(series.times[window.clone()].to_vec());
     let masses: [f32; ISOTOPES] = std::array::from_fn(|i| q.mass_of(i));
     for (j, pos) in window.enumerate() {
-        let s = &index.spectra[run[pos]];
+        let s = &index.spectra[series.scans[pos]];
         let mobility = if s.mobilities.is_empty() { None } else { q.mobility };
         for (i, &mass) in masses.iter().enumerate() {
             let (sum, weighted, weighted_im) = Ms1Index::peak(s, mass, ppm, mobility);
@@ -550,6 +644,7 @@ pub(crate) mod tests {
             mobilities: Vec::new(),
             total_ion_current: peaks.iter().map(|p| p.1).sum(),
             markers: 0,
+            faims_cv: None,
         }
     }
 
@@ -576,7 +671,7 @@ pub(crate) mod tests {
     const ENVELOPE: [f32; ISOTOPES] = [1.0, 0.6, 0.25];
 
     fn query(mass: f32, charge: u8, lo: f32, hi: f32) -> Query {
-        Query { file: 0, mass, charge, envelope: ENVELOPE, apex_lo: lo, apex_hi: hi, margin: 1.0, mobility: None, anchor: None }
+        Query { file: 0, mass, charge, envelope: ENVELOPE, apex_lo: lo, apex_hi: hi, margin: 1.0, mobility: None, anchor: None, faims_cv: None }
     }
 
     #[test]
@@ -738,6 +833,70 @@ pub(crate) mod tests {
         assert!((raw.apex_rt - 5.0).abs() < 0.021 && (raw.mobility - 0.9).abs() < 1e-4, "{raw:?}");
         // the raw run's peak lies outside the third query's window
         assert!(found[2].is_none());
+    }
+
+    /// A FAIMS run: MS1 scans every 0.01 min cycling through -40, -60 and
+    /// -80 V; the ion passes at -40 V (apex 4.0 min), another of the same
+    /// m/z at -60 V (apex 4.1 min, three times higher), none at -80 V
+    fn faims_run() -> Vec<ProcessedSpectrum> {
+        let cvs = [-40.0f32, -60.0, -80.0];
+        (0..1000)
+            .map(|k| {
+                let rt = k as f32 * 0.01;
+                let mut peaks = vec![(250.0 + k as f32 * 0.001, 1000.0)];
+                let (apex, height) = match k % 3 {
+                    0 => (4.0f32, 1e6f32),
+                    1 => (4.1, 3e6),
+                    _ => (0.0, 0.0),
+                };
+                let g = (-(rt - apex).powi(2) / (2.0 * 0.05f32.powi(2))).exp();
+                if height > 0.0 && g > 1e-3 {
+                    for (i, &e) in ENVELOPE.iter().enumerate() {
+                        peaks.push(((1500.0 + i as f32 * NEUTRON) / 2.0 + PROTON, height * g * e));
+                    }
+                }
+                let mut s = ms1(0, rt, &peaks);
+                s.faims_cv = Some(cvs[k % 3]);
+                s
+            })
+            .collect()
+    }
+
+    #[test]
+    fn faims_runs_are_traced_per_voltage() {
+        let spectra = faims_run();
+        let index = Ms1Index::new(&spectra, 1);
+        assert_eq!(index.voltages(0), vec![-40.0, -60.0, -80.0]);
+        // an MS2 scan takes the voltage of the MS1 scan before it
+        assert_eq!(index.faims_cv(0, 3.995), Some(-40.0));
+        assert_eq!(index.faims_cv(0, 4.005), Some(-60.0));
+        assert_eq!(index.faims_cv(0, 4.015), Some(-80.0));
+        assert_eq!(index.faims_cv(0, -1.0), Some(-40.0));
+        let mut q = query(1500.0, 2, 3.6, 4.4);
+        q.anchor = Some(4.0);
+        q.faims_cv = Some(-40.0);
+        let d = detect(&index, &q, 10.0, 3, 2).expect("the peak at -40 V");
+        assert!((d.apex_rt - 4.0).abs() < 0.031, "{d:?}");
+        // the -40 V trace alone (scans 0.03 min apart), not the -60 V ion's
+        let expected = 1.85e6 * 0.05 * (2.0 * std::f64::consts::PI).sqrt();
+        assert!((d.area / expected - 1.0).abs() < 0.05, "{} vs {expected}", d.area);
+        q.faims_cv = Some(-60.0);
+        q.anchor = Some(4.1);
+        let other = detect(&index, &q, 10.0, 3, 2).expect("the peak at -60 V");
+        assert!((other.apex_rt - 4.1).abs() < 0.031 && other.apex > 2.0 * d.apex, "{other:?}");
+        // none at -80 V, at a voltage the run lacks, or without a voltage
+        for cv in [Some(-80.0), Some(-45.0), None] {
+            q.faims_cv = cv;
+            assert!(detect(&index, &q, 10.0, 3, 2).is_none(), "{cv:?}");
+        }
+        // a run without FAIMS: one series, no voltage
+        let plain = run(0, 1500.0, 2, 4.0, 1e6, ENVELOPE);
+        let index = Ms1Index::new(&plain, 1);
+        assert!(index.voltages(0).is_empty() && index.faims_cv(0, 4.0).is_none());
+        let mut q = query(1500.0, 2, 3.6, 4.4);
+        assert!(detect(&index, &q, 10.0, 3, 2).is_some());
+        q.faims_cv = Some(-40.0);
+        assert!(detect(&index, &q, 10.0, 3, 2).is_none());
     }
 
     #[test]

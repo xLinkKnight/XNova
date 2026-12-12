@@ -574,16 +574,19 @@ impl Runner {
         lfq.normalize = false;
         lfq.peptide_q_value = FDR;
         let formulas = self.mod_formulas();
-        let inputs = sage_core::ms1quant::linear::inputs(&self.database, features, &lfq, &formulas);
+        let source = self.ms1_source(ms1);
+        let inputs = sage_core::ms1quant::linear::inputs(&self.database, features, &lfq, &formulas, |run, rt| source.faims_cv(run, rt));
         // retention times as they are: no alignment needed without transfers
         let alignments: Vec<sage_core::ml::retention_alignment::Alignment> = Vec::new();
-        let source = self.ms1_source(ms1);
         let quantified = sage_core::ms1quant::quantify(&inputs.analytes, &inputs.identifications, &source, n_files, &alignments, &lfq);
         log::info!(
             "- precursor intensities: {} of {} identified ions in their runs have an MS1 peak",
             quantified.summary.ms2_peaks,
             quantified.summary.identifications
         );
+        if let Some(line) = Self::faims_line(&quantified.summary) {
+            log::info!("{line}");
+        }
         for ion in &quantified.ions {
             for (run, feature) in ion.runs.iter().enumerate() {
                 if let Some(f) = feature {
@@ -609,8 +612,7 @@ impl Runner {
                 log::info!("- plex {}: {share:.0}% of the used PSMs have a precursor intensity (MS1 reference intensities)", plex.name);
             } else {
                 log::warn!(
-                    "plex {}: only {share:.0}% of the used PSMs have a precursor intensity (FAIMS runs: XNova's MS1 traces do not \
-                     follow the compensation voltages yet); its abundances take the MS2 reference intensity",
+                    "plex {}: only {share:.0}% of the used PSMs have a precursor intensity; its abundances take the MS2 reference intensity",
                     plex.name
                 );
             }

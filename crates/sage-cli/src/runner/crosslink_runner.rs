@@ -1022,6 +1022,9 @@ impl Runner {
                     info!("{line}");
                 }
             }
+            if let Some(line) = Self::faims_line(s) {
+                info!("{line}");
+            }
             let path = self.write_crosslink_lfq(&matches, &result.lfq, &filenames)?;
             self.parameters.output_paths.push(path);
             let ctx = ExportContext {
@@ -1045,6 +1048,7 @@ impl Runner {
             part.done();
         } else if lfq {
             let part = parts.start("crosslink LFQ, crosslinks.lfq.tsv", 0, "", false);
+            Self::warn_faims(&ms1_spectra, "XNova 2.5 tracing");
             let areas = quantify_lfq(
                 &matches,
                 &settings,

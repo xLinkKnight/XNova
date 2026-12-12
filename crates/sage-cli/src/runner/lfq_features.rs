@@ -52,6 +52,31 @@ impl Runner {
         ModFormulas::new(&self.database.modifications, &quant.formula, &quant.unimod_formulas)
     }
 
+    /// A warning when FAIMS runs go through a quantification (`what`) that
+    /// reads the MS1 scans of every compensation voltage together: an ion's
+    /// trace there has gaps, the scans of the other voltages
+    pub(super) fn warn_faims(ms1: &[ProcessedSpectrum], what: &str) {
+        if ms1.iter().any(|s| s.level == 1 && s.faims_cv.is_some()) {
+            log::warn!(
+                "FAIMS runs: {what} reads the MS1 scans of all compensation voltages together, so an ion's trace has gaps (the other voltages' scans); \
+                 label-free quantification with peak detection \"features\" traces each voltage apart"
+            );
+        }
+    }
+
+    /// The log line on FAIMS runs: the voltages traced apart, and how many
+    /// identifications had a peak at theirs
+    pub(super) fn faims_line(summary: &sage_core::ms1quant::Summary) -> Option<String> {
+        let f = summary.faims.as_ref()?;
+        let voltages: Vec<String> = f.voltages.iter().map(|v| v.to_string()).collect();
+        Some(format!(
+            "- FAIMS: MS1 scans traced per compensation voltage ({} V); {} of {} identifications at their voltage with a peak; an ion's voltages summed in each run",
+            voltages.join(", "),
+            f.peaks,
+            f.identifications
+        ))
+    }
+
     /// The log line on where the modifications' formulas came from
     pub(super) fn formulas_line(&self, formulas: &ModFormulas) -> Option<String> {
         // a modification of no mass (a placeholder) has nothing to say
@@ -88,8 +113,8 @@ impl Runner {
         let lfq = &self.parameters.quant.lfq_settings;
         let n_files = self.parameters.mzml_paths.len();
         let formulas = self.mod_formulas();
-        let inputs = sage_core::ms1quant::linear::inputs(&self.database, features, lfq, &formulas);
         let source = self.ms1_source(ms1);
+        let inputs = sage_core::ms1quant::linear::inputs(&self.database, features, lfq, &formulas, |run, rt| source.faims_cv(run, rt));
         let quantified =
             sage_core::ms1quant::quantify(&inputs.analytes, &inputs.identifications, &source, n_files, alignments, lfq);
         let s = &quantified.summary;
@@ -101,6 +126,9 @@ impl Runner {
             if s.area { "area" } else { "apex" }
         );
         if let Some(line) = self.formulas_line(&formulas) {
+            log::info!("{line}");
+        }
+        if let Some(line) = Self::faims_line(s) {
             log::info!("{line}");
         }
         if let Some(m) = &s.mbr {

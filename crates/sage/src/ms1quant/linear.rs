@@ -3,7 +3,7 @@
 //! result becomes the precursor table every LFQ output reads
 //! (`lfq.tsv`, `lfq_long.tsv`, the report, `peptides.sage.tsv`).
 
-use super::trace::ISOTOPES;
+use super::trace::{voltage_key, ISOTOPES};
 use super::{Analyte, Identification, Origin, Quantified};
 use crate::database::{IndexedDatabase, PeptideIx};
 use crate::formula::ModFormulas;
@@ -23,9 +23,17 @@ pub struct LinearInputs {
 }
 
 /// Target rank-1 PSMs at the cutoff (PSM and peptide q-value): each
-/// peptide's per charge and run, one identification ([`super::median_place`]);
-/// its isotope envelope from its residues and modifications (`formulas`)
-pub fn inputs(db: &IndexedDatabase, features: &[Feature], settings: &LfqSettings, formulas: &ModFormulas) -> LinearInputs {
+/// peptide's per charge and run, one identification ([`super::median_place`]),
+/// and with FAIMS one per voltage, each PSM's from `faims_cv(run, time)`
+/// ([`super::Ms1Source::faims_cv`]); its isotope envelope from its residues
+/// and modifications (`formulas`)
+pub fn inputs(
+    db: &IndexedDatabase,
+    features: &[Feature],
+    settings: &LfqSettings,
+    formulas: &ModFormulas,
+    faims_cv: impl Fn(usize, f32) -> Option<f32>,
+) -> LinearInputs {
     let cutoff = settings.peptide_q_value;
     let mut psms: Vec<&Feature> = features
         .iter()
@@ -37,8 +45,8 @@ pub fn inputs(db: &IndexedDatabase, features: &[Feature], settings: &LfqSettings
     let mut sequences: HashMap<&[u8], u32> = HashMap::new();
     let mut proteins: HashMap<&str, u32> = HashMap::new();
     let mut out = LinearInputs { analytes: Vec::new(), peptides: Vec::new(), identifications: Vec::new(), q: Vec::new() };
-    let mut places: HashMap<(usize, u8, usize), Vec<(f32, f32)>> = HashMap::new();
-    let mut order: Vec<(usize, u8, usize)> = Vec::new();
+    let mut places: HashMap<(usize, u8, usize, Option<i32>), (Option<f32>, Vec<(f32, f32)>)> = HashMap::new();
+    let mut order: Vec<(usize, u8, usize, Option<i32>)> = Vec::new();
     for f in psms {
         let peptide = &db[f.peptide_idx];
         let analyte = *slot.entry(f.peptide_idx).or_insert_with(|| {
@@ -57,16 +65,18 @@ pub fn inputs(db: &IndexedDatabase, features: &[Feature], settings: &LfqSettings
             out.analytes.len() - 1
         });
         out.q[analyte] = out.q[analyte].min(f.peptide_q);
-        let key = (analyte, f.charge, f.file_id);
-        let at = places.entry(key).or_default();
-        if at.is_empty() {
+        let cv = faims_cv(f.file_id, f.rt);
+        let key = (analyte, f.charge, f.file_id, voltage_key(cv));
+        let at = places.entry(key).or_insert_with(|| (cv, Vec::new()));
+        if at.1.is_empty() {
             order.push(key);
         }
-        at.push((f.rt, f.ims));
+        at.1.push((f.rt, f.ims));
     }
     for key in order {
-        let (rt, mobility) = super::median_place(&places[&key]);
-        out.identifications.push(Identification { analyte: key.0, charge: key.1, file_id: key.2, rt, mobility });
+        let (cv, psms) = &places[&key];
+        let (rt, mobility) = super::median_place(psms);
+        out.identifications.push(Identification { analyte: key.0, charge: key.1, file_id: key.2, rt, mobility, faims_cv: *cv });
     }
     out
 }

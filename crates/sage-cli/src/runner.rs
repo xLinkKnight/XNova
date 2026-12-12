@@ -1402,6 +1402,7 @@ impl Runner {
             (Some(alignments), true) => match self.parameters.quant.lfq_settings.peak_detection {
                 sage_core::ms1quant::PeakDetection::Xnova25 => {
                     log::trace!("performing LFQ");
+                    Self::warn_faims(&outputs.ms1, "XNova 2.5 tracing");
                     let mut areas = sage_core::lfq::build_feature_map(
                         self.parameters.quant.lfq_settings,
                         self.parameters.precursor_charge,

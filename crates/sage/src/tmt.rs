@@ -880,6 +880,7 @@ mod test {
             mobilities: vec![],
             total_ion_current: 0.0,
             markers: 0,
+            faims_cv: None,
         };
         // the window 500.5-502.5 holds 60 + 30 + 10 + 0; 503 is outside
         let p = window_purity(&ms1, 500.5, 502.5, mass, 2, 10.0);

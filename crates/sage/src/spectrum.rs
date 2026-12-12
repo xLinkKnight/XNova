@@ -103,6 +103,8 @@ pub struct ProcessedSpectrum {
     /// Which of the processor's [`SpectrumProcessor::markers`] the raw MS2
     /// peaks hold: bit `j` for the `j`-th
     pub markers: u32,
+    /// FAIMS compensation voltage (V) of the scan, `None` without FAIMS
+    pub faims_cv: Option<f32>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -130,6 +132,8 @@ pub struct RawSpectrum {
     pub intensity: Vec<f32>,
     /// Mobility array
     pub mobility: Option<Vec<f32>>,
+    /// FAIMS compensation voltage (V) of the scan, `None` without FAIMS
+    pub faims_cv: Option<f32>,
 }
 
 impl RawSpectrum {
@@ -549,6 +553,7 @@ impl SpectrumProcessor {
             mobilities,
             total_ion_current,
             markers,
+            faims_cv: spectrum.faims_cv,
         }
     }
 }
@@ -833,6 +838,24 @@ mod test {
         assert_eq!(processed.masses.len(), processed.intensities.len());
         assert_eq!(processed.masses.len(), processed.charges.len());
         assert_eq!(processed.masses.len(), processed.mobilities.len());
+    }
+
+    #[test]
+    fn process_keeps_the_faims_voltage() {
+        let processor = SpectrumProcessor::new(10, false, 0.0);
+        for level in [1, 2] {
+            let spectrum = RawSpectrum {
+                ms_level: level,
+                representation: Representation::Centroid,
+                mz: vec![100.0, 101.0],
+                intensity: vec![10.0, 20.0],
+                faims_cv: Some(-45.0),
+                ..RawSpectrum::default_with_file_id(0)
+            };
+            assert_eq!(processor.process(spectrum).faims_cv, Some(-45.0));
+        }
+        let without = RawSpectrum { ms_level: 1, ..RawSpectrum::default_with_file_id(0) };
+        assert_eq!(processor.process(without).faims_cv, None);
     }
 
     #[test]

@@ -295,6 +295,7 @@ impl TdfReader {
                             intensity,
                             total_ion_current,
                             mobility: Some(mobility),
+                            faims_cv: None,
                         };
                         Some(spec)
                     }
@@ -398,6 +399,7 @@ impl TdfReader {
             id: spectrum.index().to_string(),
             intensity: spectrum.intensities().iter().map(|&x| x as f32).collect(),
             mobility: None,
+            faims_cv: None,
         })
     }
 }
