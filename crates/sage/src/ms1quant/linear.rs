@@ -24,15 +24,15 @@ pub struct LinearInputs {
 
 /// Target rank-1 PSMs at the cutoff (PSM and peptide q-value): each
 /// peptide's per charge and run, one identification ([`super::median_place`]),
-/// and with FAIMS one per voltage, each PSM's from `faims_cv(run, time)`
-/// ([`super::Ms1Source::faims_cv`]); its isotope envelope from its residues
-/// and modifications (`formulas`)
+/// and with FAIMS one per voltage, each PSM's from `faims_cv(run, scan id,
+/// time)` ([`super::Ms1Source::faims_cv`]); its isotope envelope from its
+/// residues and modifications (`formulas`)
 pub fn inputs(
     db: &IndexedDatabase,
     features: &[Feature],
     settings: &LfqSettings,
     formulas: &ModFormulas,
-    faims_cv: impl Fn(usize, f32) -> Option<f32>,
+    faims_cv: impl Fn(usize, &str, f32) -> Option<f32>,
 ) -> LinearInputs {
     let cutoff = settings.peptide_q_value;
     let mut psms: Vec<&Feature> = features
@@ -65,7 +65,7 @@ pub fn inputs(
             out.analytes.len() - 1
         });
         out.q[analyte] = out.q[analyte].min(f.peptide_q);
-        let cv = faims_cv(f.file_id, f.rt);
+        let cv = faims_cv(f.file_id, &f.spec_id, f.rt);
         let key = (analyte, f.charge, f.file_id, voltage_key(cv));
         let at = places.entry(key).or_insert_with(|| (cv, Vec::new()));
         if at.1.is_empty() {

@@ -37,7 +37,7 @@ use crate::lfq::LfqSettings;
 use crate::ml::retention_alignment::Alignment;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-pub use trace::Ms1Source;
+pub use trace::{Ms1Source, ScanVoltages};
 use trace::{voltage_key, Detected, Query, ISOTOPES};
 
 /// How MS1 peaks are found (`lfq_settings.peak_detection`)
@@ -500,7 +500,7 @@ mod tests {
         s.normalize = false;
         s.intensity_mode = IntensityMode::Area;
         let source = Ms1Source::new(&spectra, 1);
-        assert_eq!(source.faims_cv(0, 4.005), Some(-40.0));
+        assert_eq!(source.faims_cv(0, "", 4.005), Some(-40.0));
         let alignments = [Alignment::identity(0, 10.0)];
         // a Gaussian's area per unit of height (the isotopes summed)
         let unit = 1.85e6 * 0.05 * (2.0 * std::f64::consts::PI).sqrt();

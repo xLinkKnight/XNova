@@ -130,7 +130,7 @@ pub fn quantify_features(
     for (s, csms) in species.iter().enumerate() {
         for &i in csms {
             let m = &matches[i];
-            let cv = source.faims_cv(m.file_id, m.rt);
+            let cv = source.faims_cv(m.file_id, &m.spec_id, m.rt);
             let key = (s, m.charge, m.file_id, crate::ms1quant::trace::voltage_key(cv));
             let at = places.entry(key).or_insert_with(|| (cv, Vec::new()));
             if at.1.is_empty() {

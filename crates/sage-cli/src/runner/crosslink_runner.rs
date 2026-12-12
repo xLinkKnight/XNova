@@ -988,19 +988,22 @@ impl Runner {
 
         if lfq && self.parameters.quant.lfq_settings.peak_detection == sage_core::ms1quant::PeakDetection::Features {
             let part = parts.start("crosslink LFQ (each run's own peaks), crosslinks.lfq.tsv", 0, "", false);
-            let source = self.ms1_source(&ms1_spectra);
             let formulas = self.mod_formulas();
-            let result = sage_core::crosslink_quant::quantify_features(
-                &matches,
-                &settings,
-                &self.parameters.quant.lfq_settings,
-                &self.database,
-                &ms1_spectra,
-                &source,
-                self.parameters.mzml_paths.len(),
-                self.linear_lfq_factors.as_deref(),
-                &formulas,
-            );
+            let result = {
+                let voltages = self.recorded_voltages();
+                let source = self.ms1_source(&ms1_spectra, &voltages);
+                sage_core::crosslink_quant::quantify_features(
+                    &matches,
+                    &settings,
+                    &self.parameters.quant.lfq_settings,
+                    &self.database,
+                    &ms1_spectra,
+                    &source,
+                    self.parameters.mzml_paths.len(),
+                    self.linear_lfq_factors.as_deref(),
+                    &formulas,
+                )
+            };
             let s = &result.summary;
             info!(
                 "crosslink label-free quantification: {} species ions, {} of {} identifications with a peak{}{}",

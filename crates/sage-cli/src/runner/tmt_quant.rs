@@ -574,8 +574,10 @@ impl Runner {
         lfq.normalize = false;
         lfq.peptide_q_value = FDR;
         let formulas = self.mod_formulas();
-        let source = self.ms1_source(ms1);
-        let inputs = sage_core::ms1quant::linear::inputs(&self.database, features, &lfq, &formulas, |run, rt| source.faims_cv(run, rt));
+        let voltages = self.recorded_voltages();
+        let source = self.ms1_source(ms1, &voltages);
+        let inputs =
+            sage_core::ms1quant::linear::inputs(&self.database, features, &lfq, &formulas, |run, scan, rt| source.faims_cv(run, scan, rt));
         // retention times as they are: no alignment needed without transfers
         let alignments: Vec<sage_core::ml::retention_alignment::Alignment> = Vec::new();
         let quantified = sage_core::ms1quant::quantify(&inputs.analytes, &inputs.identifications, &source, n_files, &alignments, &lfq);
@@ -1099,7 +1101,8 @@ impl Runner {
             lfq.normalize = false;
             lfq.combine_charge_states = false;
             lfq.peptide_q_value = FDR;
-            let source = self.ms1_source(ms1);
+            let voltages = self.recorded_voltages();
+            let source = self.ms1_source(ms1, &voltages);
             let formulas = self.mod_formulas();
             let result = sage_core::crosslink_quant::quantify_features(matches, settings, &lfq, db, ms1, &source, n_files, None, &formulas);
             for entry in &result.lfq {

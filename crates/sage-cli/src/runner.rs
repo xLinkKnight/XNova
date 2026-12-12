@@ -96,6 +96,10 @@ pub struct Runner {
     /// The linear search's protein-level channel medians and MADs per plex,
     /// for normalizing the crosslinks' isobaric ratios
     tmt_linear: Option<sage_core::tmt_integrator::ChannelScale>,
+    /// Each MS2 scan's own FAIMS compensation voltage, recorded as the files
+    /// are read when MS1 scans are quantified: an identification is traced at
+    /// its MS2 scan's voltage ([`sage_core::ms1quant::ScanVoltages`])
+    scan_voltages: std::sync::Mutex<sage_core::ms1quant::ScanVoltages>,
 }
 
 #[derive(Default)]
@@ -448,6 +452,7 @@ impl Runner {
                         mass_calibrations: Default::default(),
                         reporters: Default::default(),
                         tmt_linear: None,
+                        scan_voltages: Default::default(),
                     };
                     let peptides = mini_runner.prefilter_peptides(parallel, fasta);
                     parameters.database.clone().build_from_peptides(peptides)
@@ -479,6 +484,7 @@ impl Runner {
             mass_calibrations: Default::default(),
             reporters: Default::default(),
             tmt_linear: None,
+            scan_voltages: Default::default(),
         })
     }
 
@@ -1208,6 +1214,12 @@ impl Runner {
         }
         // isobaric reporters from every centroid, before processing keeps the top peaks
         self.read_reporters(&spectra.msn);
+        // each MS2 scan's own FAIMS voltage, for MS1 quantification
+        if self.requires_ms1() {
+            if let Ok(mut voltages) = self.scan_voltages.lock() {
+                voltages.record(&spectra.msn);
+            }
+        }
         let msn_spectra = spectra
             .msn
             .into_par_iter()

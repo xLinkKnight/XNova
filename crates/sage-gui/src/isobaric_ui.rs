@@ -229,8 +229,8 @@ pub(crate) fn isobaric_sections(ui: &mut Ui, s: &mut Settings) {
             crosslinks: 1 - their q-value) are left out, on top of the 1% FDR. Default 0.9.",
             |ui| theme::number(ui, &mut iso.min_probability, 0.0..=1.0, 0.05, |d| d.max_decimals(3)));
         row(ui, "Min purity", "Step 1: the precursor's share of the MS1 intensity in its isolation window (the MS1 \
-            scan before the MS2 scan; its isotopes within 10 ppm). PSMs below are left out. Default 0.5. Not computed for \
-            timsTOF runs, whose PSMs are kept.",
+            scan before the MS2 scan, at its compensation voltage on a FAIMS run; its isotopes within 10 ppm). PSMs \
+            below are left out. Default 0.5. Not computed for timsTOF runs, whose PSMs are kept.",
             |ui| theme::number(ui, &mut iso.min_purity, 0.0..=1.0, 0.05, |d| d.max_decimals(3)));
         row(ui, "Min intensity (percent)", "Step 1: the share of each plex's PSMs with the lowest summed reporter \
             intensity left out. Default 0.05 (5%; FragPipe's phospho workflows 0.025).",

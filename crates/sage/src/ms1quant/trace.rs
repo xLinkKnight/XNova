@@ -10,12 +10,13 @@
 //! A FAIMS run's MS1 scans are traced one compensation voltage at a time, as
 //! IonQuant does (Yu et al. 2021): an ion's trace reads the scans of its own
 //! voltage ([`Query::faims_cv`]), not those of the voltages in between, which
-//! hold other ions.
+//! hold other ions. An identification's voltage is its MS2 scan's
+//! ([`ScanVoltages`]).
 
 use crate::lfq::LfqSettings;
-use crate::spectrum::ProcessedSpectrum;
+use crate::spectrum::{ProcessedSpectrum, RawSpectrum};
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 /// Isotopes traced for every ion: the monoisotopic peak and the next two
@@ -35,6 +36,36 @@ pub fn voltage_key(cv: Option<f32>) -> Option<i32> {
 /// Whether two FAIMS compensation voltages are the same setting
 pub fn same_voltage(a: Option<f32>, b: Option<f32>) -> bool {
     voltage_key(a) == voltage_key(b)
+}
+
+/// Each MS2 scan's own FAIMS compensation voltage, by file and scan id (only
+/// the scans that have one), recorded as the files are read: an
+/// identification's voltage is its MS2 scan's. The run's MS1 scan before an
+/// MS2 scan can be another voltage's: an Orbitrap Fusion Lumos FAIMS method
+/// acquires the next voltage's MS1 scan before the MS2 scans of the voltage
+/// before it (PRIDE PXD019926: none of 7,913 MS2 scans had the voltage of the
+/// MS1 scan before them, all their master scan's).
+#[derive(Default, Debug)]
+pub struct ScanVoltages(HashMap<usize, HashMap<String, f32>>);
+
+impl ScanVoltages {
+    /// Record the voltages of the MSn scans (MS2 and up) of `spectra`
+    pub fn record(&mut self, spectra: &[RawSpectrum]) {
+        for s in spectra.iter().filter(|s| s.ms_level >= 2) {
+            if let Some(cv) = s.faims_cv {
+                self.0.entry(s.file_id).or_default().insert(s.id.clone(), cv);
+            }
+        }
+    }
+
+    /// The voltage of scan `scan` of file `file`, if it has one
+    pub fn get(&self, file: usize, scan: &str) -> Option<f32> {
+        self.0.get(&file)?.get(scan).copied()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// One run's MS1 scans at one FAIMS compensation voltage (all of them
@@ -111,10 +142,17 @@ impl<'a> Ms1Index<'a> {
         self.runs.get(file).map_or_else(Vec::new, |r| r.iter().filter_map(|s| s.cv).collect())
     }
 
-    /// The FAIMS compensation voltage of an MS2 scan of `file` at `rt`: that
-    /// of the run's last MS1 scan at or before it, its parent (a FAIMS method
-    /// acquires each voltage's MS1 scan and the MS2 scans it selects
-    /// together), else of the run's first MS1 scan; `None` without FAIMS
+    /// Whether the run has MS1 scans at FAIMS compensation voltage `cv`
+    pub fn has_voltage(&self, file: usize, cv: f32) -> bool {
+        self.series(file, Some(cv)).is_some()
+    }
+
+    /// The FAIMS compensation voltage of an MS2 scan of `file` at `rt` from
+    /// the timing alone: that of the run's last MS1 scan at or before it
+    /// (its parent on an Orbitrap Exploris, which acquires each voltage's MS1
+    /// scan and then the MS2 scans it selects; not on a Fusion Lumos, see
+    /// [`ScanVoltages`]), else of the run's first MS1 scan; `None` without
+    /// FAIMS
     pub fn faims_cv(&self, file: usize, rt: f32) -> Option<f32> {
         let series = self.runs.get(file)?;
         if series.iter().all(|s| s.cv.is_none()) {
@@ -237,12 +275,21 @@ pub trait RawRun: Send + Sync {
 pub struct Ms1Source<'a> {
     index: Ms1Index<'a>,
     raw: Vec<Option<Box<dyn RawRun + 'a>>>,
+    /// The MS2 scans' own FAIMS voltages ([`Self::with_scan_voltages`])
+    scans: Option<&'a ScanVoltages>,
 }
 
 impl<'a> Ms1Source<'a> {
     /// Every run from its MS1 spectra
     pub fn new(spectra: &'a [ProcessedSpectrum], n_files: usize) -> Self {
-        Ms1Source { index: Ms1Index::new(spectra, n_files), raw: (0..n_files).map(|_| None).collect() }
+        Ms1Source { index: Ms1Index::new(spectra, n_files), raw: (0..n_files).map(|_| None).collect(), scans: None }
+    }
+
+    /// Give identifications their MS2 scan's own FAIMS voltage
+    /// ([`Self::faims_cv`])
+    pub fn with_scan_voltages(mut self, scans: &'a ScanVoltages) -> Self {
+        self.scans = Some(scans);
+        self
     }
 
     /// Read run `file` from its raw data instead
@@ -266,14 +313,17 @@ impl<'a> Ms1Source<'a> {
         self.is_raw(file) || self.index.has_mobility(file)
     }
 
-    /// The FAIMS compensation voltage of an MS2 scan of `file` at `rt`
-    /// ([`Ms1Index::faims_cv`]; a raw run, timsTOF, has none)
-    pub fn faims_cv(&self, file: usize, rt: f32) -> Option<f32> {
+    /// The FAIMS compensation voltage of MS2 scan `scan` of `file` at `rt`:
+    /// the scan's own ([`Self::with_scan_voltages`]) when the run has MS1
+    /// scans at it, else the one its timing gives ([`Ms1Index::faims_cv`]);
+    /// `None` for a run without FAIMS and for a raw (timsTOF) run
+    pub fn faims_cv(&self, file: usize, scan: &str, rt: f32) -> Option<f32> {
         if self.is_raw(file) {
-            None
-        } else {
-            self.index.faims_cv(file, rt)
+            return None;
         }
+        let by_time = self.index.faims_cv(file, rt)?;
+        let own = self.scans.and_then(|v| v.get(file, scan)).filter(|&cv| self.index.has_voltage(file, cv));
+        Some(own.unwrap_or(by_time))
     }
 
     /// The run's FAIMS compensation voltages (none without FAIMS)
@@ -897,6 +947,38 @@ pub(crate) mod tests {
         assert!(detect(&index, &q, 10.0, 3, 2).is_some());
         q.faims_cv = Some(-40.0);
         assert!(detect(&index, &q, 10.0, 3, 2).is_none());
+    }
+
+    /// A Fusion Lumos FAIMS method acquires the next voltage's MS1 scan
+    /// before the MS2 scans of the voltage before it: an MS2 scan at 4.005
+    /// min follows the -60 V MS1 scan of 4.00 min but was taken at -40 V
+    #[test]
+    fn an_identification_takes_its_ms2_scans_voltage() {
+        let spectra = faims_run();
+        let scan = |id: &str, level: u8, cv: Option<f32>| RawSpectrum {
+            ms_level: level,
+            id: id.to_string(),
+            faims_cv: cv,
+            ..Default::default()
+        };
+        let mut scans = ScanVoltages::default();
+        scans.record(&[scan("ms1", 1, Some(-60.0)), scan("none", 2, None)]);
+        assert!(scans.is_empty(), "MS1 scans and scans without a voltage are not recorded");
+        scans.record(&[scan("a", 2, Some(-40.0)), scan("b", 2, Some(-45.0)), scan("c", 3, Some(-80.0))]);
+        assert_eq!((scans.get(0, "a"), scans.get(0, "c"), scans.get(1, "a")), (Some(-40.0), Some(-80.0), None));
+
+        // by its timing alone it would be the -60 V scan's
+        let source = Ms1Source::new(&spectra, 1);
+        assert_eq!(source.faims_cv(0, "a", 4.005), Some(-60.0));
+        let source = Ms1Source::new(&spectra, 1).with_scan_voltages(&scans);
+        assert_eq!(source.faims_cv(0, "a", 4.005), Some(-40.0));
+        // a voltage the run has no MS1 scans at, or a scan not recorded: the timing's
+        assert_eq!(source.faims_cv(0, "b", 4.005), Some(-60.0));
+        assert_eq!(source.faims_cv(0, "unknown", 4.005), Some(-60.0));
+        // a run without FAIMS has none, whatever its scans recorded
+        let plain = run(0, 1500.0, 2, 4.0, 1e6, ENVELOPE);
+        let source = Ms1Source::new(&plain, 1).with_scan_voltages(&scans);
+        assert_eq!(source.faims_cv(0, "a", 4.005), None);
     }
 
     #[test]

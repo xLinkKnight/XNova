@@ -10,19 +10,27 @@ use sage_cloudpath::FileFormat;
 use sage_core::formula::{FormulaSource, ModFormulas};
 use sage_core::lfq::{Peak, PrecursorId};
 use sage_core::ml::retention_alignment::Alignment;
-use sage_core::ms1quant::{Ms1Source, TimsMs1};
+use sage_core::ms1quant::{Ms1Source, ScanVoltages, TimsMs1};
 use sage_core::scoring::Feature;
 use sage_core::spectrum::ProcessedSpectrum;
 use std::collections::{BTreeMap, HashMap};
 
 impl Runner {
+    /// The MS2 scans' FAIMS voltages recorded as the files were read, for
+    /// [`Runner::ms1_source`]
+    pub(super) fn recorded_voltages(&self) -> std::sync::MutexGuard<'_, ScanVoltages> {
+        self.scan_voltages.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Where label-free quantification reads each run's MS1 traces: its MS1
     /// spectra, or for a timsTOF run (`timstof_ms1: "raw"`, the default) its
     /// raw ion events, on the m/z scale its spectra were read on (its
-    /// measured precursor error taken off, as from them)
-    pub(super) fn ms1_source<'a>(&self, ms1: &'a [ProcessedSpectrum]) -> Ms1Source<'a> {
+    /// measured precursor error taken off, as from them); FAIMS runs at the
+    /// voltage of each identification's MS2 scan (`voltages`,
+    /// [`Runner::recorded_voltages`])
+    pub(super) fn ms1_source<'a>(&self, ms1: &'a [ProcessedSpectrum], voltages: &'a ScanVoltages) -> Ms1Source<'a> {
         let n_files = self.parameters.mzml_paths.len();
-        let mut source = Ms1Source::new(ms1, n_files);
+        let mut source = Ms1Source::new(ms1, n_files).with_scan_voltages(voltages);
         if self.parameters.quant.lfq_settings.timstof_ms1 != TimsMs1::Raw {
             return source;
         }
@@ -113,8 +121,10 @@ impl Runner {
         let lfq = &self.parameters.quant.lfq_settings;
         let n_files = self.parameters.mzml_paths.len();
         let formulas = self.mod_formulas();
-        let source = self.ms1_source(ms1);
-        let inputs = sage_core::ms1quant::linear::inputs(&self.database, features, lfq, &formulas, |run, rt| source.faims_cv(run, rt));
+        let voltages = self.recorded_voltages();
+        let source = self.ms1_source(ms1, &voltages);
+        let inputs =
+            sage_core::ms1quant::linear::inputs(&self.database, features, lfq, &formulas, |run, scan, rt| source.faims_cv(run, scan, rt));
         let quantified =
             sage_core::ms1quant::quantify(&inputs.analytes, &inputs.identifications, &source, n_files, alignments, lfq);
         let s = &quantified.summary;

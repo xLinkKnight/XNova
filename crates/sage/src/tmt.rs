@@ -335,6 +335,9 @@ pub struct Isolation {
     /// The window's bounds, m/z
     pub lo: f32,
     pub hi: f32,
+    /// The MS2 scan's FAIMS compensation voltage (`None` without FAIMS):
+    /// purity is read in the MS1 scan before it at this voltage
+    pub faims_cv: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -452,7 +455,7 @@ fn isolation_of(spectrum: &RawSpectrum, default_half: f32) -> Option<Isolation> 
         Some(window) => window.bounds(target),
         None => (target - default_half, target + default_half),
     };
-    Some(Isolation { rt: spectrum.scan_start_time, target, lo, hi })
+    Some(Isolation { rt: spectrum.scan_start_time, target, lo, hi, faims_cv: spectrum.faims_cv })
 }
 
 /// Read the reporter ions of a batch of raw spectra (MS2 and MS3 of one or
@@ -632,32 +635,43 @@ pub fn quantify(
         .collect()
 }
 
-/// The MS1 scans of each run by time, to find the one before an MS2 scan
+/// The MS1 scans of each run by time, to find the one before an MS2 scan:
+/// all of them, and those of each FAIMS compensation voltage (one series,
+/// `None`, without FAIMS)
 pub struct Ms1Lookup<'a> {
     runs: HashMap<usize, Vec<(f32, &'a ProcessedSpectrum)>>,
+    voltages: HashMap<(usize, Option<i32>), Vec<(f32, &'a ProcessedSpectrum)>>,
 }
 
 impl<'a> Ms1Lookup<'a> {
     /// The runs' MS1 scans; those with ion mobility (timsTOF frames) are left
     /// out: their peaks are not one MS1 spectrum's
     pub fn new(ms1: &'a [ProcessedSpectrum]) -> Self {
+        use crate::ms1quant::trace::voltage_key;
         let mut runs: HashMap<usize, Vec<(f32, &ProcessedSpectrum)>> = HashMap::new();
+        let mut voltages: HashMap<(usize, Option<i32>), Vec<(f32, &ProcessedSpectrum)>> = HashMap::new();
         for s in ms1.iter().filter(|s| s.level == 1 && s.mobilities.is_empty()) {
             runs.entry(s.file_id).or_default().push((s.scan_start_time, s));
+            voltages.entry((s.file_id, voltage_key(s.faims_cv))).or_default().push((s.scan_start_time, s));
         }
-        for v in runs.values_mut() {
+        for v in runs.values_mut().chain(voltages.values_mut()) {
             v.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
-        Self { runs }
+        Self { runs, voltages }
     }
 
     pub fn has_run(&self, file: usize) -> bool {
         self.runs.contains_key(&file)
     }
 
-    /// The last MS1 scan of `file` at or before `rt`
-    pub fn before(&self, file: usize, rt: f32) -> Option<&'a ProcessedSpectrum> {
-        let scans = self.runs.get(&file)?;
+    /// The last MS1 scan of `file` at or before `rt` at FAIMS compensation
+    /// voltage `cv` (the MS2 scan's own; on a FAIMS run the other voltages'
+    /// scans hold other ions, and a Fusion Lumos method acquires the next
+    /// voltage's MS1 scan before the MS2 scans of the voltage before it), of
+    /// any voltage when the run has no MS1 scan at `cv`
+    pub fn before(&self, file: usize, rt: f32, cv: Option<f32>) -> Option<&'a ProcessedSpectrum> {
+        let key = (file, crate::ms1quant::trace::voltage_key(cv));
+        let scans = self.voltages.get(&key).or_else(|| self.runs.get(&file))?;
         let n = scans.partition_point(|(t, _)| *t <= rt);
         n.checked_sub(1).map(|i| scans[i].1)
     }
@@ -666,10 +680,11 @@ impl<'a> Ms1Lookup<'a> {
 /// Precursor purity (IonQuant's and Philosopher's definition, Chang et al.
 /// 2026): the share of the MS1 intensity in the isolation window that is the
 /// precursor's, its isotope peaks within `ppm` of the m/z of a peptide of
-/// neutral `mass` and `charge` (in the last MS1 scan before the MS2 scan).
-/// `None` without that MS1 scan; 0 when the window holds no peak.
+/// neutral `mass` and `charge` (in the last MS1 scan before the MS2 scan, at
+/// its FAIMS voltage: [`Ms1Lookup::before`]). `None` without that MS1 scan;
+/// 0 when the window holds no peak.
 pub fn purity(lookup: &Ms1Lookup, file: usize, isolation: &Isolation, mass: f32, charge: u8, ppm: f32) -> Option<f32> {
-    let ms1 = lookup.before(file, isolation.rt)?;
+    let ms1 = lookup.before(file, isolation.rt, isolation.faims_cv)?;
     Some(window_purity(ms1, isolation.lo, isolation.hi, mass, charge, ppm))
 }
 
@@ -886,11 +901,32 @@ mod test {
         let p = window_purity(&ms1, 500.5, 502.5, mass, 2, 10.0);
         assert!((p - 0.9).abs() < 1e-6, "{p}");
         // the lookup takes the MS1 scan before the MS2 scan
-        let spectra = vec![ms1];
+        let spectra = vec![ms1.clone()];
         let lookup = Ms1Lookup::new(&spectra);
-        let iso = Isolation { rt: 1.5, target: 501.0, lo: 500.5, hi: 502.5 };
+        let iso = Isolation { rt: 1.5, target: 501.0, lo: 500.5, hi: 502.5, faims_cv: None };
         assert!((purity(&lookup, 0, &iso, mass, 2, 10.0).unwrap() - 0.9).abs() < 1e-6);
         assert!(purity(&lookup, 0, &Isolation { rt: 0.5, ..iso }, mass, 2, 10.0).is_none());
         assert_eq!(window_purity(&spectra[0], 600.0, 601.0, mass, 2, 10.0), 0.0);
+
+        // FAIMS, as a Fusion Lumos acquires it: the -40 V MS1 scan (1.0 min),
+        // then the -60 V one (1.2 min, another ion in the window), then the
+        // -40 V MS2 scan (1.5 min): its purity is the -40 V scan's
+        let other = ProcessedSpectrum {
+            id: "ms1b".into(),
+            scan_start_time: 1.2,
+            masses: [501.2f32, 503.0].iter().map(|m| m - PROTON).collect(),
+            intensities: vec![50.0, 100.0],
+            charges: vec![1; 2],
+            faims_cv: Some(-60.0),
+            ..ms1.clone()
+        };
+        let faims = vec![ProcessedSpectrum { faims_cv: Some(-40.0), ..ms1 }, other];
+        let lookup = Ms1Lookup::new(&faims);
+        let at = |cv: Option<f32>| purity(&lookup, 0, &Isolation { faims_cv: cv, ..iso }, mass, 2, 10.0).unwrap();
+        assert!((at(Some(-40.0)) - 0.9).abs() < 1e-6);
+        assert_eq!(at(Some(-60.0)), 0.0, "the -60 V scan holds none of the precursor");
+        // a voltage without MS1 scans, or none: the last MS1 scan of any voltage
+        assert_eq!(at(Some(-80.0)), 0.0);
+        assert_eq!(at(None), 0.0);
     }
 }
