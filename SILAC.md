@@ -112,7 +112,11 @@ peak is one (at least `min_scans` MS1 scans with its monoisotopic peak,
 `min_isotopes` isotopes and an isotope envelope at the min spectral angle) and
 where its trace follows the most intense channel's (Pearson correlation at least
 `min_channel_correlation`, default 0; -1 turns it off): labels co-elute, so a
-trace that does not follow is another ion or noise. With `requantify` (default) a
+trace that does not follow is another ion or noise. A channel whose
+monoisotopic peak lies one to five isotope spacings above another channel's,
+within twice the MS1 tolerance (Lys4 above light: 4.0251 Da, 0.012 Da off four
+spacings), sits on that channel's isotope peak, and its monoisotopic peak is
+left out of the ratio. With `requantify` (default) a
 species identified in one channel only is quantified in the others too; without
 it, a channel keeps its intensity only in the runs that identified it. Runs are
 aligned on species identified in several runs. FAIMS runs are traced at the

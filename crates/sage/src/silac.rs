@@ -825,7 +825,26 @@ fn weighted_median(points: &mut Vec<(f64, f64)>) -> Option<f64> {
 /// On PRIDE PXD022659 (SILAC dilutions, 70 to 10% heavy) it took the peptide
 /// ratios' mean absolute deviation from 0.36-0.69 to 0.35-0.68 and put the
 /// 30% and 10% heavy medians 0.04-0.09 closer to the design.
-fn robust_areas(grid: &Grid, traces: &Traces, n_ch: usize) -> Option<Vec<f64>> {
+/// Channels whose monoisotopic peak sits on an isotope peak of a lighter
+/// channel: 1 to 5 isotope spacings above it, within twice the MS1 tolerance
+/// `ppm` (the d4 form of a labelled linker: 4.0251 Da, 0.012 Da off four
+/// spacings, 3.3 ppm at 3.5 kDa; Lys4 likewise). Their monoisotopic peak is
+/// left out of the ratios, as XiQ leaves it out (Fischer et al., J Proteomics
+/// 2013)
+fn overlapped(masses: &[f32], ppm: f32) -> Vec<bool> {
+    masses
+        .iter()
+        .map(|&m| {
+            masses.iter().any(|&lighter| {
+                let d = m - lighter;
+                let n = (d / NEUTRON).round();
+                (1.0..=5.0).contains(&n) && (d - n * NEUTRON).abs() <= 2.0 * ppm * 1e-6 * m
+            })
+        })
+        .collect()
+}
+
+fn robust_areas(grid: &Grid, traces: &Traces, n_ch: usize, overlap: &[bool]) -> Option<Vec<f64>> {
     let (left, right) = traces.window?;
     let rows = traces.dot_product.rows;
     let cols = traces.dot_product.cols as isize;
@@ -851,6 +870,10 @@ fn robust_areas(grid: &Grid, traces: &Traces, n_ch: usize) -> Option<Vec<f64>> {
             let row = run * n_ch + c;
             let mut points = Vec::new();
             for &k in &isotopes {
+                // a monoisotopic peak on another channel's isotope peak
+                if k == 0 && (overlap.get(c).copied().unwrap_or(false) || overlap.get(best).copied().unwrap_or(false)) {
+                    continue;
+                }
                 for i in left..=right {
                     let (a, b) = (value(reference, k, i), value(row, k, i));
                     if a > 0.0 && b > 0.0 {
@@ -878,6 +901,7 @@ fn align(
     ms1: &[ProcessedSpectrum],
     n_files: usize,
     method: crate::ml::retention_alignment::AlignmentMethod,
+    offset: &dyn Fn(u8) -> f32,
 ) -> Vec<Alignment> {
     let mut max_rt = vec![0.0f32; n_files];
     for s in ms1 {
@@ -899,7 +923,7 @@ fn align(
     for members in species {
         let mut per_file: HashMap<usize, f32> = HashMap::new();
         for &i in members {
-            per_file.entry(ids[i].file_id).or_insert(ids[i].rt / max_rt[ids[i].file_id]);
+            per_file.entry(ids[i].file_id).or_insert((ids[i].rt - offset(ids[i].channel)) / max_rt[ids[i].file_id]);
         }
         if per_file.len() < 2 {
             continue;
@@ -961,7 +985,11 @@ struct Seen {
 /// weaker channels by their robust ratio to a run's most intense one
 /// ([`robust_areas`]), and a weaker channel whose trace correlates less than
 /// `min_channel_correlation` with the most intense one's is left out of that
-/// run. With `details`, each channel's scans, isotopes,
+/// run. `channel_rt`: each channel's retention time relative to the first
+/// (minutes; empty: they co-elute, as SILAC labels do). A deuterated label
+/// (an isotope-labelled linker's heavy form) elutes earlier: its channel is
+/// traced at that offset, so that all channels share the peak. With
+/// `details`, each channel's scans, isotopes,
 /// apex, envelope divergence and the channels' correlations are measured too
 /// (a second pass over the MS1 spectra), and a channel keeps its intensity in
 /// a run only where its own peak passes [`ChannelPeak::passes`].
@@ -972,6 +1000,7 @@ pub fn quantify(
     n_files: usize,
     precursor_charge: (u8, u8),
     details: bool,
+    channel_rt: &[f32],
 ) -> Vec<SilacQuant> {
     if ids.is_empty() || ms1.is_empty() || n_files == 0 {
         return Vec::new();
@@ -988,7 +1017,9 @@ pub fn quantify(
         });
         species[slot].push(i);
     }
-    let alignments = align(ids, &species, ms1, n_files, lfq.alignment);
+    // each channel in the first one's time (deuterated labels elute earlier)
+    let offset = |c: u8| channel_rt.get(c as usize).copied().unwrap_or(0.0);
+    let alignments = align(ids, &species, ms1, n_files, lfq.alignment, &offset);
     // FAIMS: each species at the voltages it was identified at (in any run;
     // none known: every MS1 scan, as without FAIMS)
     let voltages: Vec<HashSet<i32>> = species
@@ -1015,7 +1046,7 @@ pub fn quantify(
     let mut ranges = Vec::new();
     for (s, members) in species.iter().enumerate() {
         let reference = &ids[members[0]];
-        let rt = aligned(&alignments[reference.file_id], reference.rt);
+        let rt = aligned(&alignments[reference.file_id], reference.rt - offset(reference.channel));
         let (mobility_lo, mobility_hi) = if reference.ims > 0.0 {
             Tolerance::Pct(-lfq.mobility_pct_tolerance, lfq.mobility_pct_tolerance).bounds(reference.ims)
         } else {
@@ -1048,11 +1079,13 @@ pub fn quantify(
     let grids: DashMap<usize, Grid, fnv::FnvBuildHasher> = DashMap::default();
     ms1.par_iter().for_each(|spectrum| {
         let Some(a) = alignments.get(spectrum.file_id) else { return };
-        let rt = aligned(a, spectrum.scan_start_time);
+        // the scan's time in each channel's frame
+        let rts: Vec<f32> = (0..n_ch).map(|c| aligned(a, spectrum.scan_start_time - offset(c as u8))).collect();
         let cv = voltage_key(spectrum.faims_cv);
         for (k, (&mass, &intensity)) in spectrum.masses.iter().zip(spectrum.intensities.iter()).enumerate() {
             let mobility = spectrum.mobilities.get(k).copied();
             for r in hits(&ranges, max_width, mass, mobility) {
+                let rt = rts[r.channel];
                 if (rt - r.rt).abs() > RT_TOL || !at_voltage(r.species, cv) {
                     continue;
                 }
@@ -1082,7 +1115,8 @@ pub fn quantify(
             let mut traces = grid.summarize_traces();
             // a run's channels co-elute: one time warp for all of them
             let (peak, flat) = traces.integrate_grouped(lfq, n_ch)?;
-            let mut flat = robust_areas(&grid, &traces, n_ch).unwrap_or(flat);
+            let overlap = overlapped(&ids[species[s][0]].masses, lfq.ppm_tolerance);
+            let mut flat = robust_areas(&grid, &traces, n_ch, &overlap).unwrap_or(flat);
             // co-eluting channels rise and fall together: a weaker channel
             // whose trace does not follow the run's strongest one is another
             // ion (or noise), and is not quantified in that run
@@ -1130,7 +1164,7 @@ pub fn quantify(
         let seen: Vec<Mutex<Vec<Seen>>> = found.iter().map(|_| Mutex::new(vec![Seen::default(); n_files * n_ch])).collect();
         ms1.par_iter().for_each(|spectrum| {
             let Some(a) = alignments.get(spectrum.file_id) else { return };
-            let rt = aligned(a, spectrum.scan_start_time);
+            let rts: Vec<f32> = (0..n_ch).map(|c| aligned(a, spectrum.scan_start_time - offset(c as u8))).collect();
             let cv = voltage_key(spectrum.faims_cv);
             let mut here: Vec<(usize, usize, usize, f32)> = Vec::new();
             for (k, (&mass, &intensity)) in spectrum.masses.iter().zip(spectrum.intensities.iter()).enumerate() {
@@ -1142,6 +1176,7 @@ pub fn quantify(
                     let Some(&f) = at.get(&r.species) else { continue };
                     let slot = spectrum.file_id * n_ch + r.channel;
                     let Some(bounds) = found[f].1.peak.files.get(slot) else { continue };
+                    let rt = rts[r.channel];
                     if rt < bounds.start_rt - half_bin || rt > bounds.end_rt + half_bin {
                         continue;
                     }
@@ -1181,7 +1216,7 @@ pub fn quantify(
                                 scans: v.scans[0],
                                 isotopes: v.scans.iter().filter(|&&n| n > 0).count() as u8,
                                 apex_rt: match total > 0.0 {
-                                    true => alignments[run].inverse(quant.peak.files[slot].apex_rt),
+                                    true => alignments[run].inverse(quant.peak.files[slot].apex_rt) + offset(ch as u8),
                                     false => f32::NAN,
                                 },
                                 kl,
@@ -1459,7 +1494,7 @@ mod test {
             faims_cv: None,
         };
         let lfq = LfqSettings { spectral_angle: 0.5, ..Default::default() };
-        let found = quantify(std::slice::from_ref(&id), &lfq, &ms1, 1, (charge, charge), false);
+        let found = quantify(std::slice::from_ref(&id), &lfq, &ms1, 1, (charge, charge), false, &[]);
         assert_eq!(found.len(), 1);
         let a = &found[0].areas[0];
         let r = ratio(a[1], a[0]).unwrap();
@@ -1501,7 +1536,7 @@ mod test {
         long.push(ProcessedSpectrum { scan_start_time: 100.0, masses: vec![], intensities: vec![], charges: vec![], ..long[0].clone() });
         let ms1 = long;
         let ion = Identified { charge: Some(charge), rt: 50.0, ..id.clone() };
-        let found = quantify(std::slice::from_ref(&ion), &lfq, &ms1, 1, (1, 4), true);
+        let found = quantify(std::slice::from_ref(&ion), &lfq, &ms1, 1, (1, 4), true, &[]);
         assert_eq!(found.len(), 1);
         let a = &found[0].areas[0];
         assert!((ratio(a[1], a[0]).unwrap() - 2.0).abs() < 0.1, "{a:?}");
@@ -1525,7 +1560,7 @@ mod test {
         assert!(kept[0].correlations[0][0].is_nan());
         // a charge that was not traced finds nothing
         let other = Identified { charge: Some(3), ..ion };
-        assert!(quantify(&[other], &lfq, &ms1, 1, (1, 4), true).is_empty());
+        assert!(quantify(&[other], &lfq, &ms1, 1, (1, 4), true, &[]).is_empty());
     }
 
     /// FAIMS: a species is traced in the MS1 scans of its own voltage. Here
@@ -1583,16 +1618,26 @@ mod test {
             faims_cv: Some(-40.0),
         };
         let lfq = LfqSettings { spectral_angle: 0.5, ..Default::default() };
-        let found = quantify(std::slice::from_ref(&ion), &lfq, &ms1, 1, (1, 4), true);
+        let found = quantify(std::slice::from_ref(&ion), &lfq, &ms1, 1, (1, 4), true, &[]);
         assert_eq!(found.len(), 1);
         let a = &found[0].areas[0];
         let r = ratio(a[1], a[0]).unwrap();
         assert!((r - 2.0).abs() < 0.15, "heavy / light at -40 V: {r} ({a:?})");
         // traced over both voltages (no voltage known), the other ion counts
         let blind = Identified { faims_cv: None, ..ion };
-        let found = quantify(&[blind], &lfq, &ms1, 1, (1, 4), true);
+        let found = quantify(&[blind], &lfq, &ms1, 1, (1, 4), true, &[]);
         let a = &found[0].areas[0];
         assert!(ratio(a[1], a[0]).unwrap() > 5.0, "{a:?}");
+    }
+
+    /// A d4 label's monoisotopic peak sits on light's fourth isotope; Lys8 /
+    /// Arg10 and Lys8 over Lys4 do not overlap at 5 ppm
+    #[test]
+    fn overlapping_isotopes() {
+        let light = 3500.0f32;
+        assert_eq!(overlapped(&[light, light + 4.025107], 5.0), vec![false, true]);
+        assert_eq!(overlapped(&[light, light + 8.014199], 5.0), vec![false, false]);
+        assert_eq!(overlapped(&[1500.0, 1500.0 + 4.025107, 1500.0 + 8.014199], 5.0), vec![false, true, false]);
     }
 
     /// IonQuant's label notation: residues, n, c and *, masses; read and written

@@ -56,9 +56,26 @@ pub(super) struct TmtDesign {
     pub annotation: Vec<Vec<ChannelAnnotation>>,
     /// Per plex, per channel: the column name in the reports (unique)
     pub columns: Vec<Vec<String>>,
+    /// Hyperplexing (SILAC labels on top of the isobaric ones): the MS1
+    /// labels' names, each with sub-plexes of its own; empty without
+    pub label_names: Vec<String>,
 }
 
 impl TmtDesign {
+    /// The report column of channel `c` of sub-plex `sp` of plex `k`: the
+    /// channel's sample, and with hyperplexing its MS1 label
+    pub fn column(&self, k: usize, sp: usize, c: usize) -> String {
+        match self.label_names.get(self.plexes[k].subplexes[sp].label as usize) {
+            Some(label) if self.hyperplexed() => format!("{}_{label}", self.columns[k][c]),
+            _ => self.columns[k][c].clone(),
+        }
+    }
+
+    /// Is this a hyperplexed design?
+    pub fn hyperplexed(&self) -> bool {
+        self.label_names.len() > 1
+    }
+
     /// The reports' channel columns: (plex, sub-plex, position in the
     /// sub-plex, label channel), the reference sample's left out
     pub fn reported(&self, reference: Reference) -> Vec<(usize, usize, usize, usize)> {
@@ -290,6 +307,9 @@ impl Runner {
                 .collect();
             annotation.push(row);
         }
+        // hyperplexing: each SILAC label gets the plex's sub-plexes
+        let label_names: Vec<String> = self.database.silac.as_ref().map(|l| l.names.clone()).unwrap_or_default();
+        let n_labels = label_names.len().max(1);
         // sub-plexes, their channels (NA left out) and reference samples
         let counts = label.subplexes();
         let tags = [ts.ref_tag.trim().to_string(), ts.ref_d_tag.trim().to_string()];
@@ -319,7 +339,9 @@ impl Runner {
                 } else {
                     None
                 };
-                subplexes.push(Subplex { channels: used, reference });
+                for l in 0..n_labels {
+                    subplexes.push(Subplex { channels: used.clone(), reference, label: l as u8 });
+                }
                 offset += count;
             }
             plexes.push(Plex { name: name.clone(), subplexes });
@@ -338,7 +360,14 @@ impl Runner {
                 row.iter().map(|a| if seen[&a.sample] > 1 { format!("{}_{plex}", a.sample) } else { a.sample.clone() }).collect()
             })
             .collect();
-        Ok(TmtDesign { label, channels, plexes, run_plex, annotation, columns })
+        if label_names.len() > 1 {
+            log::info!(
+                "hyperplexing: the {} channels of each plex for each SILAC label ({}): each PSM fills its own label's",
+                label.name(),
+                label_names.join(", ")
+            );
+        }
+        Ok(TmtDesign { label, channels, plexes, run_plex, annotation, columns, label_names })
     }
 
     /// The reporters as TMT-Integrator takes them: S/N with `sn` (a Thermo
@@ -472,7 +501,10 @@ impl Runner {
             } else {
                 1
             };
-            let (is_labelled, overlabelled) = labelled(peptide, db, &tags);
+            // hyperplexing: a heavy residue's TMT is one modification with its
+            // SILAC label; the light form shows the tag alone
+            let light = db.silac.as_ref().map(|l| l.unlabel(peptide));
+            let (is_labelled, overlabelled) = labelled(light.as_ref().unwrap_or(peptide), db, &tags);
             // FragPipe's contaminant tag, and the excluded accessions (TMT-Integrator
             // checks the razor protein)
             let excluded = protein.contains("contam_") || excluded_prefixes.iter().any(|x| protein.contains(x.as_str()));
@@ -504,6 +536,7 @@ impl Runner {
                 intensities: values,
                 resolution,
                 snr,
+                label: db.silac_channel(f.peptide_idx).unwrap_or(0),
             });
             meta.push(PsmMeta {
                 feature: *f,
@@ -677,7 +710,11 @@ impl Runner {
                 }
                 Level::Protein => m.protein.clone(),
                 Level::Peptide => format!("{id}%{sequence}"),
-                Level::ModifiedPeptide => format!("{id}%{}", peptide.display(&db.modifications)),
+                // hyperplexing: the label-free form, whose labels are sub-plexes
+                Level::ModifiedPeptide => match &db.silac {
+                    Some(labels) => format!("{id}%{}", labels.unlabel(peptide).display(&db.modifications)),
+                    None => format!("{id}%{}", peptide.display(&db.modifications)),
+                },
                 Level::MultiSite | Level::SingleSite => {
                     if m.sites.is_empty() {
                         continue;
@@ -940,6 +977,9 @@ impl Runner {
         .iter()
         .map(|s| s.to_string())
         .collect();
+        if design.hyperplexed() {
+            header.push("label".into());
+        }
         header.extend(design.channels.iter().map(|c| format!("intensity_{c}")));
         let labels = psms.iter().any(|p| !p.resolution.is_empty());
         if labels {
@@ -967,6 +1007,9 @@ impl Runner {
                 format!("{sum:.1}"),
                 fates[i].label().to_string(),
             ];
+            if design.hyperplexed() {
+                row.push(design.label_names.get(p.label as usize).cloned().unwrap_or_default());
+            }
             row.extend(p.intensities.iter().map(|v| format!("{v:.1}")));
             if labels {
                 if p.resolution.is_empty() {
@@ -989,10 +1032,25 @@ impl Runner {
         let mut w = csv::WriterBuilder::new().delimiter(b'\t').from_writer(Vec::new());
         w.write_record(["plex", "channel", "sample", "sample_name", "condition", "replicate"])?;
         for (k, plex) in design.plexes.iter().enumerate() {
-            for c in plex.channels() {
-                let a = &design.annotation[k][c];
-                let (condition, replicate) = condition_and_replicate(a, &plex.name);
-                w.write_record([plex.name.as_str(), a.channel.as_str(), design.columns[k][c].as_str(), a.sample.as_str(), condition.as_str(), replicate.as_str()])?;
+            for (sp, subplex) in plex.subplexes.iter().enumerate() {
+                for &c in &subplex.channels {
+                    let a = &design.annotation[k][c];
+                    let (mut condition, replicate) = condition_and_replicate(a, &plex.name);
+                    let mut sample_name = a.sample.clone();
+                    // hyperplexing: each label's channels are samples of their own
+                    if let Some(label) = design.label_names.get(subplex.label as usize).filter(|_| design.hyperplexed()) {
+                        condition = format!("{condition}_{label}");
+                        sample_name = format!("{sample_name}_{label}");
+                    }
+                    w.write_record([
+                        plex.name.as_str(),
+                        a.channel.as_str(),
+                        design.column(k, sp, c).as_str(),
+                        sample_name.as_str(),
+                        condition.as_str(),
+                        replicate.as_str(),
+                    ])?;
+                }
             }
         }
         let path = self.make_path(format!("{REPORT_DIR}/experiment_annotation.tsv"));
@@ -1026,7 +1084,8 @@ impl Runner {
             let modified = peptide.display(&db.modifications).to_string();
             let plex = &design.plexes[p.plex];
             let run = filenames.get(p.run).cloned().unwrap_or_default();
-            for subplex in &plex.subplexes {
+            for subplex in plex.subplexes.iter().filter(|sp| sp.label == p.label) {
+                let label = design.label_names.get(subplex.label as usize).filter(|_| design.hyperplexed());
                 for &c in &subplex.channels {
                     let a = &design.annotation[p.plex][c];
                     let reference = s.reference == Reference::Sample && subplex.reference == Some(c);
@@ -1042,8 +1101,8 @@ impl Runner {
                         "1",
                         run.as_str(),
                         &fraction[p.run].to_string(),
-                        a.channel.as_str(),
-                        condition.as_str(),
+                        &label.map_or(a.channel.clone(), |l| format!("{}_{l}", a.channel)),
+                        &label.map_or(condition.clone(), |l| format!("{condition}_{l}")),
                         replicate.as_str(),
                         &if v > 0.0 { format!("{v:.2}") } else { "NA".into() },
                     ])?;
@@ -1204,6 +1263,7 @@ impl Runner {
                 intensities: values,
                 resolution,
                 snr,
+                label: db.silac_channel(m.alpha).unwrap_or(0),
             });
         }
         let (fates, thresholds) = tmti::filter(&psms, &design.plexes, &s);
@@ -1354,7 +1414,8 @@ impl Runner {
                 continue;
             }
             let plex = &design.plexes[p.plex];
-            for subplex in &plex.subplexes {
+            for subplex in plex.subplexes.iter().filter(|sp| sp.label == p.label) {
+                let label = design.label_names.get(subplex.label as usize).filter(|_| design.hyperplexed());
                 for &c in &subplex.channels {
                     let a = &design.annotation[p.plex][c];
                     let reference = s.reference == Reference::Sample && subplex.reference == Some(c);
@@ -1370,8 +1431,8 @@ impl Runner {
                         "1",
                         r.file.as_str(),
                         &fraction[p.run].to_string(),
-                        a.channel.as_str(),
-                        condition.as_str(),
+                        &label.map_or(a.channel.clone(), |l| format!("{}_{l}", a.channel)),
+                        &label.map_or(condition.clone(), |l| format!("{condition}_{l}")),
                         replicate.as_str(),
                         &if v > 0.0 { format!("{v:.2}") } else { "NA".into() },
                     ])?;
@@ -1484,11 +1545,17 @@ pub(super) fn report_bytes(ctx: &LevelContext, header: &[&str], groups: &[Group]
     let mut w = csv::WriterBuilder::new().delimiter(b'\t').flexible(true).from_writer(Vec::new());
     let mut head: Vec<String> = header.iter().map(|h| h.to_string()).collect();
     head.push("ReferenceIntensity".into());
-    head.extend(columns.iter().map(|&(k, _, _, c)| ctx.design.columns[k][c].clone()));
+    head.extend(columns.iter().map(|&(k, sp, _, c)| ctx.design.column(k, sp, c)));
     if ctx.tmt.print_ref_intensity {
         for (k, plex) in ctx.design.plexes.iter().enumerate() {
             for sp in 0..plex.subplexes.len() {
-                let suffix = if plex.subplexes.len() > 1 { format!("_{}", sp + 1) } else { String::new() };
+                let labels = ctx.design.label_names.len().max(1);
+                let suffix = match ctx.design.label_names.get(plex.subplexes[sp].label as usize) {
+                    Some(label) if ctx.design.hyperplexed() && plex.subplexes.len() > labels => format!("_{}_{label}", sp / labels + 1),
+                    Some(label) if ctx.design.hyperplexed() => format!("_{label}"),
+                    _ if plex.subplexes.len() > 1 => format!("_{}", sp + 1),
+                    _ => String::new(),
+                };
                 head.push(format!("RefInt_{}{suffix}", ctx.design.plexes[k].name));
             }
         }

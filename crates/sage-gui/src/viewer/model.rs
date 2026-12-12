@@ -66,6 +66,9 @@ pub struct Match {
     /// column (`[1] PEPK [2] KPEP | 1:K4-2:K1; …`); empty otherwise
     pub topology: String,
     pub species: String,
+    /// Made with the heavy form of an isotope-labelled linker
+    /// (`linker_label` heavy)
+    pub heavy_linker: bool,
 }
 
 /// The peptides of a `species` column and its links as 0-based
@@ -472,7 +475,7 @@ impl Results {
                     sites: links.iter().flat_map(|&(a, sa, b, sb)| [(a, sa), (b, sb)]).collect(),
                     links,
                     linker: linker_name(&settings),
-                    linker_mass: settings.linker_mass() as f64,
+                    linker_mass: settings.linker_mass_for(m.heavy_linker as u8) as f64,
                     stubs: stubs_of(&settings),
                     stub_peptides: Vec::new(),
                     peptides: peptides.iter().map(|p| rewrite(p, &[], &self.mod_masses)).collect(),
@@ -511,7 +514,7 @@ impl Results {
             links: vec![(sites[0].0, sites[0].1, sites[1].0, sites[1].1)],
             sites,
             linker: linker_name(&settings),
-            linker_mass: settings.linker_mass() as f64,
+            linker_mass: settings.linker_mass_for(m.heavy_linker as u8) as f64,
             stubs,
             stub_peptides,
             peptides: Vec::new(),
@@ -526,7 +529,7 @@ impl Results {
         let term = self
             .crosslink
             .as_ref()
-            .map_or_else(|| "XLMOD:02001".to_string(), CrosslinkSettings::proforma_linker);
+            .map_or_else(|| "XLMOD:02001".to_string(), |c| c.proforma_linker_for(m.heavy_linker as u8));
         let linker = format!("{term}#XL1");
         let site = |s: usize| s.saturating_sub(1);
         match m.kind {
@@ -924,6 +927,7 @@ fn parse_linear(text: &str) -> Vec<Match> {
             intra_protein: false,
             topology: String::new(),
             species: String::new(),
+            heavy_linker: false,
         })
         .collect()
 }
@@ -970,6 +974,7 @@ fn parse_crosslinks(text: &str) -> Vec<Match> {
                 intra_protein: field(&f, &col, "intra_protein") == "true",
                 topology: if kind == Kind::Multi { field(&f, &col, "topology").to_string() } else { String::new() },
                 species: if kind == Kind::Multi { field(&f, &col, "species").to_string() } else { String::new() },
+                heavy_linker: field(&f, &col, "linker_label") == "heavy",
             }
         })
         .collect()
@@ -1981,6 +1986,7 @@ pub(crate) mod test {
             intra_protein: false,
             topology: "a1b1c".into(),
             species: species.into(),
+            heavy_linker: false,
         };
         assert_eq!(m.title(), "a1b1c GLEKVSTAAMQR – AEFGHDSTWKLMNPQSTVKGYEDFAR – TDYHFPNEWKLIR");
         let proforma = results.proforma(&m);
@@ -2023,6 +2029,7 @@ pub(crate) mod test {
             intra_protein: false,
             topology: String::new(),
             species: species.into(),
+            heavy_linker: false,
         }
     }
 
@@ -2144,6 +2151,7 @@ pub(crate) mod test {
             intra_protein: false,
             topology: "a1b1c".into(),
             species: MULTI_SPECIES.into(),
+            heavy_linker: false,
         };
         let link = results.link(&m).unwrap();
         let stub = |name: &str| link.stubs.iter().find(|s| s.name == name).unwrap().mass;

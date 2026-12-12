@@ -2362,6 +2362,63 @@ light per run; `crosslinks_silac_residue_pairs.tsv` and
 proteins, per sample of the experiment design, each channel's summed intensity
 and the median ratio of its species to light. See [SILAC.md](SILAC.md).
 
+**Isotope-labelled crosslinkers** (quantitative crosslinking with a light
+and a heavy, deuterated form of the linker, e.g. BS3-d0/d4: the two samples are
+crosslinked with one form each and mixed):
+
+```json
+"crosslink": { "reagent": "bs3", "heavy_linker": 4.025107 }
+```
+
+`heavy_linker` is the heavy form's extra mass (Da): 4.025107 for BS3-d4 and
+BS2G-d4, 12.075321 for DSS-d12 (sage-gui: Crosslinking tab, **Isotope-labelled
+linker**, with d4 and d12 buttons). Non-cleavable linkers only.
+
+- **Search.** Every spectrum is searched with each form, and the two forms'
+  matches compete for it: each crosslink, loop-link and multivalent species
+  is one linker molecule per link, all light or all heavy. The search takes
+  twice as long. `crosslinks.sage.tsv` gets a `linker_label` column (light,
+  heavy), and the exports carry each match's own linker mass: xiVIEW's
+  `CrossLinkerModMass`, the mzid donor (a search modification `xl_donor_heavy`
+  for the heavy form), ProXL's crosslink masses and linker mass, and the
+  Annotated spectra viewer. Monolinks are linear peptides: add the heavy
+  form's monolink masses as variable modifications too (BS3: hydrolysed
+  +156.078644 and +160.103751) to identify them; they are not quantified as
+  pairs.
+- **Quantification.** Both forms of each identified species are traced in MS1,
+  at its mass and at its mass plus `heavy_linker` per link, as SILAC channels
+  are (`lfq_settings`: Re-quantify, Min channel correlation, Min scans, Min
+  isotopes, the MS1 tolerance; [SILAC.md](SILAC.md)), into
+  `crosslinks.linker_labels.tsv` (each species' light and heavy intensity and
+  heavy/light ratio per run), `crosslinks_linker_labels_residue_pairs.tsv` and
+  `crosslinks_linker_labels_protein_pairs.tsv`.
+- **The deuterium effect.** A deuterated form elutes earlier, so the heavy form
+  is traced at an offset: from 0 towards the time between the two forms'
+  identifications (the median over the species identified in both forms in one
+  run, which runs ahead of the peaks), in 2-s steps, the offset at which the
+  most species have both forms quantified. The log gives it.
+- **Overlapping isotopes.** The d4 form is 4.0251 Da heavier, 0.012 Da off four
+  isotope spacings, so its monoisotopic peak sits on the light form's fourth
+  isotope (a third of the monoisotopic peak at 3.5 kDa). Its monoisotopic peak
+  is left out of the ratio, as XiQ leaves it out (Fischer et al., J Proteomics
+  2013, doi:10.1016/j.jprot.2013.03.005).
+
+Checked on PRIDE PXD004107 (human serum albumin cross-linked with BS3-d0 and
+BS3-d4 mixed 1:1, 1:2 and 1:4, three runs each, LTQ Orbitrap Velos; Fischer et
+al. 2013 and Chen et al., Mol Cell Proteomics 2016, doi:10.1074/mcp.M115.056481):
+all nine runs in one search gave 1,686 crosslink-spectrum matches and 184 unique
+crosslinks at 1% FDR, and 48 to 95 crosslinked species with a heavy/light ratio
+per run (the heavy form traced 8 s earlier; its identifications ran 22 s ahead).
+Median log2 heavy/light of the species, three runs pooled: -0.27, +0.88 and
++1.91 for 1:1, 1:2 and 1:4 (median absolute deviation 0.81, 0.66, 0.65); of the
+residue pairs (35 to 53 per run): -0.31, +0.88 and +1.86 (0.43, 0.49, 0.39).
+The paper's manual quantitation of five cross-links per run gave -0.27, 0.99
+and 1.96, its XiQ -0.36, 0.75 and 1.81, MaxQuant -0.74, 0.15 and 1.19: the 1:1
+sample's offset of about -0.27 is the sample's. Species with 30 CSMs or more lie
+closer (median absolute deviation 0.38, 90% within 2-fold); loop-links scatter
+more than crosslinks. A higher Min channel correlation (0.5) did not tighten
+them.
+
 **Isotope-labelled proteins.** Proteins expressed in ¹⁵N and/or ¹³C media
 (`database.labelled_proteins`) are searched labelled; a labelled lysine still
 links, and crosslinks between labelled and unlabelled proteins are found

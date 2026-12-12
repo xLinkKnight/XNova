@@ -35,6 +35,16 @@ pub(crate) fn isobaric_sections(ui: &mut Ui, s: &mut Settings) {
         if s.tmt == Tmt::None {
             return;
         }
+        if s.labels.enabled {
+            row(ui, "Hyperplexing", "SILAC (or dimethyl) labels on top of the isobaric ones (MS1 quantification, \
+                Mode labeling): each MS1 label gets the plex's channels as sub-plexes of its own, which only its \
+                PSMs fill (a light PSM's reporters are the light samples', a heavy one's the heavy samples'), as \
+                TMT-Integrator's light_subplex and heavy_subplex do. The reports get a column per channel and label \
+                (<sample>_<label>); a peptide's light and heavy forms are one entry. With Normalization None and the \
+                MS1 reference intensities, the light and heavy abundances of a channel add up to its sample, so \
+                their share follows the labelling (e.g. protein turnover in dynamic SILAC).",
+                |ui| ui.label("each SILAC label gets the plex's channels"));
+        }
         if !s.tmt.has_masses() {
             let names = s.tmt.channels(&s.iso.reporter_mz);
             let hint = if s.tmt == Tmt::Custom {

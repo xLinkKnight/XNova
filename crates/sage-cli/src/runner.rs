@@ -891,10 +891,14 @@ impl Runner {
                 (true, false, true) => "; ETD/EThcD search of the released peptides",
             };
             info!(
-                "crosslinker: {} ({:.4} Da{}) on {}; loop-links {}; multivalent {}{}{}",
+                "crosslinker: {} ({:.4} Da{}{}) on {}; loop-links {}; multivalent {}{}{}",
                 name,
                 xl.linker_mass(),
                 if xl.is_cleavable() { ", MS-cleavable" } else { "" },
+                match xl.heavy_linker {
+                    Some(shift) => format!(", isotope-labelled: heavy form +{shift:.4} Da"),
+                    None => String::new(),
+                },
                 sites,
                 if xl.loop_links { "on" } else { "off" },
                 match xl.multivalent {

@@ -179,11 +179,20 @@ fn residue_pair(ctx: &ExportContext, m: &CrosslinkMatch) -> (ResiduePair, &'stat
     (ResiduePair { proteins_a: a.0, position_a: a.1, proteins_b: b.0, position_b: b.1 }, kind)
 }
 
+/// Where a crosslinked species' channels come from
+enum Channels<'a> {
+    /// SILAC (or dimethyl) labels on its peptides
+    Silac(&'a Labels),
+    /// The light and heavy forms of an isotope-labelled linker
+    /// (`heavy_linker`, the heavy form's extra mass per link)
+    Linker(f32),
+}
+
 /// Crosslink matches to quantify (a species whose peptides are in different
 /// channels is not), and how many such mixed matches there were
 fn crosslink_ids(
     db: &IndexedDatabase,
-    labels: &Labels,
+    channels_of: &Channels,
     matches: &[CrosslinkMatch],
     settings: &CrosslinkSettings,
     q: f32,
@@ -199,13 +208,25 @@ fn crosslink_ids(
             Some(s) => s.peptides.clone(),
             None => std::iter::once(m.alpha).chain(m.beta).collect(),
         };
-        let channels: BTreeSet<u8> = peptides.iter().filter_map(|&p| db.silac_channel(p)).collect();
-        if channels.len() > 1 {
-            mixed += 1;
-        }
-        let (Some(&channel), 1) = (channels.iter().next(), channels.len()) else { continue };
-        let lights: Vec<Peptide> = peptides.iter().map(|&p| labels.unlabel(&db[p])).collect();
         let links = m.species.as_ref().map_or(1, |s| s.links.len()) as u16;
+        let (channel, lights, species_masses) = match channels_of {
+            Channels::Silac(labels) => {
+                let channels: BTreeSet<u8> = peptides.iter().filter_map(|&p| db.silac_channel(p)).collect();
+                if channels.len() > 1 {
+                    mixed += 1;
+                }
+                let (Some(&channel), 1) = (channels.iter().next(), channels.len()) else { continue };
+                let lights: Vec<Peptide> = peptides.iter().map(|&p| labels.unlabel(&db[p])).collect();
+                let species_masses = masses(labels, &lights, settings.linker_mass() * links as f32);
+                (channel, lights, species_masses)
+            }
+            // each link one linker molecule: all light or all heavy
+            Channels::Linker(shift) => {
+                let lights: Vec<Peptide> = peptides.iter().map(|&p| db[p].clone()).collect();
+                let light = lights.iter().map(|p| p.monoisotopic).sum::<f32>() + settings.linker_mass() * links as f32;
+                (m.linker_label, lights, vec![light, light + shift * links as f32])
+            }
+        };
         let mut shown: Vec<String> = lights.iter().map(|p| p.display(&db.modifications).to_string()).collect();
         let kind = match m.kind {
             LinkKind::Inter => "crosslink",
@@ -226,7 +247,7 @@ fn crosslink_ids(
             rt: m.rt,
             ims: m.ims,
             score: m.hyperscore as f32,
-            masses: masses(labels, &lights, settings.linker_mass() * links as f32),
+            masses: species_masses,
             envelope: envelope(lights.iter().map(|p| &p.sequence[..]), (linker_c * links, linker_s * links)),
             charge: None,
             faims_cv: voltage(m.file_id, &m.spec_id, m.rt),
@@ -235,6 +256,55 @@ fn crosslink_ids(
         csms.push(index);
     }
     (ids, named, csms, mixed)
+}
+
+/// How much later the heavy form of an isotope-labelled linker elutes than
+/// the light one (minutes; deuterated forms come out earlier, so negative),
+/// and from how many species: the median, over the species identified in
+/// both forms in one run, of the heavy identifications' median retention time
+/// less the light ones'. 0 from none.
+fn linker_rt_offset(ids: &[Identified]) -> (f32, usize) {
+    let mut times: HashMap<(&str, usize), [Vec<f32>; 2]> = HashMap::new();
+    for id in ids.iter().filter(|id| id.channel <= 1) {
+        times.entry((id.key.as_str(), id.file_id)).or_default()[id.channel as usize].push(id.rt);
+    }
+    let median = |v: &mut Vec<f32>| -> f32 {
+        v.sort_by(f32::total_cmp);
+        let n = v.len();
+        if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }
+    };
+    let mut diffs: Vec<f32> = times
+        .into_values()
+        .filter(|[l, h]| !l.is_empty() && !h.is_empty())
+        .map(|[mut l, mut h]| median(&mut h) - median(&mut l))
+        .collect();
+    match diffs.len() {
+        0 => (0.0, 0),
+        n => (median(&mut diffs), n),
+    }
+}
+
+/// The heavy form's retention-time offset (minutes) at which the most
+/// species have both forms quantified, the weaker following the stronger's
+/// trace (`min_channel_correlation`), and how many: offsets from 0 to 1.5
+/// times `by_ids` (the identifications' estimate, [`linker_rt_offset`]), in
+/// steps of 2 s; ties go to the offset nearer 0. The identifications run
+/// ahead of the peaks: on PRIDE PXD004107 (BS3-d0/d4) the heavy forms were
+/// identified 26 s before the light ones, and their peaks came out 10 to 15 s
+/// before.
+fn best_linker_offset(ids: &[Identified], lfq: &sage_core::lfq::LfqSettings, ms1: &[ProcessedSpectrum], n_files: usize, charge: (u8, u8), by_ids: f32) -> (f32, usize) {
+    let step = 2.0 / 60.0;
+    let steps = ((1.5 * by_ids.abs()) / step).ceil() as usize;
+    let mut best = (0.0f32, 0usize);
+    for k in 0..=steps {
+        let offset = by_ids.signum() * k as f32 * step;
+        let quants = silac::quantify(ids, lfq, ms1, n_files, charge, false, &[0.0, offset]);
+        let both = quants.iter().filter(|q| q.areas.iter().any(|a| a.len() >= 2 && a[0] > 0.0 && a[1] > 0.0)).count();
+        if both > best.1 {
+            best = (offset, both);
+        }
+    }
+    best
 }
 
 /// A float cell, empty when there is none
@@ -556,7 +626,7 @@ impl Runner {
         }
         // each channel's own peak must be one (min scans, min isotopes, min
         // spectral angle), as in the label tables
-        let mut quants = silac::quantify(&ids, lfq, ms1, filenames.len(), self.parameters.precursor_charge, true);
+        let mut quants = silac::quantify(&ids, lfq, ms1, filenames.len(), self.parameters.precursor_charge, true, &[]);
         if !lfq.requantify {
             silac::keep_identified(&mut quants, &ids);
         }
@@ -603,7 +673,7 @@ impl Runner {
     ) -> anyhow::Result<Vec<Url>> {
         let lfq = &self.parameters.quant.lfq_settings;
         let ions = identified(labels, psms, true);
-        let mut quants = silac::quantify(&ions, lfq, ms1, filenames.len(), self.parameters.precursor_charge, true);
+        let mut quants = silac::quantify(&ions, lfq, ms1, filenames.len(), self.parameters.precursor_charge, true, &[]);
         if !lfq.requantify {
             silac::keep_identified(&mut quants, &ions);
         }
@@ -666,22 +736,51 @@ impl Runner {
         ms1: &[ProcessedSpectrum],
         filenames: &[String],
     ) -> anyhow::Result<Vec<Url>> {
-        let Some(labels) = self.database.silac.clone() else { return Ok(Vec::new()) };
+        let silac_labels = self.database.silac.clone();
+        // SILAC labels, or an isotope-labelled linker's light and heavy forms
+        let (channels_of, names, stem, what) = match (&silac_labels, settings.heavy_linker) {
+            (Some(labels), _) => (Channels::Silac(labels), labels.names.clone(), "silac", "SILAC"),
+            (None, Some(shift)) => {
+                (Channels::Linker(shift), vec!["light".to_string(), "heavy".to_string()], "linker_labels", "labelled linker")
+            }
+            (None, None) => return Ok(Vec::new()),
+        };
         let lfq = &self.parameters.quant.lfq_settings;
         let voltages = self.recorded_voltages();
         let source = sage_core::ms1quant::Ms1Source::new(ms1, filenames.len()).with_scan_voltages(&voltages);
-        let (ids, named, csms, mixed) = crosslink_ids(&self.database, &labels, matches, settings, lfq.peptide_q_value, &|f, s, rt| {
+        let (ids, named, csms, mixed) = crosslink_ids(&self.database, &channels_of, matches, settings, lfq.peptide_q_value, &|f, s, rt| {
             source.faims_cv(f, s, rt)
         });
         drop(source);
         drop(voltages);
-        let mut quants = silac::quantify(&ids, lfq, ms1, filenames.len(), self.parameters.precursor_charge, true);
+        // a deuterated linker form elutes earlier: its offset, from the
+        // crosslinks identified in both forms
+        let channel_rt = match channels_of {
+            Channels::Linker(_) => {
+                let (by_ids, pairs) = linker_rt_offset(&ids);
+                let (offset, both) = best_linker_offset(&ids, lfq, ms1, filenames.len(), self.parameters.precursor_charge, by_ids);
+                match pairs {
+                    0 => log::info!("{what}: no crosslink identified in both forms in one run: the forms are traced as co-eluting"),
+                    n => log::info!(
+                        "{what}: the heavy form elutes {:.1} s {} the light one: the offset with the most species quantified in both \
+                         forms ({both}); their identifications, {:.1} s apart (median of {n} crosslinks identified in both forms in one run), \
+                         bound the search",
+                        (offset * 60.0).abs(),
+                        if offset < 0.0 { "before" } else { "after" },
+                        (by_ids * 60.0).abs()
+                    ),
+                }
+                vec![0.0, offset]
+            }
+            Channels::Silac(_) => Vec::new(),
+        };
+        let mut quants = silac::quantify(&ids, lfq, ms1, filenames.len(), self.parameters.precursor_charge, true, &channel_rt);
         if !lfq.requantify {
             silac::keep_identified(&mut quants, &ids);
         }
-        let path = self.make_path("crosslinks.silac.tsv");
-        sage_cloudpath::write_bytes_sync(&path, species_tsv(&quants, &ids, &named, &labels.names, filenames, true)?)?;
-        log::info!("SILAC: {} crosslinked species quantified ({} identifications)", quants.len(), ids.len());
+        let path = self.make_path(&format!("crosslinks.{stem}.tsv"));
+        sage_cloudpath::write_bytes_sync(&path, species_tsv(&quants, &ids, &named, &names, filenames, true)?)?;
+        log::info!("{what}: {} crosslinked species quantified ({} identifications)", quants.len(), ids.len());
         if mixed > 0 {
             log::info!("SILAC: {mixed} crosslink matches join peptides of different channels (mixed crosslinks): not quantified");
         }
@@ -693,14 +792,14 @@ impl Runner {
             })
             .collect();
         let design = design(filenames, &self.parameters.quant.experiments);
-        let (residues, proteins, n_residues, n_proteins) = pair_tables(&quants, &pairs, &labels.names, &design)?;
-        let residue_path = self.make_path("crosslinks_silac_residue_pairs.tsv");
+        let (residues, proteins, n_residues, n_proteins) = pair_tables(&quants, &pairs, &names, &design)?;
+        let residue_name = format!("crosslinks_{stem}_residue_pairs.tsv");
+        let residue_path = self.make_path(&residue_name);
         sage_cloudpath::write_bytes_sync(&residue_path, residues)?;
-        let protein_path = self.make_path("crosslinks_silac_protein_pairs.tsv");
+        let protein_name = format!("crosslinks_{stem}_protein_pairs.tsv");
+        let protein_path = self.make_path(&protein_name);
         sage_cloudpath::write_bytes_sync(&protein_path, proteins)?;
-        log::info!(
-            "- crosslink SILAC tables: {n_residues} residue pairs (crosslinks_silac_residue_pairs.tsv), {n_proteins} protein pairs (crosslinks_silac_protein_pairs.tsv)"
-        );
+        log::info!("- crosslink {what} tables: {n_residues} residue pairs ({residue_name}), {n_proteins} protein pairs ({protein_name})");
         Ok(vec![path, residue_path, protein_path])
     }
 }

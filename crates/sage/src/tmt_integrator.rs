@@ -170,11 +170,16 @@ impl Default for IntegratorSettings {
 
 /// One sub-plex of a plex: its channels (indices into the label type's
 /// channels, those annotated NA left out) and, with a reference sample, the
-/// reference channel (an index into the label type's channels)
+/// reference channel (an index into the label type's channels). Hyperplexing
+/// (an MS1 label, SILAC, on top of the isobaric one): each MS1 label has
+/// sub-plexes of its own (`label`, the SILAC channel), which only that
+/// label's PSMs fill, as TMT-Integrator's `light_subplex`, `medium_subplex`
+/// and `heavy_subplex` do
 #[derive(Clone, Debug, PartialEq)]
 pub struct Subplex {
     pub channels: Vec<usize>,
     pub reference: Option<usize>,
+    pub label: u8,
 }
 
 /// A plex: the runs (fractions) of one experiment, labelled together
@@ -222,6 +227,9 @@ pub struct QuantPsm {
     pub ms1: f64,
     /// Every channel of the label type
     pub intensities: Vec<f32>,
+    /// Hyperplexing: the PSM's MS1 label (SILAC channel; 0 without one): its
+    /// reporters are its label's sub-plexes' ([`Subplex::label`])
+    pub label: u8,
     /// Each channel's resolution and S/N, empty when unknown
     pub resolution: Vec<f32>,
     pub snr: Vec<f32>,
@@ -268,8 +276,13 @@ impl Fate {
     }
 }
 
+/// The channels of a PSM's own sub-plexes (its MS1 label's, hyperplexing)
+fn own_channels<'a>(p: &'a QuantPsm, plex: &'a Plex) -> impl Iterator<Item = usize> + 'a {
+    plex.subplexes.iter().filter(move |sp| sp.label == p.label).flat_map(|sp| sp.channels.iter().copied())
+}
+
 fn plex_sum(p: &QuantPsm, plex: &Plex) -> f64 {
-    plex.channels().map(|c| p.intensities.get(c).copied().unwrap_or(0.0) as f64).sum()
+    own_channels(p, plex).map(|c| p.intensities.get(c).copied().unwrap_or(0.0) as f64).sum()
 }
 
 /// Step 1: each PSM's fate, and each plex's intensity threshold
@@ -326,7 +339,7 @@ pub fn filter(psms: &[QuantPsm], plexes: &[Plex], s: &IntegratorSettings) -> (Ve
             }
             // every sub-plex's reference above 0, a virtual one too (no reporter
             // signal: TMT-Integrator's passReferenceCriteria)
-            if plex.subplexes.iter().any(|sp| {
+            if plex.subplexes.iter().filter(|sp| sp.label == p.label).any(|sp| {
                 let raw: Vec<f64> = sp.channels.iter().map(|&c| p.intensities.get(c).copied().unwrap_or(0.0) as f64).collect();
                 let sample = sp.reference.map(|r| p.intensities.get(r).copied().unwrap_or(0.0) as f64);
                 reference_of(&raw, s.reference, sample) <= 0.0
@@ -363,11 +376,11 @@ fn passes_resolution_snr(p: &QuantPsm, plex: &Plex, s: &IntegratorSettings) -> b
     if p.snr.is_empty() || p.resolution.is_empty() {
         return true;
     }
-    let snr: f64 = plex.channels().map(|c| p.snr.get(c).copied().unwrap_or(0.0) as f64).sum();
+    let snr: f64 = own_channels(p, plex).map(|c| p.snr.get(c).copied().unwrap_or(0.0) as f64).sum();
     if snr < s.min_snr as f64 {
         return false;
     }
-    !plex.channels().any(|c| {
+    !own_channels(p, plex).any(|c| {
         let (res, sn) = (p.resolution.get(c).copied().unwrap_or(0.0), p.snr.get(c).copied().unwrap_or(0.0));
         res > 0.0 && res < s.min_resolution && sn >= 1.0
     })
@@ -450,6 +463,12 @@ pub fn ratios(psms: &[QuantPsm], fates: &[Fate], plexes: &[Plex], s: &Integrator
             let mut values = Vec::with_capacity(plex.subplexes.len());
             let mut ref_intensity = Vec::with_capacity(plex.subplexes.len());
             for sp in &plex.subplexes {
+                // hyperplexing: another MS1 label's sub-plex, not this PSM's
+                if sp.label != p.label {
+                    values.push(vec![f64::NAN; sp.channels.len()]);
+                    ref_intensity.push(0.0);
+                    continue;
+                }
                 let raw: Vec<f64> = sp.channels.iter().map(|&c| p.intensities.get(c).copied().unwrap_or(0.0) as f64).collect();
                 let reference = reference_of(&raw, s.reference, sp.reference.map(|r| p.intensities.get(r).copied().unwrap_or(0.0) as f64));
                 let v: Vec<f64> = match s.analysis {
@@ -1097,7 +1116,7 @@ mod tests {
     use super::*;
 
     fn plex(n: usize, reference: Option<usize>) -> Plex {
-        Plex { name: "p".into(), subplexes: vec![Subplex { channels: (0..n).collect(), reference }] }
+        Plex { name: "p".into(), subplexes: vec![Subplex { channels: (0..n).collect(), reference, label: 0 }] }
     }
 
     fn psm(plex: usize, run: usize, ion: u64, intensities: Vec<f32>) -> QuantPsm {
@@ -1119,7 +1138,39 @@ mod tests {
             intensities,
             resolution: Vec::new(),
             snr: Vec::new(),
+            label: 0,
         }
+    }
+
+    /// Hyperplexing: a light and a heavy (SILAC) sub-plex of the same TMT
+    /// channels; each PSM fills its own label's, and a group gets both
+    #[test]
+    fn hyperplexing_fills_each_labels_subplexes() {
+        let both = Plex {
+            name: "p".into(),
+            subplexes: vec![
+                Subplex { channels: vec![0, 1, 2], reference: None, label: 0 },
+                Subplex { channels: vec![0, 1, 2], reference: None, label: 1 },
+            ],
+        };
+        let s = IntegratorSettings { reference: Reference::Average, min_percent: 0.0, best_psm: false, ..Default::default() };
+        let light = psm(0, 0, 1, vec![100.0, 200.0, 400.0]);
+        let heavy = QuantPsm { label: 1, ion: 2, ms1: 5e5, ..psm(0, 0, 2, vec![400.0, 200.0, 100.0]) };
+        let psms = vec![light, heavy];
+        let plexes = vec![both];
+        let (fates, _) = filter(&psms, &plexes, &s);
+        assert_eq!(fates, vec![Fate::Used, Fate::Used]);
+        let rows = ratios(&psms, &fates, &plexes, &s);
+        // the light PSM: its values in sub-plex 0, none in the heavy one
+        assert!(rows[0].values[0].iter().all(|v| v.is_finite()) && rows[0].values[1].iter().all(|v| v.is_nan()));
+        assert!(rows[1].values[0].iter().all(|v| v.is_nan()) && rows[1].values[1].iter().all(|v| v.is_finite()));
+        assert!(rows[0].ref_intensity[1] == 0.0 && rows[1].ref_intensity[0] == 0.0);
+        let groups = aggregate(&psms, &rows, &[Some(7), Some(7)], &plexes, &s);
+        assert_eq!(groups.len(), 1);
+        let g = &groups[0];
+        // light rises across the channels, heavy falls
+        assert!(g.values[0][0][2] > g.values[0][0][0] && g.values[0][1][2] < g.values[0][1][0], "{:?}", g.values);
+        assert!(g.ref_intensity[0][0] > 0.0 && g.ref_intensity[0][1] > 0.0);
     }
 
     #[test]

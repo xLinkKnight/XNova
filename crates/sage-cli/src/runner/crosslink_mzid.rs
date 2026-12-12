@@ -167,9 +167,11 @@ fn search_modification(fixed: bool, mass: f32, residues: &str, rule: Option<(&st
 
 /// `<SearchModification>`s of one linker end (Sage site notation: residue
 /// letters, `[` protein N-terminus, `]` protein C-terminus)
-fn linker_end(ctx: &ExportContext, donor: bool, sites: &str) -> String {
+fn linker_end(ctx: &ExportContext, donor: bool, sites: &str, heavy: bool) -> String {
     let (role, mass, term) = if donor {
-        ("donor", ctx.settings.linker_mass(), ("MS:1002509", "crosslink donor"))
+        // an isotope-labelled linker's heavy form: a donor of its own mass
+        let role = if heavy { "donor_heavy" } else { "donor" };
+        (role, ctx.settings.linker_mass_for(heavy as u8), ("MS:1002509", "crosslink donor"))
     } else {
         ("acceptor", 0.0, ("MS:1002510", "crosslink acceptor"))
     };
@@ -309,10 +311,11 @@ impl Peptides {
         }
     }
 
-    /// The `<Peptide>` for `p` carrying the given link ends (and its evidence)
-    fn get(&mut self, ctx: &ExportContext, ix: PeptideIx, ends: &[LinkEnd]) -> String {
+    /// The `<Peptide>` for `p` carrying the given link ends (and its
+    /// evidence); `heavy`: the donor is an isotope-labelled linker's heavy form
+    fn get(&mut self, ctx: &ExportContext, ix: PeptideIx, ends: &[LinkEnd], heavy: bool) -> String {
         let p = &ctx.db[ix];
-        let key = format!("{}|{:?}", p.display(&ctx.db.modifications), ends);
+        let key = format!("{}|{:?}|{heavy}", p.display(&ctx.db.modifications), ends);
         if let Some(id) = self.ids.get(&key) {
             return id.clone();
         }
@@ -341,7 +344,8 @@ impl Peptides {
             }
             for &(site, donor, pair) in ends.iter().filter(|e| e.0 as usize == i) {
                 let (role, mass, term) = if donor {
-                    ("donor", ctx.settings.linker_mass(), ("MS:1002509", "crosslink donor"))
+                    let role = if heavy { "donor_heavy" } else { "donor" };
+                    (role, ctx.settings.linker_mass_for(heavy as u8), ("MS:1002509", "crosslink donor"))
                 } else {
                     ("acceptor", 0.0, ("MS:1002510", "crosslink acceptor"))
                 };
@@ -485,12 +489,15 @@ pub fn mzid_xml(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> Option<Strin
                     (beta_ix, m.beta_site, m.alpha, m.alpha_site)
                 };
                 let (d, a) = (&ctx.db[d_ix], &ctx.db[a_ix]);
+                // the light and heavy forms of a labelled linker are two species
+                let heavy = m.linker_label == 1;
+                let form = if heavy { "|heavy" } else { "" };
                 let pair = species(
-                    format!("{}({})", d.display(&ctx.db.modifications), ds),
+                    format!("{}({}){form}", d.display(&ctx.db.modifications), ds),
                     format!("{}({})", a.display(&ctx.db.modifications), as_),
                 );
-                let donor = peptides.get(ctx, d_ix, &[(ds, true, pair)]);
-                let acceptor = peptides.get(ctx, a_ix, &[(as_, false, pair)]);
+                let donor = peptides.get(ctx, d_ix, &[(ds, true, pair)], heavy);
+                let acceptor = peptides.get(ctx, a_ix, &[(as_, false, pair)], heavy);
                 let marker = ms("MS:1002511", "crosslink spectrum identification item", Some(&k.to_string()));
                 item(format!("{sii}_d"), &donor, &peptides, &marker)
                     + &item(format!("{sii}_a"), &acceptor, &peptides, &marker)
@@ -500,8 +507,11 @@ pub fn mzid_xml(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> Option<Strin
                 if reacts_as_first_end(ctx, alpha, second) == Some(true) {
                     std::mem::swap(&mut first, &mut second);
                 }
-                let pair = species(format!("{}({first},{second})", alpha.display(&ctx.db.modifications)), String::new());
-                let pep = peptides.get(ctx, m.alpha, &[(first, true, pair), (second, false, pair)]);
+                let heavy = m.linker_label == 1;
+                let form = if heavy { "|heavy" } else { "" };
+                let pair =
+                    species(format!("{}({first},{second}){form}", alpha.display(&ctx.db.modifications)), String::new());
+                let pep = peptides.get(ctx, m.alpha, &[(first, true, pair), (second, false, pair)], heavy);
                 item(sii, &pep, &peptides, &ms("MS:1003329", "looplink spectrum identification item", None))
             }
         };
@@ -574,8 +584,11 @@ pub fn mzid_xml(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> Option<Strin
     x.push_str("</AdditionalSearchParams><ModificationParams>");
     // the linker: first end (donor) and second end (acceptor)
     let (site1, site2) = end_sites(ctx);
-    x += &linker_end(ctx, true, &site1);
-    x += &linker_end(ctx, false, &site2);
+    x += &linker_end(ctx, true, &site1, false);
+    if ctx.settings.heavy_linker.is_some() {
+        x += &linker_end(ctx, true, &site1, true);
+    }
+    x += &linker_end(ctx, false, &site2, false);
     for &(spec, id) in ctx.static_mods {
         let (residues, rule) = specificity(spec);
         let m = ctx.db.modifications.get(id);

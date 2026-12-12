@@ -309,7 +309,6 @@ pub fn xiview_csv(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> anyhow::Re
         .collect::<Vec<_>>()
         .join(";");
     let tolerance = tolerance_text(ctx.fragment_tol);
-    let linker = ctx.settings.linker_mass();
     let (mut rows, mut loops) = (0, 0);
     for m in matches {
         ctx.progress.add(1);
@@ -353,7 +352,7 @@ pub fn xiview_csv(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> anyhow::Re
             m.charge.to_string(),
             mz(m.expmass, m.charge).to_string(),
             mz(m.calcmass, m.charge).to_string(),
-            linker.to_string(),
+            ctx.settings.linker_mass_for(m.linker_label).to_string(),
             // accepted: every row passes
             "True".to_string(),
             m.rank.to_string(),
@@ -623,6 +622,10 @@ pub fn proxl_xml(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> Option<Stri
         let _ = write!(x, r#" chemical_formula="{f}""#);
     }
     x.push_str("/>");
+    // an isotope-labelled linker's heavy form
+    if ctx.settings.heavy_linker.is_some() {
+        let _ = write!(x, r#"<crosslink_mass mass="{}"/>"#, decimal32(ctx.settings.linker_mass_for(1)));
+    }
     if let Some(stubs) = ctx.settings.stubs() {
         // every stub of every arm (asymmetric linkers such as cliXlink have two sets)
         for m in stubs.arms().iter().flat_map(|arm| arm.all()) {
@@ -672,7 +675,7 @@ pub fn proxl_xml(ctx: &ExportContext, matches: &[CrosslinkMatch]) -> Option<Stri
                 m.charge.max(1),
                 decimal32(m.rt * 60.0),
                 decimal32(mz(m.expmass, m.charge)),
-                decimal32(ctx.settings.linker_mass()),
+                decimal32(ctx.settings.linker_mass_for(m.linker_label)),
             );
             x.push_str("<filterable_psm_annotations>");
             for (name, value) in [
@@ -848,6 +851,7 @@ pub(super) mod test {
             crosslink_q: q,
             species: None,
             fragments: None,
+            linker_label: 0,
         }
     }
 

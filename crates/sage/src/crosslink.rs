@@ -908,7 +908,23 @@ pub struct CrosslinkSettings {
     /// listed. `None`: the one the driver ranks fastest.
     #[serde(skip)]
     pub gpu_device: Option<String>,
+    /// Isotope-labelled crosslinker (quantitative crosslinking): the heavy
+    /// form's mass less the light form's, in Da (BS3-d4 and BS2G-d4:
+    /// 4.025107, DSS-d12: 12.075321). Every crosslink and loop-link is then
+    /// searched with either form (each link is one linker molecule), and both
+    /// forms of each identified species are quantified in MS1, as SILAC
+    /// channels are. Non-cleavable linkers only. `None`: one linker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy_linker: Option<f32>,
+    /// The linker form this search pass uses: 0 for the light form, the
+    /// `heavy_linker` difference for the heavy one (set by the search, not
+    /// configured); added to [`Self::linker_mass`]
+    #[serde(skip)]
+    pub linker_shift: f32,
 }
+
+/// One deuterium less one protium (Da): BS3-d4 is BS3 + 4 of these
+pub const DEUTERIUM_SHIFT: f32 = 1.006_276_7;
 
 impl Default for CrosslinkSettings {
     fn default() -> Self {
@@ -946,16 +962,33 @@ impl Default for CrosslinkSettings {
             precursor_lists: Vec::new(),
             labels: Vec::new(),
             gpu_device: None,
+            heavy_linker: None,
+            linker_shift: 0.0,
         }
     }
 }
 
 impl CrosslinkSettings {
-    /// Mass added to the peptide pair by the linker (DSS/BS3 if nothing is set)
+    /// Mass added to the peptide pair by the linker (DSS/BS3 if nothing is
+    /// set), in the linker form of this search pass (`linker_shift`)
     pub fn linker_mass(&self) -> f32 {
         self.mass
             .or(self.reagent.map(Reagent::mass))
             .unwrap_or(Reagent::Dss.mass())
+            + self.linker_shift
+    }
+
+    /// The linker mass of a match's form (`linker_label`: 0 light, 1 the
+    /// heavy form of an isotope-labelled linker)
+    pub fn linker_mass_for(&self, linker_label: u8) -> f32 {
+        self.linker_mass() + if linker_label == 1 { self.heavy_linker.unwrap_or(0.0) } else { 0.0 }
+    }
+
+    /// These settings for the heavy form of an isotope-labelled linker
+    /// (`heavy_linker`); `None` without one
+    pub fn heavy_form(&self) -> Option<CrosslinkSettings> {
+        let shift = self.heavy_linker?;
+        Some(CrosslinkSettings { linker_shift: shift, ..self.clone() })
     }
 
     /// Stub masses if the linker is MS-cleavable
@@ -1079,6 +1112,14 @@ impl CrosslinkSettings {
         }
         if self.disulfide_etd && !self.is_disulfide() {
             return Err("crosslink.disulfide_etd searches disulfides: it needs `reagent` `disulfide`".into());
+        }
+        if let Some(shift) = self.heavy_linker {
+            if !shift.is_finite() || shift <= 0.0 || shift > 50.0 {
+                return Err(format!("crosslink.heavy_linker: the heavy form's extra mass in Da, above 0 (got {shift})"));
+            }
+            if self.is_cleavable() || self.is_disulfide() {
+                return Err("crosslink.heavy_linker: isotope-labelled linkers are searched for non-cleavable reagents only".into());
+            }
         }
         // `cleavable` may override the stub masses of an MS-cleavable preset
         if self.cleavable.is_some() && self.reagent.is_some_and(|r| r.stubs().is_none()) {
@@ -1228,6 +1269,15 @@ impl CrosslinkSettings {
     /// label): its XLMOD term where ProForma readers such as Annotator know the
     /// term's mass (cleavable ones then also bring their stub forms), otherwise
     /// its formula or mass delta
+    /// [`Self::proforma_linker`] of a match's linker form: the heavy form of
+    /// an isotope-labelled linker as its mass
+    pub fn proforma_linker_for(&self, linker_label: u8) -> String {
+        match (linker_label, self.heavy_linker) {
+            (1, Some(_)) => format!("{:+}", self.linker_mass_for(1)),
+            _ => self.proforma_linker(),
+        }
+    }
+
     pub fn proforma_linker(&self) -> String {
         match (self.reagent, self.mass) {
             (Some(Reagent::Dss), _) | (None, None) => "XLMOD:02001".into(),
@@ -1620,6 +1670,9 @@ pub struct CrosslinkMatch {
     /// them (spectral libraries; see [`CrosslinkScorer::annotate`])
     #[serde(skip)]
     pub fragments: Option<Box<Vec<LinkedFragment>>>,
+    /// Isotope-labelled linker (`heavy_linker`): the form the match was made
+    /// with, 0 light, 1 heavy (always 0 without one)
+    pub linker_label: u8,
 }
 
 impl CrosslinkMatch {
@@ -3581,6 +3634,37 @@ fn leads_over_next(sorted: &[CrosslinkMatch], keep: usize) -> Vec<f64> {
         .collect()
 }
 
+/// One spectrum's matches with the light and with the heavy form of an
+/// isotope-labelled linker (`heavy_linker`; each list best first, as
+/// [`CrosslinkScorer::score`] returns them; the heavy ones are marked
+/// `linker_label` 1 here): merged best first, at most `keep`, ranks renumbered.
+/// A match's lead over the next candidate (`delta_next`) counts the other
+/// form's best match too: as an alternative when it is another crosslink, and
+/// through its own lead when it is the same one in the other form (both
+/// precursors in the isolation window), which is no alternative.
+pub fn merge_linker_forms(light: Vec<CrosslinkMatch>, mut heavy: Vec<CrosslinkMatch>, keep: usize) -> Vec<CrosslinkMatch> {
+    for m in &mut heavy {
+        m.linker_label = 1;
+    }
+    let best = |list: &[CrosslinkMatch]| list.first().map(|m| (link_key(m), m.hyperscore, m.hyperscore - m.delta_next));
+    let (best_light, best_heavy) = (best(&light), best(&heavy));
+    let mut all: Vec<CrosslinkMatch> = light.into_iter().chain(heavy).collect();
+    for m in &mut all {
+        let other = if m.linker_label == 0 { &best_heavy } else { &best_light };
+        if let Some((key, score, next_of_other)) = other {
+            let own_next = m.hyperscore - m.delta_next;
+            let alternative = if *key != link_key(m) { *score } else { *next_of_other };
+            m.delta_next = m.hyperscore - own_next.max(alternative);
+        }
+    }
+    all.sort_by(|a, b| b.hyperscore.total_cmp(&a.hyperscore));
+    all.truncate(keep.max(1));
+    for (i, m) in all.iter_mut().enumerate() {
+        m.rank = i as u32 + 1;
+    }
+    all
+}
+
 /// A pair's partner evidence ([`CrosslinkMatch::partners`] and the
 /// `partner_` fields after it)
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -5203,6 +5287,60 @@ mod test {
             CrosslinkSettings::default().link_site_roles(&p),
             vec![(1, SITE1 | SITE2), (4, SITE1 | SITE2)]
         );
+    }
+
+    /// An isotope-labelled linker: a pair made with the heavy form is found
+    /// by the heavy pass, and the merge keeps it first, marked heavy
+    #[test]
+    fn heavy_linker_form_is_searched() {
+        let (db, a, b) = pair_fixture();
+        let sc = scorer(&db);
+        let cfg = CrosslinkSettings { heavy_linker: Some(4.0 * DEUTERIUM_SHIFT), ..Default::default() };
+        assert!(cfg.validate().is_ok());
+        let heavy = cfg.heavy_form().unwrap();
+        assert!((heavy.linker_mass() - cfg.linker_mass() - 4.025107).abs() < 1e-4);
+        assert_eq!(cfg.linker_mass_for(1), heavy.linker_mass());
+        assert_eq!(cfg.linker_mass_for(0), cfg.linker_mass());
+        let query = linked_spectrum(&db, &a, &b, 3, 9, heavy.linker_mass());
+        let light_hits = CrosslinkScorer::new(&sc, &cfg).score(&query);
+        let heavy_hits = CrosslinkScorer::new(&sc, &heavy).score(&query);
+        assert_eq!(heavy_hits.len(), 1, "{heavy_hits:?}");
+        assert!(heavy_hits[0].precursor_ppm.abs() < 1.0);
+        let merged = merge_linker_forms(light_hits, heavy_hits, 1);
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].linker_label, merged[0].rank), (1, 1));
+        assert_eq!(pair_set(&db, &merged[0]), vec![("GLEKVSTAAMQR".to_string(), 3), ("TDYHFPNEWKLIR".to_string(), 9)]);
+        assert!(cfg.proforma_linker_for(1).starts_with('+') && cfg.proforma_linker_for(0) == cfg.proforma_linker());
+        // cleavable linkers and disulfides are not labelled
+        let dsso = CrosslinkSettings { reagent: Some(Reagent::Dsso), heavy_linker: Some(4.0), ..Default::default() };
+        assert!(dsso.validate().is_err());
+        let bad = CrosslinkSettings { heavy_linker: Some(-1.0), ..Default::default() };
+        assert!(bad.validate().is_err());
+    }
+
+    /// Merging the two forms' matches: the other form's best match is an
+    /// alternative when it is another crosslink, and through its own lead when
+    /// it is the same one
+    #[test]
+    fn merging_linker_forms_counts_the_other_form() {
+        let m = |score: f64, delta: f64, alpha: u32| CrosslinkMatch {
+            kind: LinkKind::Inter,
+            alpha: PeptideIx(alpha),
+            beta: Some(PeptideIx(alpha + 1)),
+            alpha_site: 2,
+            beta_site: 1,
+            hyperscore: score,
+            delta_next: delta,
+            rank: 1,
+            ..Default::default()
+        };
+        let merged = merge_linker_forms(vec![m(30.0, 10.0, 1)], vec![m(25.0, 2.0, 7)], 1);
+        assert_eq!((merged.len(), merged[0].linker_label), (1, 0));
+        assert!((merged[0].delta_next - 5.0).abs() < 1e-9, "{}", merged[0].delta_next);
+        let merged = merge_linker_forms(vec![m(30.0, 10.0, 1)], vec![m(25.0, 2.0, 1)], 1);
+        assert!((merged[0].delta_next - 7.0).abs() < 1e-9, "{}", merged[0].delta_next);
+        let merged = merge_linker_forms(vec![m(20.0, 10.0, 1)], vec![m(25.0, 2.0, 7)], 2);
+        assert_eq!(merged.iter().map(|m| (m.linker_label, m.rank)).collect::<Vec<_>>(), vec![(1, 1), (0, 2)]);
     }
 
     #[test]

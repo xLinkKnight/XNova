@@ -375,9 +375,13 @@ impl Runner {
         }
     }
 
-    /// Whether the crosslink search keeps the MS1 spectra (LFQ, SILAC)
+    /// Whether the crosslink search keeps the MS1 spectra (LFQ, SILAC, an
+    /// isotope-labelled linker)
     fn crosslink_needs_ms1(&self) -> bool {
-        self.parameters.quant.lfq || self.database.silac.is_some() || self.tmt_integrator_on()
+        self.parameters.quant.lfq
+            || self.database.silac.is_some()
+            || self.tmt_integrator_on()
+            || self.parameters.crosslink.as_ref().is_some_and(|c| c.heavy_linker.is_some())
     }
 
     /// Search one chunk's MS2 spectra for crosslinks, adding the candidate
@@ -385,6 +389,7 @@ impl Runner {
     fn search_crosslink_chunk(
         &self,
         xl: &CrosslinkScorer,
+        heavy: Option<&CrosslinkScorer>,
         settings: &CrosslinkSettings,
         msn: &[ProcessedSpectrum],
         files: std::ops::Range<usize>,
@@ -402,7 +407,10 @@ impl Runner {
             None => 0,
         };
         let searched = msn.par_iter().filter(wanted).count() - left_out;
-        let searching = crate::progress::step(format!("crosslink search, {}", self.files_of(msn)), searched, "spectra");
+        // an isotope-labelled linker: each spectrum is searched with both forms
+        let passes = if heavy.is_some() { 2 } else { 1 };
+        let searching =
+            crate::progress::step(format!("crosslink search, {}", self.files_of(msn)), searched * passes, "spectra");
         // all at once: a GPU kernel takes the spectra in batches; in order, so
         // that each file is done before the next
         let spectra: Vec<&ProcessedSpectrum> = msn.par_iter().filter(wanted).filter(|spec| !explained(spec)).collect();
@@ -413,14 +421,27 @@ impl Runner {
             &self.crosslink_files_done,
             self.parameters.mzml_paths.len(),
         );
-        let matches: Vec<CrosslinkMatch> = xl
-            .score_many(&spectra, &|spec| {
-                searching.add(1);
+        let light = xl.score_many(&spectra, &|spec| {
+            searching.add(1);
+            if heavy.is_none() {
                 files_searched.spectrum_done(spec.file_id);
-            })
-            .into_iter()
-            .flatten()
-            .collect();
+            }
+        });
+        let matches: Vec<CrosslinkMatch> = match heavy {
+            None => light.into_iter().flatten().collect(),
+            Some(h) => {
+                let heavy_found = h.score_many(&spectra, &|spec| {
+                    searching.add(1);
+                    files_searched.spectrum_done(spec.file_id);
+                });
+                let keep = self.parameters.report_psms.max(1);
+                light
+                    .into_iter()
+                    .zip(heavy_found)
+                    .flat_map(|(l, h)| sage_core::crosslink::merge_linker_forms(l, h, keep))
+                    .collect()
+            }
+        };
         if let Ok(mut t) = self.timing.lock() {
             t.crosslink += start.elapsed();
         }
@@ -460,6 +481,16 @@ impl Runner {
             let kernel = sage_core::crosslink::make_kernel(&settings, &self.database)
                 .map_err(anyhow::Error::msg)?;
             let xl = CrosslinkScorer::new(&scorer, &settings).with_kernel(kernel.as_deref());
+            // an isotope-labelled linker: its heavy form searched alongside
+            let heavy_settings = settings.heavy_form();
+            let heavy_kernel = match &heavy_settings {
+                Some(h) => sage_core::crosslink::make_kernel(h, &self.database).map_err(anyhow::Error::msg)?,
+                None => None,
+            };
+            let xl_heavy = heavy_settings.as_ref().map(|h| CrosslinkScorer::new(&scorer, h).with_kernel(heavy_kernel.as_deref()));
+            if let Some(shift) = settings.heavy_linker {
+                info!("isotope-labelled linker: each spectrum searched with the light form and the heavy one (+{shift} Da)");
+            }
             if let Some(kernel) = &kernel {
                 info!("crosslink chain scoring backend: {}", kernel.name());
             }
@@ -470,7 +501,7 @@ impl Runner {
                     found.ms1_spectra.extend(ms1);
                 }
                 let files = batch_size * chunk_idx..batch_size * chunk_idx + chunk.len();
-                self.search_crosslink_chunk(&xl, &settings, &msn, files, &mut found);
+                self.search_crosslink_chunk(&xl, xl_heavy.as_ref(), &settings, &msn, files, &mut found);
             }
             found
         };
@@ -504,6 +535,16 @@ impl Runner {
             let kernel = sage_core::crosslink::make_kernel(&settings, &self.database)
                 .map_err(anyhow::Error::msg)?;
             let xl = CrosslinkScorer::new(&scorer, &settings).with_kernel(kernel.as_deref());
+            // an isotope-labelled linker: its heavy form searched alongside
+            let heavy_settings = settings.heavy_form();
+            let heavy_kernel = match &heavy_settings {
+                Some(h) => sage_core::crosslink::make_kernel(h, &self.database).map_err(anyhow::Error::msg)?,
+                None => None,
+            };
+            let xl_heavy = heavy_settings.as_ref().map(|h| CrosslinkScorer::new(&scorer, h).with_kernel(heavy_kernel.as_deref()));
+            if let Some(shift) = settings.heavy_linker {
+                info!("isotope-labelled linker: each spectrum searched with the light form and the heavy one (+{shift} Da)");
+            }
             if let Some(kernel) = &kernel {
                 info!("crosslink chain scoring backend: {}", kernel.name());
             }
@@ -513,7 +554,7 @@ impl Runner {
                 let (ms1, msn) = self.read_search_spectra(chunk, chunk_idx, batch_size);
                 let files = batch_size * chunk_idx..batch_size * chunk_idx + chunk.len();
                 let features = self.search_processed_spectra(&linear, &msn, files.clone());
-                self.search_crosslink_chunk(&xl, &settings, &msn, files, &mut found);
+                self.search_crosslink_chunk(&xl, xl_heavy.as_ref(), &settings, &msn, files, &mut found);
                 results.push(self.complete_features(msn, ms1, features));
             }
             (results.into_iter().collect::<SageResults>(), found)
@@ -576,6 +617,16 @@ impl Runner {
             let scorer = self.crosslink_base_scorer();
             let kernel = sage_core::crosslink::make_kernel(&settings, &self.database).map_err(anyhow::Error::msg)?;
             let xl = CrosslinkScorer::new(&scorer, &settings).with_kernel(kernel.as_deref());
+            // an isotope-labelled linker: its heavy form searched alongside
+            let heavy_settings = settings.heavy_form();
+            let heavy_kernel = match &heavy_settings {
+                Some(h) => sage_core::crosslink::make_kernel(h, &self.database).map_err(anyhow::Error::msg)?,
+                None => None,
+            };
+            let xl_heavy = heavy_settings.as_ref().map(|h| CrosslinkScorer::new(&scorer, h).with_kernel(heavy_kernel.as_deref()));
+            if let Some(shift) = settings.heavy_linker {
+                info!("isotope-labelled linker: each spectrum searched with the light form and the heavy one (+{shift} Da)");
+            }
             if let Some(kernel) = &kernel {
                 info!("crosslink chain scoring backend: {}", kernel.name());
             }
@@ -583,7 +634,7 @@ impl Runner {
             for (chunk_idx, chunk) in self.parameters.mzml_paths.chunks(batch_size).enumerate() {
                 let (_, msn) = self.read_search_spectra(chunk, chunk_idx, batch_size);
                 let files = batch_size * chunk_idx..batch_size * chunk_idx + chunk.len();
-                self.search_crosslink_chunk(&xl, &settings, &msn, files, &mut found);
+                self.search_crosslink_chunk(&xl, xl_heavy.as_ref(), &settings, &msn, files, &mut found);
             }
             found
         };
@@ -668,7 +719,8 @@ impl Runner {
         }
         // telemetry counts the spectra searched for crosslinks
         self.spectra_searched.store(searched, Ordering::Relaxed);
-        let silac = self.database.silac.is_some();
+        // SILAC labels, or an isotope-labelled linker's two forms
+        let silac = self.database.silac.is_some() || settings.heavy_linker.is_some();
         let lfq = self.parameters.quant.lfq;
         let tmt = self.parameters.quant.tmt.clone();
         let library = self.parameters.spectral_library.clone();
@@ -1068,7 +1120,11 @@ impl Runner {
             part.done();
         }
         if silac {
-            let part = parts.start("SILAC ratios of the crosslinks", 0, "", false);
+            let what = match self.database.silac {
+                Some(_) => "SILAC ratios of the crosslinks",
+                None => "heavy / light linker ratios of the crosslinks",
+            };
+            let part = parts.start(what, 0, "", false);
             let ctx = ExportContext {
                 db: &self.database,
                 settings: &settings,
@@ -1257,6 +1313,11 @@ impl Runner {
         if silac {
             headers.push("silac_channel".into());
         }
+        // an isotope-labelled linker: the form each match was made with
+        let linker_forms = ctx.settings.heavy_linker.is_some();
+        if linker_forms {
+            headers.push("linker_label".into());
+        }
         let labelled = db.protein_labels.is_some();
         if labelled {
             headers.push("isotope_label_a".into());
@@ -1360,6 +1421,9 @@ impl Runner {
                     None => std::iter::once(m.alpha).chain(m.beta).collect(),
                 };
                 record.push(super::silac_tables::species_channel(db, &peptides));
+            }
+            if linker_forms {
+                record.push(if m.linker_label == 1 { "heavy" } else { "light" }.to_string());
             }
             if labelled {
                 let name = |ix: Option<sage_core::database::PeptideIx>| {

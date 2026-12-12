@@ -575,6 +575,10 @@ pub struct Crosslink {
     /// Also search multivalent species (several linkers), up to `valency` linkers
     pub multivalent: bool,
     pub valency: u8,
+    /// Isotope-labelled linker: also search (and quantify) its heavy form,
+    /// `heavy_shift` Da heavier
+    pub heavy_linker: bool,
+    pub heavy_shift: f64,
     /// The crosslinker's diagnostic ions (a preset's to start with)
     pub diagnostic_ions: Vec<LinkerIon>,
     /// Add the bonus of each diagnostic ion found to its match's FDR score
@@ -628,6 +632,8 @@ impl Default for Crosslink {
             min_linked_peaks: 2,
             multivalent: false,
             valency: 2,
+            heavy_linker: false,
+            heavy_shift: 4.0 * sage_core::crosslink::DEUTERIUM_SHIFT as f64,
             diagnostic_ions: Reagent::Dss.linker_ions(),
             diagnostic_scoring: sage_core::crosslink::CrosslinkSettings::default().diagnostic_scoring,
             cleaved_disulfide_ions: sage_core::crosslink::CrosslinkSettings::default().cleaved_disulfide_ions,
@@ -820,6 +826,9 @@ impl Crosslink {
         if self.multivalent {
             m.insert("multivalent".into(), json!(self.valency));
         }
+        if self.heavy_linker {
+            m.insert("heavy_linker".into(), f32_json(self.heavy_shift));
+        }
         // a preset's own diagnostic ions are implied by its reagent: written
         // only when changed, and the scoring only when not Sage's default
         if self.diagnostic_edited() {
@@ -926,6 +935,10 @@ impl Crosslink {
         if let Some(n) = v.get("multivalent").and_then(Value::as_u64) {
             c.multivalent = true;
             c.valency = (n as u8).clamp(2, sage_core::crosslink::MAX_VALENCY);
+        }
+        if let Some(x) = v.get("heavy_linker").and_then(Value::as_f64) {
+            c.heavy_linker = true;
+            c.heavy_shift = x;
         }
         c
     }
@@ -3622,6 +3635,23 @@ P1	3	S	UNIMOD:21
         assert_eq!(back.labels.light, "Kn28.0313");
         assert_eq!(back.labels.preset(), Some(LabelPreset::DimethylDuplex));
         assert_eq!(back.labels.core().unwrap(), sage_core::silac::SilacSettings::dimethyl(true, false));
+    }
+
+    /// An isotope-labelled linker: written as its heavy form's extra mass,
+    /// read back, and accepted by sage.exe's settings
+    #[test]
+    fn heavy_linker_round_trips() {
+        let mut s = Settings::default();
+        s.crosslink.enabled = true;
+        assert!(s.to_json(&[])["crosslink"].get("heavy_linker").is_none());
+        s.crosslink.heavy_linker = true;
+        let v = s.to_json(&[]);
+        let shift = v["crosslink"]["heavy_linker"].as_f64().unwrap();
+        assert!((shift - 4.025107).abs() < 1e-5, "{shift}");
+        let back = Settings::from_json(&v).unwrap();
+        assert!(back.crosslink.heavy_linker && (back.crosslink.heavy_shift - shift).abs() < 1e-9);
+        let core: sage_core::crosslink::CrosslinkSettings = serde_json::from_value(v["crosslink"].clone()).unwrap();
+        assert!(core.validate().is_ok() && core.heavy_linker.is_some());
     }
 
     #[test]

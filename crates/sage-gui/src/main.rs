@@ -4316,6 +4316,44 @@ fn crosslink_tab(ui: &mut Ui, s: &mut Settings, lib: &mut library::Library, ed: 
                     })
                     .inner
                 });
+            let labelled_ok = !xl.is_cleavable() && xl.reagent != Reagent::Disulfide;
+            row(ui, "Isotope-labelled linker", "Quantitative crosslinking with a light and a heavy (deuterated) form \
+                of the linker, e.g. BS3-d0/d4: the two samples are crosslinked with one form each and mixed. Every \
+                crosslink, loop-link and multivalent species is then searched with either form (each link is one \
+                linker molecule; a multivalent species all light or all heavy), so the search takes twice as long, \
+                and both forms of each identified species are traced in MS1 and quantified as SILAC channels are \
+                (Quantification tab: Re-quantify, Min channel correlation, Min scans, Min isotopes; MS1 peak \
+                tracing). crosslinks.sage.tsv gets a linker_label column (light, heavy); the ratios go to \
+                crosslinks.linker_labels.tsv, crosslinks_linker_labels_residue_pairs.tsv and \
+                crosslinks_linker_labels_protein_pairs.tsv. Heavy forms: d4 +4.02511 Da (BS3-d4, BS2G-d4), \
+                d12 +12.07532 Da (DSS-d12). Non-cleavable linkers only. Monolinks: add the heavy form's monolink \
+                masses as variable modifications to identify them too (they are not quantified as pairs).",
+                |ui| {
+                    ui.add_enabled_ui(labelled_ok, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut r = ui.checkbox(&mut xl.heavy_linker, "search and quantify a heavy form");
+                            if xl.heavy_linker {
+                                let d = sage_core::crosslink::DEUTERIUM_SHIFT as f64;
+                                for (label, shift) in [("d4", 4.0 * d), ("d12", 12.0 * d)] {
+                                    let on = (xl.heavy_shift - shift).abs() < 1e-4;
+                                    if ui.selectable_label(on, label).clicked() {
+                                        xl.heavy_shift = shift;
+                                        r.mark_changed();
+                                    }
+                                }
+                                ui.label("+");
+                                r |= theme::number(ui, &mut xl.heavy_shift, 0.001..=50.0, 0.001, |d| d.max_decimals(5));
+                                ui.label("Da");
+                            }
+                            r
+                        })
+                        .inner
+                    })
+                    .inner
+                });
+            if !labelled_ok {
+                xl.heavy_linker = false;
+            }
         });
         if xl.multivalent {
             let warn = theme::status_of(ui).warn;
