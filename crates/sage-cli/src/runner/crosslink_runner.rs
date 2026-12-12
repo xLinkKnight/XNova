@@ -1066,9 +1066,24 @@ impl Runner {
         }
         if silac {
             let part = parts.start("SILAC ratios of the crosslinks", 0, "", false);
-            if let Some(path) = self.write_silac_crosslinks(&matches, &settings, &ms1_spectra, &filenames)? {
-                self.parameters.output_paths.push(path);
-            }
+            let ctx = ExportContext {
+                db: &self.database,
+                settings: &settings,
+                files: &files,
+                proteins: &proteins,
+                fasta_name: &fasta_name,
+                fragment_tol: self.parameters.fragment_tol,
+                ion_kinds: &self.database.ion_kinds,
+                static_mods: &static_mods,
+                variable_mods: &variable_mods,
+                precursor_tol: self.parameters.precursor_tol,
+                version: &version,
+                progress: Default::default(),
+                starts: Default::default(),
+                ion_mobility: matches.iter().any(|m| m.ims > 0.0),
+            };
+            let paths = self.write_silac_crosslinks(&ctx, &matches, &settings, &ms1_spectra, &filenames)?;
+            self.parameters.output_paths.extend(paths);
             part.done();
         }
 

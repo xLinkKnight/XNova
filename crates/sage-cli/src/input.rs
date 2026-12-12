@@ -180,8 +180,11 @@ pub struct LfqOptions {
     /// timsTOF runs: `"raw"` (default) traces each run's raw ion events,
     /// `"merged"` the merged MS1 peaks the search reads
     pub timstof_ms1: Option<sage_core::ms1quant::TimsMs1>,
-    /// m/z tolerance (ppm) of raw timsTOF ion events (default 15)
+    /// m/z tolerance (ppm) of raw timsTOF ion events (default 10)
     pub timstof_ppm_tolerance: Option<f32>,
+    /// Labeling: quantify the channels without an identification of their
+    /// own too (IonQuant's `--requantify`, default true)
+    pub requantify: Option<bool>,
 }
 
 impl From<LfqOptions> for LfqSettings {
@@ -217,6 +220,7 @@ impl From<LfqOptions> for LfqSettings {
             msstats: value.msstats.unwrap_or(default.msstats),
             timstof_ms1: value.timstof_ms1.unwrap_or(default.timstof_ms1),
             timstof_ppm_tolerance: value.timstof_ppm_tolerance.unwrap_or(default.timstof_ppm_tolerance).abs(),
+            requantify: value.requantify.unwrap_or(default.requantify),
         };
         if settings.ppm_tolerance > 20.0 {
             log::warn!("lfq_settings.ppm_tolerance is higher than expected");

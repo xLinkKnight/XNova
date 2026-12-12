@@ -443,10 +443,16 @@ fn guide_pictures() {
     disulfide.crosslink.reagent = Reagent::Disulfide;
     disulfide.crosslink.cysteine_sites();
     disulfide.crosslink.disulfide_etd = true;
+    // labeling: SILAC triplex on the crosslink search (the third picture, with
+    // its Mixed crosslinks row), dimethyl on a linear search
     let mut silac = s.clone();
-    silac.silac = Silac::Triplex;
-    let mut dimethyl = s.clone();
-    dimethyl.silac = Silac::DimethylTriplex;
+    silac.labels.enabled = true;
+    silac.labels.set(settings::LabelPreset::SilacTriplex);
+    let mut dimethyl = linear.clone();
+    dimethyl.tmt = Tmt::None;
+    dimethyl.lfq = false;
+    dimethyl.labels.enabled = true;
+    dimethyl.labels.set(settings::LabelPreset::DimethylTriplex);
     // the Quantification tab's picture: the example with label-free
     // quantification on (the example search itself quantifies nothing)
     let mut with_lfq = s.clone();
@@ -482,10 +488,11 @@ fn guide_pictures() {
         merge(&mut sections, &tab_picture(&images, &format!("tab-{key}"), tab, shown, &sage, true));
         if tab == Tab::Quant {
             merge(&mut sections, &tab_picture(&images, "tab-quantification-isobaric", tab, &tmt, &sage, true));
+            merge(&mut sections, &tab_picture(&images, "tab-quantification-labeling", tab, &silac, &sage, true));
         }
         let mut variants = vec![&linear, &other, &disulfide];
         if tab == Tab::Quant {
-            variants.extend([&silac, &dimethyl, &xnova25, &tmt_xl, &tmt_custom]);
+            variants.extend([&dimethyl, &xnova25, &tmt_xl, &tmt_custom]);
         }
         for variant in variants {
             merge(&mut sections, &tab_picture(&images, "", tab, variant, &sage, false));

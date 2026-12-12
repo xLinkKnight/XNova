@@ -26,7 +26,7 @@ mod xiview;
 use eframe::egui::{self, Color32, ComboBox, Response, RichText, TextEdit, Ui};
 use runner::{Job, Status, Step};
 use settings::{
-    Backend, Integration, ModKind, Modification, PeakScoring, PrecursorSource, Reagent, Settings, Silac, TolUnit,
+    Backend, Integration, ModKind, Modification, PeakScoring, PrecursorSource, Reagent, Settings, TolUnit,
     Tolerance, Tmt,
 };
 use std::ops::RangeInclusive;
@@ -896,7 +896,7 @@ impl SageGui {
             linear: xl.enabled && xl.linear_search,
             linear_proteins: xl.enabled && xl.linear_search && xl.linear_proteins,
             linear_spectra: xl.enabled && xl.linear_search && xl.skip_linear_spectra,
-            quant: self.s.lfq || self.s.tmt != Tmt::None || self.s.silac != Silac::Off,
+            quant: self.s.lfq || self.s.tmt != Tmt::None || self.s.labels.enabled,
             gpu_backend: xl.enabled && matches!(xl.backend, Backend::Gpu | Backend::Auto),
             output_dir: out.clone(),
         }));
@@ -3435,15 +3435,31 @@ fn quant_tab(ui: &mut Ui, s: &mut Settings) {
         note(ui, "Crosslink search: label-free intensities are written per crosslinked peptide pair to \
             crosslinks.lfq.tsv (with each run's own peaks also per linked residue pair and protein pair: \
             crosslinks_lfq_residue_pairs.tsv, crosslinks_lfq_protein_pairs.tsv); TMT reporter intensities are \
-            added as columns of crosslinks.sage.tsv; SILAC ratios per crosslinked species go to crosslinks.silac.tsv.");
+            added as columns of crosslinks.sage.tsv; SILAC ratios per crosslinked species go to crosslinks.silac.tsv \
+            (and per residue pair and protein pair: crosslinks_silac_residue_pairs.tsv, crosslinks_silac_protein_pairs.tsv).");
     }
     grid(ui, "quant", |ui| {
-        row(ui, "Label-free (LFQ)", "Extract MS1 peak areas across all runs. Needs MS1 spectra in the files.\n\
-            • Linear search: per peptide, in lfq.tsv\n\
-            • Crosslink search: per crosslinked peptide pair (link-site isomers can't be told apart in MS1), \
-            in crosslinks.lfq.tsv. Runs are aligned on crosslinks identified in several runs.\n\
-            LFQ needs Predict retention time (Scoring & output tab): sage.exe switches it on.",
-            |ui| ui.checkbox(&mut s.lfq, "label-free quantification"));
+        row(ui, "Mode", "Which MS1 quantification:\n\
+            • off\n\
+            • label-free (LFQ): MS1 peak areas across all runs. Linear search: per peptide, in lfq.tsv. \
+            Crosslink search: per crosslinked peptide pair (link-site isomers can't be told apart in MS1), in \
+            crosslinks.lfq.tsv; runs are aligned on crosslinks identified in several runs. LFQ needs Predict retention \
+            time (Scoring & output tab): sage.exe switches it on.\n\
+            • labeling: SILAC, dimethyl or other MS1 labels (Labeling, below): every peptide is searched light and in \
+            each labelled channel, and each channel's intensity and ratio to light are written per peptide, protein \
+            and crosslink.\n\
+            Both need MS1 spectra in the files. Isobaric labels (TMT) are set below, apart.",
+            |ui| {
+                let mut mode = if s.labels.enabled { 2 } else if s.lfq { 1 } else { 0 };
+                let a = ui.radio_value(&mut mode, 0, "off");
+                let b = ui.radio_value(&mut mode, 1, "label-free (LFQ)");
+                let c = ui.radio_value(&mut mode, 2, "labeling (SILAC, dimethyl)");
+                if a.clicked() || b.clicked() || c.clicked() {
+                    s.lfq = mode == 1;
+                    s.labels.enabled = mode == 2;
+                }
+                a | b | c
+            });
         if s.lfq {
             row(ui, "Peak detection", "How each run's MS1 peaks are found.\n\
                 • each run's own peaks (default; IonQuant's approach, Yu et al. 2020, 2021): every identified \
@@ -3493,54 +3509,17 @@ fn quant_tab(ui: &mut Ui, s: &mut Settings) {
                 (peptides × runs rows).",
                 |ui| ui.checkbox(&mut s.lfq_long_form, "write lfq_long.tsv"));
         }
-        row(ui, "SILAC / dimethyl", "Stable isotope labels in cell culture. Every peptide is searched light and in each \
-            labelled channel, with all of its K and R labelled (no mixed states), so the search takes 2 or 3 times \
-            as long. A labelled lysine still crosslinks.\n\
-            Dimethyl labelling (Boersema et al. 2009): light +28.0313 (CH2O), medium +32.0564 (CD2O) and heavy \
-            +36.0757 (13CD2O with NaBD3CN) on every K and peptide N-terminus. The light label is added as a fixed \
-            modification (leave it out of the Modifications tab); an acetylated protein N-terminus stays \
-            unlabelled. A dimethylated lysine does not crosslink.\n\
-            Each identified peptide (and crosslinked species) is traced in MS1 in every channel at once, over one \
-            shared peak, with the MS1 peak tracing settings below: silac.sage.tsv (intensities and ratios \
-            to light per run), silac_proteins.sage.tsv (median ratio of each protein's unique peptides) and \
-            crosslinks.silac.tsv. results.sage.tsv and crosslinks.sage.tsv get a silac_channel column.",
-            |ui| {
-                ComboBox::from_id_salt("silac")
-                    .selected_text(s.silac.label())
-                    .show_ui(ui, |ui| {
-                        for x in Silac::ALL {
-                            ui.selectable_value(&mut s.silac, x, x.label());
-                        }
-                    })
-                    .response
-            });
-        if s.silac.is_dimethyl() {
-            let labels = if s.silac == Silac::DimethylTriplex {
-                "light +28.0313, medium +32.0564, heavy +36.0757 Da on K and the N-terminus"
-            } else {
-                "light +28.0313, medium +32.0564 Da on K and the N-terminus"
-            };
-            row(ui, "Dimethyl labels", "Dimethyl (UNIMOD:36), Dimethyl:2H(4) (UNIMOD:199) and \
-                Dimethyl:2H(6)13C(2) (UNIMOD:330).", |ui| ui.label(labels));
-        }
-        if s.silac == Silac::Triplex {
-            row(ui, "Medium labels", "Label masses of the medium channel on K and R (Da); 0: not labelled.",
-                |ui| silac_labels(ui, "silac_medium", &mut s.silac_medium));
-        }
-        if s.silac.is_residue_silac() {
-            row(ui, "Heavy labels", "Label masses of the heavy channel on K and R (Da); 0: not labelled.",
-                |ui| silac_labels(ui, "silac_heavy", &mut s.silac_heavy));
-        }
-        if s.silac != Silac::Off && s.crosslink.enabled {
-            row(ui, "Mixed crosslinks", "Off (default): a crosslink joins peptides of one channel, since they \
-                come from the same cells. On: also light-heavy crosslinks, e.g. when lysates were mixed before \
-                crosslinking.",
-                |ui| ui.checkbox(&mut s.silac_mixed, "crosslinks between channels"));
-        }
     });
 
-    if s.lfq && s.ms1.detection == sage_core::ms1quant::PeakDetection::Features {
+    let features = s.lfq && s.ms1.detection == sage_core::ms1quant::PeakDetection::Features;
+    if s.labels.enabled {
+        labeling_section(ui, s);
+    }
+    if features {
         features_sections(ui, s);
+    }
+    if features || s.labels.enabled {
+        design_section(ui, s);
     }
 
     heading(ui, "MS1 peak tracing");
@@ -3556,14 +3535,14 @@ fn quant_tab(ui: &mut Ui, s: &mut Settings) {
                 let r = ui.radio_value(&mut s.linear_alignment, false, "nonlinear");
                 r | ui.radio_value(&mut s.linear_alignment, true, "linear")
             });
-        if s.lfq || s.silac != Silac::Off {
+        if s.lfq || s.labels.enabled {
             row(ui, "LFQ q-value cutoff", "Only peptides (or crosslinks, by crosslink q-value) at or below this \
                 q-value are quantified, by LFQ and SILAC. Default 0.01 (1% FDR).",
                 |ui| theme::number(ui, &mut s.lfq_q, 0.0..=1.0, 0.01, |d| d.max_decimals(3)));
             row(ui, "MS1 tolerance", "Mass tolerance for tracing precursor isotopes in MS1, in ppm. Default 5; \
                 10 for older or lower-resolution instruments.",
                 |ui| theme::number(ui, &mut s.lfq_ppm, 0.5..=50.0, 1.0, |d| d.suffix(" ppm")));
-            let grid_tracing = s.silac != Silac::Off || s.ms1.detection == sage_core::ms1quant::PeakDetection::Xnova25;
+            let grid_tracing = s.labels.enabled || s.ms1.detection == sage_core::ms1quant::PeakDetection::Xnova25;
             if grid_tracing {
             row(ui, "Ion mobility tolerance", "Runs with ion mobility (timsTOF) only: how far along ion mobility \
                 each precursor's MS1 signal is traced, in percent of its 1/K0, for SILAC and the XNova 2.5 \
@@ -3766,6 +3745,11 @@ fn features_sections(ui: &mut Ui, s: &mut Settings) {
         }
     });
 
+}
+
+/// The experiment design: each run's experiment and replicate (the samples
+/// of label-free quantification and of labeling)
+fn design_section(ui: &mut Ui, s: &mut Settings) {
     heading(ui, "Experiment design");
     let files: Vec<String> = s
         .spectra
@@ -3777,7 +3761,8 @@ fn features_sections(ui: &mut Ui, s: &mut Settings) {
         row(ui, "Samples", "Each run's experiment (condition) and replicate. Runs with the same experiment and \
             replicate are fractions of one sample, summed; a run left empty is a sample of its own, named by its \
             file. The peptide and protein tables have one column per sample; experiment_annotation.tsv lists them \
-            for FragPipe-Analyst.",
+            for FragPipe-Analyst. Labeling: FragPipe's label tables are written per sample (several samples: a folder \
+            each), and the crosslinks' residue-pair and protein-pair tables have columns per sample.",
             |ui| {
                 ui.vertical(|ui| {
                     if files.is_empty() {
@@ -3814,29 +3799,111 @@ fn features_sections(ui: &mut Ui, s: &mut Settings) {
     });
 }
 
-/// K and R label masses of a SILAC channel: a preset or any mass
-fn silac_labels(ui: &mut Ui, id: &str, masses: &mut (f64, f64)) -> egui::Response {
-    ui.horizontal(|ui| {
-        for (residue, mass) in [('K', &mut masses.0), ('R', &mut masses.1)] {
-            ui.label(theme::bold(residue.to_string()));
-            let shown = settings::SILAC_LABELS
-                .iter()
-                .find(|(_, r, m)| *r == residue && (*m - *mass).abs() < 1e-4)
-                .map_or_else(|| if *mass > 0.0 { "custom".to_string() } else { "none".to_string() }, |(n, _, _)| n.to_string());
-            ComboBox::from_id_salt((id, residue))
-                .selected_text(shown)
-                .width(150.0)
-                .show_ui(ui, |ui| {
-                    for (name, _, m) in settings::SILAC_LABELS.iter().filter(|(_, r, _)| *r == residue) {
-                        ui.selectable_value(mass, *m, *name);
-                    }
-                    ui.selectable_value(mass, 0.0, "none");
-                });
-            theme::number(ui, mass, 0.0..=50.0, 1.0, |d| d.max_decimals(6).suffix(" Da"));
-            ui.add_space(10.0);
+/// The Quantification tab's labeling section: IonQuant's labeling settings,
+/// as FragPipe's Quant (MS1) tab has them (Light, Medium, Heavy, Re-quantify,
+/// Peptide-protein uniqueness), and the tables
+fn labeling_section(ui: &mut Ui, s: &mut Settings) {
+    heading(ui, "Labeling");
+    grid(ui, "quant_labels", |ui| {
+        row(ui, "Label presets", "Sets Light, Medium and Heavy:\n\
+            • SILAC duplex: Lys8 (13C6 15N2) and Arg10 (13C6 15N4) heavy\n\
+            • SILAC triplex, FragPipe's SILAC3 workflow: Lys4 (2H4) and Arg6 (13C6) medium, Lys8 and Arg10 heavy\n\
+            • dimethyl duplex and triplex (Boersema et al. 2009): light +28.0313 (CH2O), medium +32.0564 (CD2O), \
+            heavy +36.0757 (13CD2O with NaBD3CN) on every K and peptide N-terminus. The light label is added as a fixed \
+            modification (leave it out of the Modifications tab); an acetylated protein N-terminus stays unlabelled. \
+            A dimethylated lysine does not crosslink.\n\
+            custom: labels typed below.",
+            |ui| {
+                let current = s.labels.preset();
+                ComboBox::from_id_salt("label_preset")
+                    .selected_text(current.map_or("custom", |p| p.label()))
+                    .width(330.0)
+                    .show_ui(ui, |ui| {
+                        for p in settings::LabelPreset::ALL {
+                            if ui.selectable_label(current == Some(p), p.label()).clicked() {
+                                s.labels.set(p);
+                            }
+                        }
+                    })
+                    .response
+            });
+        row(ui, "Light", "The light channel's labels, in IonQuant's notation (FragPipe's Light): the labelled \
+            sites, then the label's mass, each such item separated by ;. Sites are residues (A-Z), n (the peptide \
+            N-terminus), c (the C-terminus) and * (any residue; a residue named on its own takes its own mass). \
+            SILAC: K0;R0 (light is unlabelled; 0 names a site without a label). Chemical labels: Kn28.0313 (dimethyl), \
+            added as fixed modifications.",
+            |ui| label_field(ui, &mut s.labels.light, "K0;R0"));
+        row(ui, "Medium", "The medium channel's labels, in the same notation, as full masses: K4.025107;R6.020129 \
+            (Lys4, Arg6) for SILAC triplex, Kn32.056407 for dimethyl. Empty: no medium channel.",
+            |ui| label_field(ui, &mut s.labels.medium, "none, e.g. K4.025107;R6.020129"));
+        row(ui, "Heavy", "The heavy channel's labels: K8.014199;R10.008269 (Lys8, Arg10) for SILAC, Kn36.07567 for \
+            dimethyl. Empty: no heavy channel. Usual SILAC labels: Lys4 4.025107 (2H4), Lys6 and Arg6 6.020129 \
+            (13C6), Lys8 8.014199 (13C6 15N2), Arg10 10.008269 (13C6 15N4); C-terminal 18O labelling c4.008491.\n\
+            Every peptide is searched light and in each channel, with all of its labelled sites labelled (no mixed \
+            states), so the search takes 2 or 3 times as long. A SILAC-labelled lysine still crosslinks. \
+            results.sage.tsv and crosslinks.sage.tsv get a silac_channel column.",
+            |ui| label_field(ui, &mut s.labels.heavy, "e.g. K8.014199;R10.008269"));
+        row(ui, "Re-quantify", "On (default, as IonQuant's): every channel of an identified peptide (or \
+            crosslinked species) is quantified, also those without an identification of their own, over the same MS1 \
+            peak. Off: a channel is quantified only in the runs where it was identified itself, so a ratio needs both \
+            channels identified.",
+            |ui| ui.checkbox(&mut s.ms1.requantify, "quantify the channels without an identification of their own"));
+        row(ui, "Min scans", "FragPipe's label tables: a channel keeps its intensity in a run only where its own \
+            peak has at least this many MS1 scans with its monoisotopic peak, and at least Min isotopes isotopes, and \
+            its isotope envelope reaches the Min spectral angle (MS1 peak tracing, below); otherwise it counts as \
+            missing (IonQuant's feature criteria). On a SILAC dilution series (PRIDE PXD022659) they cut the 1:1 \
+            peptide ratios off by more than 2-fold from 12.5% to 7.3%. Default 3; the same setting as Min scans of \
+            label-free quantification.",
+            |ui| num(ui, &mut s.ms1.min_scans, 1..=100, 1.0));
+        row(ui, "Min isotopes", "FragPipe's label tables: the isotope peaks (of the first three) a channel's peak \
+            needs in a run. Default 2; the same setting as Min isotopes of label-free quantification.",
+            |ui| num(ui, &mut s.ms1.min_isotopes, 1..=3, 1.0));
+        if s.crosslink.enabled {
+            row(ui, "Mixed crosslinks", "Off (default): a crosslink joins peptides of one channel, since they come \
+                from the same cells. On: also crosslinks between channels (light-heavy), e.g. when lysates were mixed \
+                before crosslinking; they are identified (crosslinks.sage.tsv, silac_channel mixed) but not quantified.",
+                |ui| ui.checkbox(&mut s.labels.mixed, "crosslinks between channels"));
         }
+        row(ui, "Peptide-protein uniqueness", "Which peptides count for a protein's ratios \
+            (protein_label_quant.tsv, silac_proteins.sage.tsv), as in label-free quantification:\n\
+            • unique+razor (default): its unique peptides, and each shared peptide for the protein group with the \
+            most peptides\n\
+            • unique: its unique peptides only\n\
+            • all: every peptide it has",
+            |ui| {
+                use sage_core::ms1quant::Uniqueness;
+                let m = &mut s.ms1;
+                let a = ui.radio_value(&mut m.uniqueness, Uniqueness::UniqueRazor, "unique+razor");
+                let b = ui.radio_value(&mut m.uniqueness, Uniqueness::Unique, "unique");
+                a | b | ui.radio_value(&mut m.uniqueness, Uniqueness::All, "all")
+            });
+        row(ui, "Normalize ratios", "The label tables' log2 ratios (ion, peptide and protein) centred on the median \
+            of the ratios within 1.5-fold, as IonQuant normalizes them (its changelog, 1.5.5), which corrects unequal \
+            mixing. Switch it off for samples mixed at known ratios other than 1:1. silac.sage.tsv and \
+            silac_proteins.sage.tsv are never normalized. The same setting as Normalize across runs of label-free \
+            quantification.",
+            |ui| ui.checkbox(&mut s.ms1.normalize, "centre the label tables' ratios"));
+        row(ui, "FragPipe tables", "Also write FragPipe's label tables, ion_label_quant.tsv, \
+            peptide_label_quant.tsv and protein_label_quant.tsv, with FragPipe's columns: each channel's intensity, \
+            the log2 ratios ML, HL and HM, the Pearson correlations of the channels' traces, traced MS1 scans, \
+            isotopes, apex retention time, isotope-envelope divergence (log10 KL) and best PSM probability. One set \
+            per sample of the experiment design (several samples: a folder each). silac.sage.tsv and \
+            silac_proteins.sage.tsv are always written. The same setting as FragPipe tables of label-free \
+            quantification.",
+            |ui| ui.checkbox(&mut s.ms1.fragpipe_tables, "write FragPipe's label tables"));
+    });
+}
+
+/// A label field in IonQuant's notation, and what is wrong with it
+fn label_field(ui: &mut Ui, text: &mut String, hint: &str) -> egui::Response {
+    ui.horizontal(|ui| {
+        let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(260.0));
+        if let Err(e) = sage_core::silac::parse_labels(text) {
+            ui.label(RichText::new(e).color(theme::status_of(ui).bad));
+        }
+        r
     })
-    .response
+    .inner
 }
 
 const XIVIEW_TIP: &str = "Show the crosslinks of this results folder in xiVIEW (network, matrix, circular \
@@ -4601,7 +4668,8 @@ mod screenshots {
         s.crosslink.enabled = true;
         s.crosslink.multivalent = true;
         s.crosslink.valency = 3;
-        s.silac = Silac::Triplex;
+        s.labels.enabled = true;
+        s.labels.set(settings::LabelPreset::SilacTriplex);
         s.fasta = "C:/Users/vahen/source/repos/XNova/tests/PolII_Complex.fasta".into();
         s.labelled_proteins.insert("sp|P08518|RPB2_YEAST".into(), sage_core::labelled::Isotope::N15);
         s.labelled_proteins.insert("sp|P04050|RPB1_YEAST".into(), sage_core::labelled::Isotope::C13N15);

@@ -1,30 +1,47 @@
-//! SILAC ratio tables, written when the database has SILAC channels:
+//! Labeling (SILAC, dimethyl) tables, written when the database has labels.
+//!
+//! XNova's own, with the columns they always had:
 //!
 //! - `silac.sage.tsv`: one row per peptide (its light form: labels removed,
 //!   other modifications kept) identified in any channel, with its MS1
 //!   intensity in every channel and run, and each labelled channel's ratio to
 //!   light per run.
-//! - `silac_proteins.sage.tsv`: per protein, the median ratio of its unique
-//!   peptides (peptides of one protein only) per run, and how many there are.
+//! - `silac_proteins.sage.tsv`: per protein group, the median ratio of its
+//!   peptides per run (the peptides as **Peptide-protein uniqueness** picks
+//!   them: unique+razor by default, as the label-free tables), and how many
+//!   gave one.
 //! - `crosslinks.silac.tsv`: the same per crosslinked species (peptide pair,
 //!   loop-linked peptide or multivalent species; link-site isomers have the
 //!   same MS1 signal and share a row).
+//! - `crosslinks_silac_residue_pairs.tsv` and
+//!   `crosslinks_silac_protein_pairs.tsv`: per pair of linked residues and per
+//!   pair of proteins, per sample of the experiment design: each channel's
+//!   intensity (summed over the species that link them) and the median ratio
+//!   of their species to light.
+//!
+//! FragPipe's label tables (`fragpipe_tables`, on by default; [`super::label_tables`]).
 //!
 //! Identifications pass at the LFQ `peptide_q_value` (spectrum and peptide
 //! q-values; crosslinks: crosslink q-value), rank 1, targets only. All
 //! channels of a species are integrated over one MS1 peak
-//! ([`sage_core::silac::quantify`]).
+//! ([`sage_core::silac::quantify`]); with `requantify` off, only the channels
+//! a run identified itself keep their intensity there
+//! ([`sage_core::silac::keep_identified`]).
 
+use super::crosslink_export::ExportContext;
+use super::label_tables::{self, LinearPsm};
 use super::Runner;
 use sage_cloudpath::Url;
 use sage_core::crosslink::{CrosslinkMatch, CrosslinkSettings, LinkKind, PairClass};
 use sage_core::database::{IndexedDatabase, PeptideIx};
 use sage_core::mass::{composition, Composition};
+use sage_core::ms1quant::proteins::{design, protein_sets, Design, ProteinSets};
+use sage_core::ms1quant::Uniqueness;
 use sage_core::peptide::Peptide;
 use sage_core::scoring::Feature;
 use sage_core::silac::{self, Identified, Labels, SilacQuant};
 use sage_core::spectrum::ProcessedSpectrum;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What a row names: the species and its proteins
 #[derive(Clone, Debug)]
@@ -36,13 +53,13 @@ struct Named {
     proteins: String,
 }
 
-fn envelope<'a>(sequences: impl Iterator<Item = &'a [u8]>, extra: (u16, u16)) -> [f32; 3] {
+pub(super) fn envelope<'a>(sequences: impl Iterator<Item = &'a [u8]>, extra: (u16, u16)) -> [f32; 3] {
     let c: Composition = sequences.flat_map(|s| s.iter()).map(|&r| composition(r)).sum();
     sage_core::isotopes::peptide_isotopes(c.carbon + extra.0, c.sulfur + extra.1)
 }
 
 /// Mass of the light form in every channel
-fn masses(labels: &Labels, lights: &[Peptide], extra: f32) -> Vec<f32> {
+pub(super) fn masses(labels: &Labels, lights: &[Peptide], extra: f32) -> Vec<f32> {
     let light = lights.iter().map(|p| p.monoisotopic).sum::<f32>() + extra;
     (0..labels.len() as u8).map(|c| light + lights.iter().map(|p| labels.shift(p, c)).sum::<f32>()).collect()
 }
@@ -66,48 +83,115 @@ pub(super) fn species_channel(db: &IndexedDatabase, peptides: &[PeptideIx]) -> S
     }
 }
 
-/// Linear PSMs to quantify
-fn linear_ids(db: &IndexedDatabase, labels: &Labels, features: &[Feature], q: f32) -> (Vec<Identified>, Vec<Named>) {
-    let mut ids = Vec::new();
-    let mut named = Vec::new();
+/// Linear PSMs to quantify: targets of rank 1 at the q-value cutoff with a
+/// labelled site
+fn linear_psms(db: &IndexedDatabase, labels: &Labels, features: &[Feature], q: f32) -> Vec<LinearPsm> {
+    let mut psms = Vec::new();
     for f in features.iter().filter(|f| f.label == 1 && f.rank == 1 && f.spectrum_q <= q && f.peptide_q <= q) {
         let peptide = &db[f.peptide_idx];
         let Some(channel) = labels.channel(peptide) else { continue };
         let light = labels.unlabel(peptide);
         let name = light.display(&db.modifications).to_string();
-        ids.push(Identified {
-            key: name.clone(),
+        let groups = f
+            .protein_groups
+            .clone()
+            .unwrap_or_else(|| peptide.proteins(&db.decoy_tag, db.generate_decoys))
+            .split(';')
+            .filter(|g| !g.is_empty())
+            .map(str::to_string)
+            .collect();
+        psms.push(LinearPsm {
+            name,
+            light,
             channel,
+            charge: f.charge,
             file_id: f.file_id,
             rt: f.rt,
             ims: f.ims,
             score: f.hyperscore as f32,
-            masses: masses(labels, std::slice::from_ref(&light), 0.0),
-            envelope: envelope(std::iter::once(&light.sequence[..]), (0, 0)),
+            probability: 1.0 - 10f32.powf(f.posterior_error),
+            proteins: peptide.proteins(&db.decoy_tag, db.generate_decoys),
+            groups,
         });
-        named.push(Named { kind: "linear", name, proteins: peptide.proteins(&db.decoy_tag, db.generate_decoys) });
     }
-    (ids, named)
+    psms
+}
+
+/// One identification per PSM, keyed by its light form (`by_ion`: and its
+/// charge, traced at that charge only)
+fn identified(labels: &Labels, psms: &[LinearPsm], by_ion: bool) -> Vec<Identified> {
+    psms.iter()
+        .map(|p| Identified {
+            key: match by_ion {
+                true => format!("{}/{}", p.name, p.charge),
+                false => p.name.clone(),
+            },
+            channel: p.channel,
+            file_id: p.file_id,
+            rt: p.rt,
+            ims: p.ims,
+            score: p.score,
+            masses: masses(labels, std::slice::from_ref(&p.light), 0.0),
+            envelope: envelope(std::iter::once(&p.light.sequence[..]), (0, 0)),
+            charge: by_ion.then_some(p.charge),
+        })
+        .collect()
+}
+
+/// A crosslinked species' pair of linked residues, as the label-free pair
+/// tables name it: proteins and absolute positions of each side (A-B and
+/// B-A as one), and the link type
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct ResiduePair {
+    proteins_a: String,
+    position_a: String,
+    proteins_b: String,
+    position_b: String,
+}
+
+fn residue_pair(ctx: &ExportContext, m: &CrosslinkMatch) -> (ResiduePair, &'static str) {
+    let db = ctx.db;
+    let proteins_a = db[m.alpha].proteins(&db.decoy_tag, db.generate_decoys);
+    let position_a = ctx.absolute_positions(m.alpha, &[m.alpha_site]);
+    let (proteins_b, position_b, kind) = match (m.kind, m.beta) {
+        (LinkKind::Inter, Some(b)) => (
+            db[b].proteins(&db.decoy_tag, db.generate_decoys),
+            ctx.absolute_positions(b, &[m.beta_site]),
+            if m.intra_protein { "intra" } else { "inter" },
+        ),
+        _ => (proteins_a.clone(), ctx.absolute_positions(m.alpha, &[m.beta_site]), "loop"),
+    };
+    let (a, b) = if (proteins_a.as_str(), position_a.as_str()) <= (proteins_b.as_str(), position_b.as_str()) {
+        ((proteins_a, position_a), (proteins_b, position_b))
+    } else {
+        ((proteins_b, position_b), (proteins_a, position_a))
+    };
+    (ResiduePair { proteins_a: a.0, position_a: a.1, proteins_b: b.0, position_b: b.1 }, kind)
 }
 
 /// Crosslink matches to quantify (a species whose peptides are in different
-/// channels is not)
+/// channels is not), and how many such mixed matches there were
 fn crosslink_ids(
     db: &IndexedDatabase,
     labels: &Labels,
     matches: &[CrosslinkMatch],
     settings: &CrosslinkSettings,
     q: f32,
-) -> (Vec<Identified>, Vec<Named>) {
+) -> (Vec<Identified>, Vec<Named>, Vec<usize>, usize) {
     let (linker_c, linker_s) = settings.linker_composition();
     let mut ids = Vec::new();
     let mut named = Vec::new();
-    for m in matches.iter().filter(|m| m.class == PairClass::TT && m.rank == 1 && m.crosslink_q <= q) {
+    let mut csms = Vec::new();
+    let mut mixed = 0;
+    for (index, m) in matches.iter().enumerate().filter(|(_, m)| m.class == PairClass::TT && m.rank == 1 && m.crosslink_q <= q) {
         let peptides: Vec<PeptideIx> = match &m.species {
             Some(s) => s.peptides.clone(),
             None => std::iter::once(m.alpha).chain(m.beta).collect(),
         };
         let channels: BTreeSet<u8> = peptides.iter().filter_map(|&p| db.silac_channel(p)).collect();
+        if channels.len() > 1 {
+            mixed += 1;
+        }
         let (Some(&channel), 1) = (channels.iter().next(), channels.len()) else { continue };
         let lights: Vec<Peptide> = peptides.iter().map(|&p| labels.unlabel(&db[p])).collect();
         let links = m.species.as_ref().map_or(1, |s| s.links.len()) as u16;
@@ -133,10 +217,12 @@ fn crosslink_ids(
             score: m.hyperscore as f32,
             masses: masses(labels, &lights, settings.linker_mass() * links as f32),
             envelope: envelope(lights.iter().map(|p| &p.sequence[..]), (linker_c * links, linker_s * links)),
+            charge: None,
         });
         named.push(Named { kind, name, proteins });
+        csms.push(index);
     }
-    (ids, named)
+    (ids, named, csms, mixed)
 }
 
 /// A float cell, empty when there is none
@@ -200,28 +286,94 @@ fn species_tsv(
     Ok(wtr.into_inner()?)
 }
 
-/// Per protein: the median ratio of its unique peptides per run and channel
+/// The protein groups of the identified peptides (by sequence), with the
+/// peptides each counts as the label-free tables pick them (unique, razor,
+/// all: [`protein_sets`])
+pub(super) struct Groups {
+    /// Peptide sequence → its index
+    pub index: HashMap<String, usize>,
+    /// Each sequence's proteins, every group's members
+    pub proteins: Vec<BTreeSet<String>>,
+    pub sets: ProteinSets,
+    /// Each sequence's razor group
+    pub razor: Vec<Option<usize>>,
+    /// Each sequence's groups: unique (the one it alone belongs to), all
+    unique: Vec<Option<usize>>,
+    all: Vec<Vec<usize>>,
+}
+
+impl Groups {
+    /// From the protein groups of PSMs: (sequence, groups) pairs
+    pub fn new<'a>(peptides: impl Iterator<Item = (&'a [u8], &'a [String])>) -> Groups {
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut of_sequence: Vec<BTreeSet<String>> = Vec::new();
+        for (sequence, groups) in peptides {
+            let s = String::from_utf8_lossy(sequence).into_owned();
+            let n = index.len();
+            let i = *index.entry(s).or_insert(n);
+            if i == of_sequence.len() {
+                of_sequence.push(BTreeSet::new());
+            }
+            of_sequence[i].extend(groups.iter().cloned());
+        }
+        let sets = protein_sets(&of_sequence.iter().map(|g| g.iter().cloned().collect()).collect::<Vec<Vec<String>>>());
+        let n = of_sequence.len();
+        let (mut razor, mut unique, mut all) = (vec![None; n], vec![None; n], vec![Vec::new(); n]);
+        for g in 0..sets.groups.len() {
+            for &s in &sets.razor[g] {
+                razor[s] = Some(g);
+            }
+            for &s in &sets.unique[g] {
+                unique[s] = Some(g);
+            }
+            for &s in &sets.all[g] {
+                all[s].push(g);
+            }
+        }
+        let proteins = of_sequence
+            .iter()
+            .map(|groups| groups.iter().flat_map(|g| g.split('/').map(str::to_string)).collect())
+            .collect();
+        Groups { index, proteins, sets, razor, unique, all }
+    }
+
+    /// The groups the peptide `sequence` counts for under `uniqueness`
+    pub fn counted(&self, sequence: usize, uniqueness: Uniqueness) -> Vec<usize> {
+        match uniqueness {
+            Uniqueness::Unique => self.unique[sequence].into_iter().collect(),
+            Uniqueness::UniqueRazor => self.razor[sequence].into_iter().collect(),
+            Uniqueness::All => self.all[sequence].clone(),
+        }
+    }
+}
+
+/// Per protein group: the median ratio of its peptides per run and channel
+/// (`sequences`: each quantified species' peptide sequence)
 fn proteins_tsv(
     quants: &[SilacQuant],
-    named: &[Named],
+    sequences: &[usize],
+    groups: &Groups,
+    uniqueness: Uniqueness,
     names: &[String],
     filenames: &[String],
     decoy_tag: &str,
 ) -> anyhow::Result<Vec<u8>> {
-    // protein → (peptides, ratios per (run, channel))
+    // group → (peptides, ratios per (run, channel))
     type Ratios = BTreeMap<(usize, usize), Vec<f64>>;
     let mut by_protein: BTreeMap<String, (usize, Ratios)> = BTreeMap::new();
-    for q in quants {
-        let proteins = &named[q.identifications[0]].proteins;
-        if proteins.contains(';') || proteins.starts_with(decoy_tag) || proteins.is_empty() {
-            continue;
-        }
-        let entry = by_protein.entry(proteins.clone()).or_default();
-        entry.0 += 1;
-        for (run, areas) in q.areas.iter().enumerate() {
-            for c in 1..areas.len() {
-                if let Some(r) = silac::ratio(areas[c], areas[0]) {
-                    entry.1.entry((run, c)).or_default().push(r);
+    for (q, &sequence) in quants.iter().zip(sequences) {
+        for g in groups.counted(sequence, uniqueness) {
+            let protein = &groups.sets.groups[g];
+            if protein.starts_with(decoy_tag) || protein.is_empty() {
+                continue;
+            }
+            let entry = by_protein.entry(protein.clone()).or_default();
+            entry.0 += 1;
+            for (run, areas) in q.areas.iter().enumerate() {
+                for c in 1..areas.len() {
+                    if let Some(r) = silac::ratio(areas[c], areas[0]) {
+                        entry.1.entry((run, c)).or_default().push(r);
+                    }
                 }
             }
         }
@@ -251,8 +403,128 @@ fn proteins_tsv(
     Ok(wtr.into_inner()?)
 }
 
+/// The crosslinks' residue-pair and protein-pair tables: per pair and
+/// sample, each channel's intensity (summed over the pair's species) and the
+/// median ratio of its species to light
+fn pair_tables(
+    quants: &[SilacQuant],
+    pairs: &[(ResiduePair, &'static str, f32)],
+    names: &[String],
+    design: &Design,
+) -> anyhow::Result<(Vec<u8>, Vec<u8>, usize, usize)> {
+    #[derive(Default)]
+    struct Pair {
+        species: usize,
+        kinds: BTreeSet<&'static str>,
+        best_q: f32,
+        /// [sample][channel]
+        intensity: Vec<Vec<f64>>,
+        /// (sample, channel) → the species' ratios
+        ratios: BTreeMap<(usize, usize), Vec<f64>>,
+    }
+    let n_samples = design.samples.len();
+    let n_ch = names.len();
+    let mut residues: BTreeMap<ResiduePair, Pair> = BTreeMap::new();
+    let mut proteins: BTreeMap<(String, String), Pair> = BTreeMap::new();
+    for q in quants {
+        let (pair, kind, best_q) = &pairs[q.identifications[0]];
+        let mut by_sample = vec![vec![0.0f64; n_ch]; n_samples];
+        for (run, areas) in q.areas.iter().enumerate() {
+            for (c, &a) in areas.iter().enumerate() {
+                by_sample[design.run_sample[run]][c] += a;
+            }
+        }
+        let protein_key = (pair.proteins_a.clone(), pair.proteins_b.clone());
+        for entry in [
+            residues.entry(pair.clone()).or_insert_with(|| Pair { best_q: 1.0, ..Default::default() }),
+            proteins.entry(protein_key).or_insert_with(|| Pair { best_q: 1.0, ..Default::default() }),
+        ] {
+            if entry.intensity.is_empty() {
+                entry.intensity = vec![vec![0.0; n_ch]; n_samples];
+            }
+            entry.species += 1;
+            entry.kinds.insert(kind);
+            entry.best_q = entry.best_q.min(*best_q);
+            for (s, values) in by_sample.iter().enumerate() {
+                for c in 0..n_ch {
+                    entry.intensity[s][c] += values[c];
+                    if c > 0 {
+                        if let Some(r) = silac::ratio(values[c], values[0]) {
+                            entry.ratios.entry((s, c)).or_default().push(r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let columns = |header: &mut Vec<String>| {
+        for s in &design.samples {
+            for name in names {
+                header.push(format!("{} {name}", s.name));
+            }
+        }
+        for s in &design.samples {
+            for name in &names[1..] {
+                header.push(format!("{} {name}/light", s.name));
+                header.push(format!("{} {name}/light species", s.name));
+            }
+        }
+    };
+    let values = |pair: &mut Pair, record: &mut Vec<String>| {
+        for s in 0..n_samples {
+            record.extend(pair.intensity[s].iter().map(|x| x.to_string()));
+        }
+        for s in 0..n_samples {
+            for c in 1..n_ch {
+                let list = pair.ratios.get_mut(&(s, c));
+                let count = list.as_ref().map_or(0, |l| l.len());
+                record.push(cell(list.and_then(|l| silac::median_ratio(l))));
+                record.push(count.to_string());
+            }
+        }
+    };
+    let mut w = csv::WriterBuilder::new().delimiter(b'\t').from_writer(vec![]);
+    let mut header: Vec<String> =
+        ["proteins_a", "abs_pos_a", "proteins_b", "abs_pos_b", "link_type", "species", "crosslink_q"].map(String::from).to_vec();
+    columns(&mut header);
+    w.write_record(&header)?;
+    let n_residues = residues.len();
+    for (key, pair) in &mut residues {
+        let mut record = vec![
+            key.proteins_a.clone(),
+            key.position_a.clone(),
+            key.proteins_b.clone(),
+            key.position_b.clone(),
+            pair.kinds.iter().copied().collect::<Vec<_>>().join(";"),
+            pair.species.to_string(),
+            pair.best_q.to_string(),
+        ];
+        values(pair, &mut record);
+        w.write_record(&record)?;
+    }
+    let residue_bytes = w.into_inner()?;
+    let mut w = csv::WriterBuilder::new().delimiter(b'\t').from_writer(vec![]);
+    let mut header: Vec<String> = ["proteins_a", "proteins_b", "link_type", "species", "crosslink_q"].map(String::from).to_vec();
+    columns(&mut header);
+    w.write_record(&header)?;
+    let n_proteins = proteins.len();
+    for ((a, b), pair) in &mut proteins {
+        let mut record = vec![
+            a.clone(),
+            b.clone(),
+            pair.kinds.iter().copied().collect::<Vec<_>>().join(";"),
+            pair.species.to_string(),
+            pair.best_q.to_string(),
+        ];
+        values(pair, &mut record);
+        w.write_record(&record)?;
+    }
+    Ok((residue_bytes, w.into_inner()?, n_residues, n_proteins))
+}
+
 impl Runner {
-    /// `silac.sage.tsv` and `silac_proteins.sage.tsv` of a linear search
+    /// `silac.sage.tsv`, `silac_proteins.sage.tsv` and FragPipe's label
+    /// tables of a linear search
     pub(super) fn write_silac_linear(
         &self,
         features: &[Feature],
@@ -261,49 +533,164 @@ impl Runner {
     ) -> anyhow::Result<Vec<Url>> {
         let Some(labels) = self.database.silac.clone() else { return Ok(Vec::new()) };
         let lfq = &self.parameters.quant.lfq_settings;
-        let (ids, named) = linear_ids(&self.database, &labels, features, lfq.peptide_q_value);
+        let psms = linear_psms(&self.database, &labels, features, lfq.peptide_q_value);
+        let ids = identified(&labels, &psms, false);
         if ms1.is_empty() {
             log::warn!("SILAC: no MS1 spectra, so no ratios");
         }
         Self::warn_faims(ms1, "SILAC quantification");
-        let quants = silac::quantify(&ids, lfq, ms1, filenames.len(), self.parameters.precursor_charge);
+        let mut quants = silac::quantify(&ids, lfq, ms1, filenames.len(), self.parameters.precursor_charge, false);
+        if !lfq.requantify {
+            silac::keep_identified(&mut quants, &ids);
+        }
         let path = self.make_path("silac.sage.tsv");
+        let named: Vec<Named> =
+            psms.iter().map(|p| Named { kind: "linear", name: p.name.clone(), proteins: p.proteins.clone() }).collect();
         sage_cloudpath::write_bytes_sync(&path, species_tsv(&quants, &ids, &named, &labels.names, filenames, false)?)?;
+        let groups = Groups::new(psms.iter().map(|p| (&p.light.sequence[..], &p.groups[..])));
+        let sequence_of =
+            |p: &LinearPsm| groups.index[&String::from_utf8_lossy(&p.light.sequence).into_owned()];
+        let sequences: Vec<usize> = quants.iter().map(|q| sequence_of(&psms[q.identifications[0]])).collect();
+        let uniqueness = lfq.proteins.uniqueness;
         let proteins_path = self.make_path("silac_proteins.sage.tsv");
-        let proteins = proteins_tsv(&quants, &named, &labels.names, filenames, &self.database.decoy_tag)?;
+        let proteins =
+            proteins_tsv(&quants, &sequences, &groups, uniqueness, &labels.names, filenames, &self.database.decoy_tag)?;
         sage_cloudpath::write_bytes_sync(&proteins_path, proteins)?;
         log::info!(
-            "SILAC: {} peptides quantified in {} channels ({} identifications)",
+            "SILAC: {} peptides quantified in {} channels ({} identifications; re-quantify {}, protein ratios from {} peptides)",
             quants.len(),
             labels.len(),
-            ids.len()
+            ids.len(),
+            if lfq.requantify { "on" } else { "off" },
+            match uniqueness {
+                Uniqueness::UniqueRazor => "unique+razor",
+                Uniqueness::Unique => "unique",
+                Uniqueness::All => "all",
+            }
         );
-        Ok(vec![path, proteins_path])
+        let mut paths = vec![path, proteins_path];
+        if lfq.fragpipe_tables && !psms.is_empty() {
+            paths.extend(self.write_label_tables(&labels, &psms, &groups, ms1, filenames)?);
+        }
+        Ok(paths)
     }
 
-    /// `crosslinks.silac.tsv`
+    /// FragPipe's label tables, per sample of the experiment design
+    fn write_label_tables(
+        &self,
+        labels: &Labels,
+        psms: &[LinearPsm],
+        groups: &Groups,
+        ms1: &[ProcessedSpectrum],
+        filenames: &[String],
+    ) -> anyhow::Result<Vec<Url>> {
+        let lfq = &self.parameters.quant.lfq_settings;
+        let ions = identified(labels, psms, true);
+        let mut quants = silac::quantify(&ions, lfq, ms1, filenames.len(), self.parameters.precursor_charge, true);
+        if !lfq.requantify {
+            silac::keep_identified(&mut quants, &ions);
+        }
+        let design = design(filenames, &self.parameters.quant.experiments);
+        let mut info = HashMap::new();
+        for path in self.parameters.database.fasta_files() {
+            let text = sage_cloudpath::util::read_text(&sage_cloudpath::to_url(path)?)?;
+            super::lfq_tables::fasta_info(&text, &mut info);
+        }
+        let context = label_tables::Context {
+            db: &self.database,
+            labels,
+            psms,
+            quants: &quants,
+            design: &design,
+            groups,
+            info: &info,
+            uniqueness: lfq.proteins.uniqueness,
+            normalize: lfq.normalize,
+        };
+        let mut paths = Vec::new();
+        let mut counts = (0, 0, 0);
+        for sample in 0..design.samples.len() {
+            let tables = label_tables::tables(&context, sample)?;
+            // one sample: the results folder; several: a folder each, as FragPipe's experiments
+            let folder = match design.samples.len() {
+                1 => String::new(),
+                _ => format!("{}/", label_tables::folder_name(&design.samples[sample].name)),
+            };
+            for (name, bytes) in [
+                ("ion_label_quant.tsv", tables.ion),
+                ("peptide_label_quant.tsv", tables.peptide),
+                ("protein_label_quant.tsv", tables.protein),
+            ] {
+                let path = self.make_path(format!("{folder}{name}"));
+                sage_cloudpath::write_bytes_sync(&path, bytes)?;
+                paths.push(path);
+            }
+            counts.0 += tables.rows.0;
+            counts.1 += tables.rows.1;
+            counts.2 += tables.rows.2;
+        }
+        log::info!(
+            "- label tables (FragPipe's ion_label_quant.tsv, peptide_label_quant.tsv, protein_label_quant.tsv{}): {} ion, {} peptide and {} protein rows over {} sample(s)",
+            if design.samples.len() > 1 { ", a folder per sample" } else { "" },
+            counts.0,
+            counts.1,
+            counts.2,
+            design.samples.len()
+        );
+        Ok(paths)
+    }
+
+    /// `crosslinks.silac.tsv` and the residue-pair and protein-pair tables
     pub(super) fn write_silac_crosslinks(
         &self,
+        ctx: &ExportContext,
         matches: &[CrosslinkMatch],
         settings: &CrosslinkSettings,
         ms1: &[ProcessedSpectrum],
         filenames: &[String],
-    ) -> anyhow::Result<Option<Url>> {
-        let Some(labels) = self.database.silac.clone() else { return Ok(None) };
+    ) -> anyhow::Result<Vec<Url>> {
+        let Some(labels) = self.database.silac.clone() else { return Ok(Vec::new()) };
         let lfq = &self.parameters.quant.lfq_settings;
-        let (ids, named) = crosslink_ids(&self.database, &labels, matches, settings, lfq.peptide_q_value);
+        let (ids, named, csms, mixed) = crosslink_ids(&self.database, &labels, matches, settings, lfq.peptide_q_value);
         Self::warn_faims(ms1, "SILAC quantification of the crosslinks");
-        let quants = silac::quantify(&ids, lfq, ms1, filenames.len(), self.parameters.precursor_charge);
+        let mut quants = silac::quantify(&ids, lfq, ms1, filenames.len(), self.parameters.precursor_charge, false);
+        if !lfq.requantify {
+            silac::keep_identified(&mut quants, &ids);
+        }
         let path = self.make_path("crosslinks.silac.tsv");
         sage_cloudpath::write_bytes_sync(&path, species_tsv(&quants, &ids, &named, &labels.names, filenames, true)?)?;
         log::info!("SILAC: {} crosslinked species quantified ({} identifications)", quants.len(), ids.len());
-        Ok(Some(path))
+        if mixed > 0 {
+            log::info!("SILAC: {mixed} crosslink matches join peptides of different channels (mixed crosslinks): not quantified");
+        }
+        let pairs: Vec<(ResiduePair, &'static str, f32)> = csms
+            .iter()
+            .map(|&i| {
+                let (pair, kind) = residue_pair(ctx, &matches[i]);
+                (pair, kind, matches[i].crosslink_q)
+            })
+            .collect();
+        let design = design(filenames, &self.parameters.quant.experiments);
+        let (residues, proteins, n_residues, n_proteins) = pair_tables(&quants, &pairs, &labels.names, &design)?;
+        let residue_path = self.make_path("crosslinks_silac_residue_pairs.tsv");
+        sage_cloudpath::write_bytes_sync(&residue_path, residues)?;
+        let protein_path = self.make_path("crosslinks_silac_protein_pairs.tsv");
+        sage_cloudpath::write_bytes_sync(&protein_path, proteins)?;
+        log::info!(
+            "- crosslink SILAC tables: {n_residues} residue pairs (crosslinks_silac_residue_pairs.tsv), {n_proteins} protein pairs (crosslinks_silac_protein_pairs.tsv)"
+        );
+        Ok(vec![path, residue_path, protein_path])
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+    use sage_core::ms1quant::proteins::RunDesign;
+
+    fn quant(areas: Vec<Vec<f64>>) -> SilacQuant {
+        SilacQuant { identifications: vec![0], peak: Default::default(), areas, channels: Vec::new(), correlations: Vec::new() }
+    }
 
     #[test]
     fn tables_name_channels_and_ratios() {
@@ -317,13 +704,10 @@ mod test {
             score: 10.0,
             masses: vec![1000.0, 1008.0],
             envelope: [1.0, 0.5, 0.2],
+            charge: None,
         }];
         let named = vec![Named { kind: "linear", name: "PEPTIDEK".into(), proteins: "sp|P1|A".into() }];
-        let quants = vec![SilacQuant {
-            identifications: vec![0],
-            peak: Default::default(),
-            areas: vec![vec![100.0, 300.0], vec![0.0, 50.0]],
-        }];
+        let quants = vec![quant(vec![vec![100.0, 300.0], vec![0.0, 50.0]])];
         let files = vec!["a.d".to_string(), "b.d".to_string()];
         let text = String::from_utf8(species_tsv(&quants, &ids, &named, &names, &files, false).unwrap()).unwrap();
         let lines: Vec<&str> = text.lines().collect();
@@ -334,7 +718,80 @@ mod test {
         // 300 / 100 = 3 in a.d; no light in b.d, so no ratio
         assert!(lines[1].starts_with("PEPTIDEK\tsp|P1|A\theavy\t1\t"), "{}", lines[1]);
         assert!(lines[1].ends_with("\t3\t"), "{}", lines[1]);
-        let proteins = String::from_utf8(proteins_tsv(&quants, &named, &names, &files, "rev_").unwrap()).unwrap();
+        let groups = Groups::new([(&b"PEPTIDEK"[..], &["sp|P1|A".to_string()][..])].into_iter());
+        let proteins =
+            String::from_utf8(proteins_tsv(&quants, &[0], &groups, Uniqueness::UniqueRazor, &names, &files, "rev_").unwrap()).unwrap();
+        assert!(proteins.starts_with("protein\tpeptides\ta.d heavy/light\ta.d heavy/light peptides\t"), "{proteins}");
         assert!(proteins.lines().nth(1).unwrap().starts_with("sp|P1|A\t1\t3\t1\t\t0"), "{proteins}");
+    }
+
+    /// Protein ratios take the peptides as the uniqueness setting picks them:
+    /// a peptide shared by A and B counts for A (more peptides) as razor,
+    /// for neither as unique, for both as all
+    #[test]
+    fn protein_ratios_follow_uniqueness() {
+        let a = vec!["A".to_string()];
+        let b = vec!["B".to_string()];
+        let both = vec!["A".to_string(), "B".to_string()];
+        let groups = Groups::new(
+            [(&b"AAAK"[..], &a[..]), (&b"CCCK"[..], &a[..]), (&b"DDDK"[..], &both[..]), (&b"EEEK"[..], &b[..])].into_iter(),
+        );
+        let names = vec!["light".to_string(), "heavy".to_string()];
+        let files = vec!["r".to_string()];
+        // ratios 2, 2, 8 (shared), 4
+        let quants: Vec<SilacQuant> = [2.0, 2.0, 8.0, 4.0].iter().map(|&r| quant(vec![vec![100.0, 100.0 * r]])).collect();
+        let sequences: Vec<usize> = ["AAAK", "CCCK", "DDDK", "EEEK"].iter().map(|s| groups.index[*s]).collect();
+        let table = |u| {
+            String::from_utf8(proteins_tsv(&quants, &sequences, &groups, u, &names, &files, "rev_").unwrap()).unwrap()
+        };
+        let rows = |text: String| -> Vec<String> { text.lines().skip(1).map(String::from).collect() };
+        assert_eq!(rows(table(Uniqueness::Unique)), ["A\t2\t2\t2", "B\t1\t4\t1"]);
+        assert_eq!(rows(table(Uniqueness::UniqueRazor)), ["A\t3\t2\t3", "B\t1\t4\t1"]);
+        // all: B's median of 8 and 4 is their geometric mean
+        let all = rows(table(Uniqueness::All));
+        assert_eq!(all[0], "A\t3\t2\t3");
+        assert!(all[1].starts_with("B\t2\t5.65"), "{all:?}");
+    }
+
+    /// Residue pairs sum their species per sample and take the median ratio
+    #[test]
+    fn crosslink_pairs_per_sample() {
+        let names = vec!["light".to_string(), "heavy".to_string()];
+        let files = vec!["f1.raw".to_string(), "f2.raw".to_string(), "g.raw".to_string()];
+        let experiments: Vec<RunDesign> = serde_json::from_value(serde_json::json!([
+            {"file": "f1.raw", "experiment": "F"}, {"file": "f2.raw", "experiment": "F"}
+        ]))
+        .unwrap();
+        let design = design(&files, &experiments);
+        assert_eq!(design.samples.len(), 2);
+        let pair = |pos: &str| ResiduePair {
+            proteins_a: "P1".into(),
+            position_a: pos.into(),
+            proteins_b: "P2".into(),
+            position_b: "7".into(),
+        };
+        let pairs = vec![(pair("5"), "inter", 0.001), (pair("5"), "inter", 0.004), (pair("9"), "inter", 0.002)];
+        let mut q1 = quant(vec![vec![10.0, 20.0], vec![10.0, 20.0], vec![5.0, 0.0]]);
+        q1.identifications = vec![0];
+        let mut q2 = quant(vec![vec![30.0, 30.0], vec![0.0, 0.0], vec![1.0, 1.0]]);
+        q2.identifications = vec![1];
+        let mut q3 = quant(vec![vec![1.0, 4.0], vec![0.0, 0.0], vec![0.0, 0.0]]);
+        q3.identifications = vec![2];
+        let (residues, proteins, n_res, n_prot) = pair_tables(&[q1, q2, q3], &pairs, &names, &design).unwrap();
+        assert_eq!((n_res, n_prot), (2, 1));
+        let residues = String::from_utf8(residues).unwrap();
+        let lines: Vec<&str> = residues.lines().collect();
+        assert_eq!(
+            lines[0],
+            "proteins_a\tabs_pos_a\tproteins_b\tabs_pos_b\tlink_type\tspecies\tcrosslink_q\tF light\tF heavy\tg light\tg heavy\tF heavy/light\tF heavy/light species\tg heavy/light\tg heavy/light species"
+        );
+        // P1 5 - P2 7: F sums 20 + 30 light, 40 + 30 heavy; ratios 2 and 1 (median sqrt 2); g: 1 of 2 species
+        let fields: Vec<&str> = lines[1].split('\t').collect();
+        assert_eq!(&fields[..7], ["P1", "5", "P2", "7", "inter", "2", "0.001"]);
+        assert_eq!(&fields[7..11], ["50", "70", "6", "1"]);
+        assert!(fields[11].starts_with("1.414"), "{fields:?}");
+        assert_eq!((fields[12], fields[13], fields[14]), ("2", "1", "1"));
+        let proteins = String::from_utf8(proteins).unwrap();
+        assert!(proteins.lines().nth(1).unwrap().starts_with("P1\tP2\tinter\t3\t0.001\t51\t74\t6\t1\t2\t3\t"), "{proteins}");
     }
 }
