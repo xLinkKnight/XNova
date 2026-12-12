@@ -1144,6 +1144,8 @@ pub struct Ms1Quant {
     pub timstof_ms1: sage_core::ms1quant::TimsMs1,
     /// m/z tolerance (ppm) of raw timsTOF ion events
     pub timstof_ppm: f64,
+    /// Labeling: quantify the channels without an identification of their own
+    pub requantify: bool,
     /// (file name, experiment, replicate) of the runs given one
     pub experiments: Vec<(String, String, Option<u32>)>,
 }
@@ -1182,6 +1184,7 @@ impl Default for Ms1Quant {
             msstats: d.msstats,
             timstof_ms1: d.timstof_ms1,
             timstof_ppm: d.timstof_ppm_tolerance as f64,
+            requantify: d.requantify,
             experiments: Vec::new(),
         }
     }
@@ -1223,6 +1226,7 @@ impl Ms1Quant {
         put("msstats", json!(self.msstats), json!(d.msstats));
         put("timstof_ms1", json!(self.timstof_ms1), json!(d.timstof_ms1));
         put("timstof_ppm_tolerance", f32_json(self.timstof_ppm), f32_json(d.timstof_ppm));
+        put("requantify", json!(self.requantify), json!(d.requantify));
         let mut mbr = Map::new();
         for (key, value, default) in [
             ("enabled", json!(self.mbr), json!(d.mbr)),
@@ -1325,72 +1329,143 @@ impl Ms1Quant {
             msstats: bool_or(lv("msstats"), d.msstats),
             timstof_ms1: lv("timstof_ms1").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(d.timstof_ms1),
             timstof_ppm: f64_or(lv("timstof_ppm_tolerance"), d.timstof_ppm),
+            requantify: bool_or(lv("requantify"), d.requantify),
             experiments,
         }
     }
 }
 
-/// SILAC: no labels, light + heavy, or light + medium + heavy; or dimethyl
-/// labelling on K and peptide N-termini (light + medium, or all three)
+/// MS1 labeling (SILAC, dimethyl or other labels; `database.silac`): on, and
+/// each channel's labels in IonQuant's notation (FragPipe's Light, Medium and
+/// Heavy: `K8.014199;R10.008269`, `Kn28.0313`; [`sage_core::silac::parse_labels`])
+#[derive(Clone, Debug, PartialEq)]
+pub struct Labeling {
+    pub enabled: bool,
+    pub light: String,
+    pub medium: String,
+    pub heavy: String,
+    /// Crosslinks between peptides of different channels
+    pub mixed: bool,
+}
+
+impl Default for Labeling {
+    fn default() -> Self {
+        let (light, medium, heavy) = LabelPreset::SilacDuplex.labels();
+        Labeling { enabled: false, light: light.into(), medium: medium.into(), heavy: heavy.into(), mixed: false }
+    }
+}
+
+/// Label presets: SILAC duplex and triplex (FragPipe's SILAC3 workflow), and
+/// dimethyl labelling (Boersema et al. 2009) on K and the peptide N-terminus
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Silac {
-    Off,
-    Duplex,
-    Triplex,
+pub enum LabelPreset {
+    SilacDuplex,
+    SilacTriplex,
     DimethylDuplex,
     DimethylTriplex,
 }
 
-impl Silac {
-    pub const ALL: [Silac; 5] =
-        [Silac::Off, Silac::Duplex, Silac::Triplex, Silac::DimethylDuplex, Silac::DimethylTriplex];
+impl LabelPreset {
+    pub const ALL: [LabelPreset; 4] =
+        [LabelPreset::SilacDuplex, LabelPreset::SilacTriplex, LabelPreset::DimethylDuplex, LabelPreset::DimethylTriplex];
 
     pub fn label(self) -> &'static str {
         match self {
-            Silac::Off => "Off",
-            Silac::Duplex => "SILAC duplex (light, heavy)",
-            Silac::Triplex => "SILAC triplex (light, medium, heavy)",
-            Silac::DimethylDuplex => "Dimethyl duplex (light, medium)",
-            Silac::DimethylTriplex => "Dimethyl triplex (light, medium, heavy)",
+            LabelPreset::SilacDuplex => "SILAC duplex (Lys8, Arg10)",
+            LabelPreset::SilacTriplex => "SILAC triplex (Lys4 Arg6, Lys8 Arg10; FragPipe's SILAC3)",
+            LabelPreset::DimethylDuplex => "Dimethyl duplex (light, medium)",
+            LabelPreset::DimethylTriplex => "Dimethyl triplex (light, medium, heavy)",
         }
     }
 
-    /// Dimethyl labelling (K and N-termini; light carries a label too)
-    pub fn is_dimethyl(self) -> bool {
-        matches!(self, Silac::DimethylDuplex | Silac::DimethylTriplex)
-    }
-
-    /// SILAC on residues, with editable K / R labels
-    pub fn is_residue_silac(self) -> bool {
-        matches!(self, Silac::Duplex | Silac::Triplex)
-    }
-
-    /// Label states every peptide is searched in
-    pub fn states(self) -> usize {
+    /// (light, medium, heavy) in IonQuant's notation
+    pub fn labels(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Silac::Off => 1,
-            Silac::Duplex | Silac::DimethylDuplex => 2,
-            Silac::Triplex | Silac::DimethylTriplex => 3,
+            LabelPreset::SilacDuplex => ("K0;R0", "", "K8.014199;R10.008269"),
+            LabelPreset::SilacTriplex => ("K0;R0", "K4.025107;R6.020129", "K8.014199;R10.008269"),
+            LabelPreset::DimethylDuplex => ("Kn28.0313", "Kn32.056407", ""),
+            LabelPreset::DimethylTriplex => ("Kn28.0313", "Kn32.056407", "Kn36.07567"),
         }
     }
 }
 
-/// The light dimethyl label (K and N-terminus) Sage adds as a static
-/// modification: not shown in the modifications table
-fn is_light_dimethyl(m: &Modification) -> bool {
-    m.kind == ModKind::Fixed
-        && (m.target == "K" || m.target == "^")
-        && (m.mass - f64::from(sage_core::silac::DIMETHYL_LIGHT)).abs() < 1e-3
-}
+impl Labeling {
+    /// The labels as sage.exe reads them, checked
+    pub fn core(&self) -> Result<sage_core::silac::SilacSettings, String> {
+        let s = sage_core::silac::SilacSettings::from_labels(&self.light, &self.medium, &self.heavy, self.mixed)?;
+        s.validate()?;
+        Ok(s)
+    }
 
-/// SILAC label presets: (name, residue, mass)
-pub const SILAC_LABELS: [(&str, char, f64); 5] = [
-    ("Lys4 (2H4)", 'K', 4.025107),
-    ("Lys6 (13C6)", 'K', 6.020129),
-    ("Lys8 (13C6 15N2)", 'K', 8.014199),
-    ("Arg6 (13C6)", 'R', 6.020129),
-    ("Arg10 (13C6 15N4)", 'R', 10.008269),
-];
+    pub fn set(&mut self, preset: LabelPreset) {
+        let (light, medium, heavy) = preset.labels();
+        self.light = light.into();
+        self.medium = medium.into();
+        self.heavy = heavy.into();
+    }
+
+    /// The preset these labels are, if any (as sage.exe reads them: `K0;R0`
+    /// and an empty light are the same)
+    pub fn preset(&self) -> Option<LabelPreset> {
+        let read = |l: &str, m: &str, h: &str| sage_core::silac::SilacSettings::from_labels(l, m, h, false).ok();
+        let mine = read(&self.light, &self.medium, &self.heavy)?;
+        LabelPreset::ALL.into_iter().find(|p| {
+            let (l, m, h) = p.labels();
+            read(l, m, h).as_ref() == Some(&mine)
+        })
+    }
+
+    /// The light channel's own labels (chemical labelling, e.g. dimethyl):
+    /// site (`K`, `^`, `$`) → mass, the sites at 0 left out
+    pub fn light_labels(&self) -> std::collections::BTreeMap<String, f32> {
+        let mut labels = sage_core::silac::parse_labels(&self.light).unwrap_or_default();
+        labels.retain(|_, mass| *mass != 0.0);
+        labels
+    }
+
+    /// Is `m` a light label, as Sage adds them (a fixed modification)?
+    fn is_light_label(&self, m: &Modification) -> bool {
+        m.kind == ModKind::Fixed
+            && self.light_labels().iter().any(|(site, &mass)| m.target == *site && (m.mass - f64::from(mass)).abs() < 1e-3)
+    }
+
+    /// `database.silac`, in IonQuant's notation as typed
+    fn json(&self) -> Value {
+        let mut out = Map::new();
+        for (key, text) in [("light", &self.light), ("medium", &self.medium), ("heavy", &self.heavy)] {
+            if !text.trim().is_empty() {
+                out.insert(key.into(), json!(text.trim()));
+            }
+        }
+        out.insert("mixed_crosslinks".into(), json!(self.mixed));
+        Value::Object(out)
+    }
+
+    /// `database.silac` read back: as written in IonQuant's notation, or
+    /// XNova's maps and `channels` (as sage.exe reads them)
+    fn read(v: Option<&Value>) -> Labeling {
+        let d = Labeling::default();
+        let Some(silac) = v.and_then(Value::as_object) else { return d };
+        let mixed = silac.get("mixed_crosslinks").and_then(Value::as_bool).unwrap_or(false);
+        let typed = silac.get("channels").is_none()
+            && ["light", "medium", "heavy"].iter().all(|k| silac.get(*k).map_or(true, Value::is_string));
+        let text = |k: &str| silac.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        if typed {
+            return Labeling { enabled: true, light: text("light"), medium: text("medium"), heavy: text("heavy"), mixed };
+        }
+        let Ok(core) = serde_json::from_value::<sage_core::silac::SilacSettings>(Value::Object(silac.clone())) else {
+            return Labeling { enabled: true, mixed, ..d };
+        };
+        let format = |c: &sage_core::silac::SilacChannel| sage_core::silac::format_labels(&c.labels);
+        let named = |name: &str| core.channels.iter().find(|c| c.name == name).map(format);
+        let (medium, heavy) = match (named("medium"), named("heavy"), &core.channels[..]) {
+            (None, None, [heavy]) => (String::new(), format(heavy)),
+            (None, None, [medium, heavy, ..]) => (format(medium), format(heavy)),
+            (medium, heavy, _) => (medium.unwrap_or_default(), heavy.unwrap_or_default()),
+        };
+        Labeling { enabled: true, light: sage_core::silac::format_labels(&core.light), medium, heavy, mixed: core.mixed_crosslinks }
+    }
+}
 
 pub const ION_KINDS: [&str; 7] = ["a", "b", "c", "x", "y", "z", "z_radical"];
 
@@ -1599,12 +1674,8 @@ pub struct Settings {
     pub tmt_sn: bool,
     /// TMT-Integrator's settings, the reporter tolerance and masses, the plexes' channels
     pub iso: crate::isobaric::IsoSettings,
-    pub silac: Silac,
-    /// Label masses (K, R) of the medium (triplex) and heavy channels; 0: unlabelled
-    pub silac_medium: (f64, f64),
-    pub silac_heavy: (f64, f64),
-    /// Crosslinks between peptides of different channels
-    pub silac_mixed: bool,
+    /// MS1 labeling: SILAC, dimethyl and other labels
+    pub labels: Labeling,
     /// Proteins uniformly labelled with 15N and/or 13C (accession → label)
     pub labelled_proteins: std::collections::BTreeMap<String, sage_core::labelled::Isotope>,
     /// Also search the labelled proteins unlabelled
@@ -1713,10 +1784,7 @@ impl Default for Settings {
             tmt_level: sage_core::tmt::QuantLevel::Ms3,
             tmt_sn: false,
             iso: Default::default(),
-            silac: Silac::Off,
-            silac_medium: (4.025107, 6.020129),
-            silac_heavy: (8.014199, 10.008269),
-            silac_mixed: false,
+            labels: Labeling::default(),
             labelled_proteins: Default::default(),
             include_unlabelled: true,
             crosslink: Crosslink::default(),
@@ -1785,6 +1853,7 @@ const LFQ_KEYS: &[&str] = &[
     "msstats",
     "timstof_ms1",
     "timstof_ppm_tolerance",
+    "requantify",
 ];
 
 /// The search modifications' Unimod formulas, in IonQuant's notation
@@ -1846,30 +1915,6 @@ pub fn fasta_proteins(path: &str) -> Option<Vec<(String, String)>> {
 
 fn fasta_accessions(path: &str) -> Option<Vec<String>> {
     Some(fasta_proteins(path)?.into_iter().map(|(a, _)| a).collect())
-}
-
-/// The GUI's SILAC settings from `database.silac`: (mode, medium, heavy, mixed)
-fn parse_silac(v: Option<&Value>, d: &Settings) -> (Silac, (f64, f64), (f64, f64), bool) {
-    let Some(silac) = v.and_then(Value::as_object) else {
-        return (Silac::Off, d.silac_medium, d.silac_heavy, false);
-    };
-    let labels = |c: &Value| {
-        let l = c.get("labels");
-        let mass = |r: &str| l.and_then(|l| l.get(r)).and_then(Value::as_f64).unwrap_or(0.0);
-        (mass("K"), mass("R"))
-    };
-    let channels: Vec<&Value> = silac.get("channels").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
-    let mixed = silac.get("mixed_crosslinks").and_then(Value::as_bool).unwrap_or(false);
-    // dimethyl: the light channel is labelled too
-    if silac.get("light").and_then(Value::as_object).is_some_and(|l| !l.is_empty()) {
-        let mode = if channels.len() >= 2 { Silac::DimethylTriplex } else { Silac::DimethylDuplex };
-        return (mode, d.silac_medium, d.silac_heavy, mixed);
-    }
-    match channels[..] {
-        [heavy] => (Silac::Duplex, d.silac_medium, labels(heavy), mixed),
-        [medium, heavy, ..] => (Silac::Triplex, labels(medium), labels(heavy), mixed),
-        [] => (Silac::Off, d.silac_medium, d.silac_heavy, false),
-    }
 }
 
 fn f64_or(v: Option<&Value>, default: f64) -> f64 {
@@ -2299,7 +2344,7 @@ impl Settings {
         let ev = |k: &str| enzyme.and_then(|e| e.get(k));
         let lfq_settings = quant.and_then(|q| q.get("lfq_settings")).and_then(Value::as_object);
         let lv = |k: &str| lfq_settings.and_then(|l| l.get(k));
-        let silac = parse_silac(dbv("silac"), &d);
+        let labels = Labeling::read(dbv("silac"));
         let labelled: Option<sage_core::labelled::LabelledProteins> =
             dbv("labelled_proteins").and_then(|v| serde_json::from_value(v.clone()).ok());
 
@@ -2309,10 +2354,10 @@ impl Settings {
                 mods.extend(mods_of_key(target, entry, ModKind::Fixed));
             }
         }
-        // Sage adds dimethyl's light label as a fixed modification (a search's
-        // own configuration lists it): it is part of the dimethyl setting
-        if silac.0.is_dimethyl() {
-            mods.retain(|m| !is_light_dimethyl(m));
+        // Sage adds a light label (dimethyl's) as a fixed modification (a
+        // search's own configuration lists it): it is part of the labels
+        if labels.enabled {
+            mods.retain(|m| !labels.is_light_label(m));
         }
         if let Some(var) = dbv("variable_mods").and_then(Value::as_object) {
             for (target, entries) in var {
@@ -2464,10 +2509,7 @@ impl Settings {
             },
             tmt_sn: bool_or(tmt_settings.and_then(|t| t.get("sn")), d.tmt_sn),
             iso,
-            silac: silac.0,
-            silac_medium: silac.1,
-            silac_heavy: silac.2,
-            silac_mixed: silac.3,
+            labels,
             labelled_proteins: labelled.as_ref().map(|l| l.proteins.clone()).unwrap_or_default(),
             include_unlabelled: labelled.as_ref().is_none_or(|l| l.include_unlabelled),
             crosslink: top
@@ -2530,34 +2572,7 @@ impl Settings {
 
     /// `database.silac`: the labelled channels, `None` when off
     pub fn silac_json(&self) -> Option<Value> {
-        let channel = |name: &str, (k, r): (f64, f64)| {
-            let mut labels = Map::new();
-            for (residue, mass) in [("K", k), ("R", r)] {
-                if mass > 0.0 {
-                    labels.insert(residue.into(), json!(mass));
-                }
-            }
-            json!({ "name": name, "labels": labels })
-        };
-        let channels = match self.silac {
-            Silac::Off => return None,
-            Silac::Duplex => vec![channel("heavy", self.silac_heavy)],
-            Silac::Triplex => vec![channel("medium", self.silac_medium), channel("heavy", self.silac_heavy)],
-            Silac::DimethylDuplex | Silac::DimethylTriplex => {
-                // sage_core::silac::SilacSettings::dimethyl, with the masses as written
-                let sites = |mass: f64| json!({ "K": mass, "^": mass });
-                let mut channels = vec![json!({ "name": "medium", "labels": sites(32.056407) })];
-                if self.silac == Silac::DimethylTriplex {
-                    channels.push(json!({ "name": "heavy", "labels": sites(36.07567) }));
-                }
-                return Some(json!({
-                    "light": sites(28.0313),
-                    "channels": channels,
-                    "mixed_crosslinks": self.silac_mixed,
-                }));
-            }
-        };
-        Some(json!({ "channels": channels, "mixed_crosslinks": self.silac_mixed }))
+        self.labels.enabled.then(|| self.labels.json())
     }
 
     /// Problems that stop a search (`errors`) and ones worth a look (`warnings`)
@@ -2597,55 +2612,50 @@ impl Settings {
                 if self.include_unlabelled { " and unlabelled" } else { " only (not unlabelled)" }
             ));
         }
-        if self.silac.is_dimethyl() {
-            let clash: Vec<&str> = self
-                .mods
-                .iter()
-                .filter(|m| m.kind == ModKind::Fixed && (m.target == "K" || m.target == "^") && !is_light_dimethyl(m))
-                .map(|m| m.target.as_str())
-                .collect();
-            if !clash.is_empty() {
-                errors.push(format!(
-                    "Dimethyl labelling puts the light label (+28.0313) on K and the peptide N-terminus as a fixed \
-                     modification: remove the other fixed modification on {}.",
-                    clash.join(" and ")
-                ));
-            }
-            warnings.push(format!(
-                "Dimethyl: every peptide is searched in {} label states (light +28.0313, medium +32.0564{} on K and \
-                 the peptide N-terminus), so the search takes about {} times as long. Ratios to light are written to \
-                 silac.sage.tsv and silac_proteins.sage.tsv; they need MS1 spectra.",
-                self.silac.states(),
-                if self.silac == Silac::DimethylTriplex { ", heavy +36.0757" } else { "" },
-                self.silac.states()
-            ));
-            if self.crosslink.enabled {
-                warnings.push(
-                    "Dimethyl with crosslinking: every lysine is searched dimethylated, so crosslinks through \
-                     lysine are not found. Dimethyl labelling suits linkers on other residues."
-                        .into(),
-                );
-            }
-        }
-        if self.silac.is_residue_silac() {
-            let mut channels = vec![("heavy", self.silac_heavy)];
-            if self.silac == Silac::Triplex {
-                channels.push(("medium", self.silac_medium));
-                if self.silac_medium == self.silac_heavy {
-                    errors.push("SILAC: the medium and heavy channels have the same labels.".into());
+        if self.labels.enabled {
+            match self.labels.core() {
+                Err(e) => {
+                    let e = e.strip_prefix("silac: ").or_else(|| e.strip_prefix("silac ")).unwrap_or(&e).to_string();
+                    errors.push(format!("Labeling: {e}"));
+                }
+                Ok(core) => {
+                    // a light label (dimethyl's) is added as a fixed modification
+                    let clash: Vec<String> = self
+                        .mods
+                        .iter()
+                        .filter(|m| m.kind == ModKind::Fixed && core.light.contains_key(&m.target) && !self.labels.is_light_label(m))
+                        .map(|m| m.target.clone())
+                        .collect();
+                    if !clash.is_empty() {
+                        errors.push(format!(
+                            "Labeling puts the light label ({}) on {} as a fixed modification: remove the other fixed \
+                             modification there.",
+                            sage_core::silac::format_labels(&core.light),
+                            clash.join(" and ")
+                        ));
+                    }
+                    if self.crosslink.enabled && core.light.contains_key("K") {
+                        warnings.push(
+                            "Labeling with a light label on K (dimethyl) and crosslinking: every lysine is searched \
+                             labelled, so crosslinks through lysine are not found. Chemical labels suit linkers on \
+                             other residues."
+                                .into(),
+                        );
+                    }
+                    let n = core.channels.len() + 1;
+                    warnings.push(format!(
+                        "Labeling: every peptide is searched in {n} label states, so the search takes about {n} times \
+                         as long. Ratios to light are written to silac.sage.tsv and silac_proteins.sage.tsv{}{}; they \
+                         need MS1 spectra.",
+                        if self.ms1.fragpipe_tables { ", with FragPipe's label tables" } else { "" },
+                        if self.crosslink.enabled {
+                            " (crosslinks: crosslinks.silac.tsv and the residue- and protein-pair tables)"
+                        } else {
+                            ""
+                        }
+                    ));
                 }
             }
-            for (name, (k, r)) in channels {
-                if k <= 0.0 && r <= 0.0 {
-                    errors.push(format!("SILAC: the {name} channel labels neither K nor R."));
-                }
-            }
-            let n = self.silac.states();
-            warnings.push(format!(
-                "SILAC: every peptide is searched in {n} label states, so the search takes about {n} times as long. \
-                 Ratios to light are written to silac.sage.tsv and silac_proteins.sage.tsv{}; they need MS1 spectra.",
-                if self.crosslink.enabled { " (crosslinks: crosslinks.silac.tsv)" } else { "" }
-            ));
         }
 
         if self.two_databases() {
@@ -2752,7 +2762,7 @@ impl Settings {
             if self.crosslink.enabled {
                 errors.push("Mass offsets are for linear searches: turn crosslinking off, or search the modification indexed.".into());
             }
-            if self.silac != Silac::Off || !self.labelled_proteins.is_empty() {
+            if self.labels.enabled || !self.labelled_proteins.is_empty() {
                 errors.push("Mass offsets cannot be combined with SILAC, dimethyl or labelled proteins.".into());
             }
             for o in &offsets {
@@ -3378,42 +3388,64 @@ mod test {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// SILAC is written as `database.silac`, read back, accepted by Sage, and
-    /// checked
+    /// Labeling is written as `database.silac` in IonQuant's notation, read
+    /// back, accepted by Sage, and checked; XNova's earlier form reads too
     #[test]
-    fn silac_round_trips_and_is_checked() {
+    fn labeling_round_trips_and_is_checked() {
         let mut s = Settings::default();
         assert!(s.to_json(&[])["database"].get("silac").is_none(), "off: not written");
-        s.silac = Silac::Triplex;
-        s.silac_medium = (4.025107, 6.020129);
-        s.silac_heavy = (8.014199, 10.008269);
+        s.labels.enabled = true;
+        s.labels.set(LabelPreset::SilacTriplex);
         s.crosslink.enabled = true;
-        s.silac_mixed = true;
+        s.labels.mixed = true;
         let v = s.to_json(&[]);
-        assert_eq!(v["database"]["silac"]["channels"][0]["name"], json!("medium"));
-        assert_eq!(v["database"]["silac"]["channels"][1]["labels"]["R"], json!(10.008269));
+        let silac = &v["database"]["silac"];
+        assert_eq!(silac["light"], json!("K0;R0"));
+        assert_eq!(silac["medium"], json!("K4.025107;R6.020129"));
+        assert_eq!(silac["heavy"], json!("K8.014199;R10.008269"));
+        assert_eq!(silac["mixed_crosslinks"], json!(true));
         let back = Settings::from_json(&v).unwrap();
-        assert_eq!(back.silac, Silac::Triplex);
-        assert_eq!((back.silac_medium, back.silac_heavy, back.silac_mixed), (s.silac_medium, s.silac_heavy, true));
+        assert_eq!(back.labels, s.labels);
+        assert_eq!(back.labels.preset(), Some(LabelPreset::SilacTriplex));
         // Sage reads it
-        let core: sage_core::silac::SilacSettings = serde_json::from_value(v["database"]["silac"].clone()).unwrap();
+        let core: sage_core::silac::SilacSettings = serde_json::from_value(silac.clone()).unwrap();
         assert!(core.validate().is_ok());
         assert_eq!(core.names(), ["light", "medium", "heavy"]);
         let (errors, warnings) = s.check();
-        assert!(errors.iter().all(|e| !e.contains("SILAC")), "{errors:?}");
-        assert!(warnings.iter().any(|w| w.contains("3 label states") && w.contains("crosslinks.silac.tsv")));
-        // a channel without labels is an error; so are two identical channels
-        s.silac_heavy = (0.0, 0.0);
-        assert!(s.check().0.iter().any(|e| e.contains("heavy channel labels neither")));
-        s.silac_heavy = s.silac_medium;
-        assert!(s.check().0.iter().any(|e| e.contains("same labels")));
-        // duplex with only heavy lysine
-        s.silac = Silac::Duplex;
-        s.silac_heavy = (8.014199, 0.0);
+        assert!(errors.iter().all(|e| !e.contains("Labeling")), "{errors:?}");
+        assert!(warnings.iter().any(|w| w.contains("3 label states") && w.contains("crosslinks.silac.tsv")), "{warnings:?}");
+        // notation errors, two identical channels, no channel at all
+        s.labels.heavy = "K8.014199;X10".into();
+        assert!(s.check().0.iter().any(|e| e.starts_with("Labeling") && e.contains("not a residue")), "{:?}", s.check().0);
+        s.labels.heavy = s.labels.medium.clone();
+        assert!(s.check().0.iter().any(|e| e.contains("same labels")), "{:?}", s.check().0);
+        s.labels.medium.clear();
+        s.labels.heavy.clear();
+        assert!(s.check().0.iter().any(|e| e.contains("at least one labelled channel")), "{:?}", s.check().0);
+        // duplex with heavy lysine only
+        s.labels.heavy = "K8.014199".into();
         let v = s.to_json(&[]);
-        assert_eq!(v["database"]["silac"]["channels"].as_array().unwrap().len(), 1);
-        assert!(v["database"]["silac"]["channels"][0]["labels"].get("R").is_none());
-        assert_eq!(Settings::from_json(&v).unwrap().silac_heavy, (8.014199, 0.0));
+        assert!(v["database"]["silac"].get("medium").is_none());
+        assert_eq!(Settings::from_json(&v).unwrap().labels.heavy, "K8.014199");
+        // XNova's earlier form (channels of K / R masses) reads as label strings
+        let old = json!({"database": {"silac": {"channels": [
+            {"name": "medium", "labels": {"K": 4.025107, "R": 6.020129}},
+            {"name": "heavy", "labels": {"K": 8.014199, "R": 10.008269}}], "mixed_crosslinks": false}}});
+        let back = Settings::from_json(&old).unwrap();
+        assert!(back.labels.enabled);
+        assert_eq!(
+            (back.labels.light.as_str(), back.labels.medium.as_str(), back.labels.heavy.as_str()),
+            ("", "K4.025107;R6.020129", "K8.014199;R10.008269")
+        );
+        assert_eq!(back.labels.preset(), Some(LabelPreset::SilacTriplex));
+        let duplex = json!({"database": {"silac": {"channels": [{"name": "heavy", "labels": {"K": 8.014199}}]}}});
+        assert_eq!(Settings::from_json(&duplex).unwrap().labels.heavy, "K8.014199");
+        // re-quantify: written only when off
+        assert!(s.to_json(&[])["quant"]["lfq_settings"].get("requantify").is_none());
+        s.ms1.requantify = false;
+        let v = s.to_json(&[]);
+        assert_eq!(v["quant"]["lfq_settings"]["requantify"], json!(false));
+        assert!(!Settings::from_json(&v).unwrap().ms1.requantify);
     }
 
     /// Position, motif and neutral losses are written as Sage reads them, and
@@ -3537,16 +3569,17 @@ P1	3	S	UNIMOD:21
     #[test]
     fn dimethyl_round_trips_and_is_checked() {
         let mut s = Settings::default();
-        s.silac = Silac::DimethylTriplex;
+        s.labels.enabled = true;
+        s.labels.set(LabelPreset::DimethylTriplex);
         let v = s.to_json(&[]);
         let silac = &v["database"]["silac"];
-        assert_eq!(silac["light"]["^"], json!(28.0313));
-        assert_eq!(silac["channels"][1]["labels"]["K"], json!(36.07567));
+        assert_eq!(silac["light"], json!("Kn28.0313"));
+        assert_eq!(silac["heavy"], json!("Kn36.07567"));
         let core: sage_core::silac::SilacSettings = serde_json::from_value(silac.clone()).unwrap();
         assert!(core.validate().is_ok());
         assert_eq!(core, sage_core::silac::SilacSettings::dimethyl(true, true));
         assert_eq!(core.names(), ["light", "medium", "heavy"]);
-        assert_eq!(Settings::from_json(&v).unwrap().silac, Silac::DimethylTriplex);
+        assert_eq!(Settings::from_json(&v).unwrap().labels.preset(), Some(LabelPreset::DimethylTriplex));
         // a search's own configuration lists the light label as fixed: not shown as a modification
         let mut echoed = v.clone();
         echoed["database"]["static_mods"]["K"] = json!({"mass": 28.0313, "name": "UNIMOD:36"});
@@ -3555,17 +3588,27 @@ P1	3	S	UNIMOD:21
         assert!(back.mods.iter().all(|m| m.target != "K" && m.target != "^"), "{:?}", back.mods);
         assert_eq!(back.mods.len(), s.mods.len());
         let (errors, warnings) = s.check();
-        assert!(errors.iter().all(|e| !e.contains("Dimethyl")), "{errors:?}");
-        assert!(warnings.iter().any(|w| w.contains("Dimethyl") && w.contains("3 label states")));
+        assert!(errors.iter().all(|e| !e.contains("Labeling")), "{errors:?}");
+        assert!(warnings.iter().any(|w| w.contains("Labeling") && w.contains("3 label states")));
         // another fixed modification on K clashes
         s.mods.push(Modification { target: "K".into(), mass: 229.1629, name: String::new(), kind: ModKind::Fixed, max_count: 0, ..Default::default() });
-        assert!(s.check().0.iter().any(|e| e.contains("Dimethyl") && e.contains('K')));
+        assert!(s.check().0.iter().any(|e| e.contains("light label") && e.contains('K')));
+        s.mods.pop();
+        // a dimethylated lysine does not crosslink
+        s.crosslink.enabled = true;
+        assert!(s.check().1.iter().any(|w| w.contains("crosslinks through lysine")));
         // duplex: light and medium
-        s.silac = Silac::DimethylDuplex;
+        s.labels.set(LabelPreset::DimethylDuplex);
         let v = s.to_json(&[]);
-        assert_eq!(v["database"]["silac"]["channels"].as_array().unwrap().len(), 1);
-        assert_eq!(v["database"]["silac"]["channels"][0]["name"], json!("medium"));
-        assert_eq!(Settings::from_json(&v).unwrap().silac, Silac::DimethylDuplex);
+        assert!(v["database"]["silac"].get("heavy").is_none());
+        assert_eq!(Settings::from_json(&v).unwrap().labels.preset(), Some(LabelPreset::DimethylDuplex));
+        // XNova's earlier dimethyl form reads too (its f32 masses print as
+        // their shortest form: 32.056407 as 32.056408, the same f32)
+        let old = json!({"database": {"silac": serde_json::to_value(sage_core::silac::SilacSettings::dimethyl(true, false)).unwrap()}});
+        let back = Settings::from_json(&old).unwrap();
+        assert_eq!(back.labels.light, "Kn28.0313");
+        assert_eq!(back.labels.preset(), Some(LabelPreset::DimethylDuplex));
+        assert_eq!(back.labels.core().unwrap(), sage_core::silac::SilacSettings::dimethyl(true, false));
     }
 
     #[test]

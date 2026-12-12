@@ -2352,9 +2352,13 @@ Sage then links only the unlabelled form of a lysine while the other lysines of
 the peptide may carry the label.
 
 **SILAC.** With SILAC channels (`database.silac`) a labelled lysine still links,
-a crosslink joins peptides of one channel (unless `mixed_crosslinks`), and
-`crosslinks.silac.tsv` gives each crosslinked species' intensity in every
-channel and its ratios to light per run. See [SILAC.md](SILAC.md).
+a crosslink joins peptides of one channel (unless `mixed_crosslinks`; crosslinks
+between channels are identified, not quantified), and `crosslinks.silac.tsv`
+gives each crosslinked species' intensity in every channel and its ratios to
+light per run; `crosslinks_silac_residue_pairs.tsv` and
+`crosslinks_silac_protein_pairs.tsv` give each pair of linked residues and of
+proteins, per sample of the experiment design, each channel's summed intensity
+and the median ratio of its species to light. See [SILAC.md](SILAC.md).
 
 **Isotope-labelled proteins.** Proteins expressed in ¹⁵N and/or ¹³C media
 (`database.labelled_proteins`) are searched labelled; a labelled lysine still

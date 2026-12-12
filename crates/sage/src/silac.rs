@@ -1,31 +1,40 @@
-//! SILAC: stable isotope labelling by amino acids in cell culture.
+//! Labeling: SILAC (stable isotope labelling by amino acids in cell culture),
+//! dimethyl labelling and other MS1 labels.
 //!
-//! Each configured channel gives residues (usually `K` and `R`) a heavy
-//! isotope label. Every peptide is searched light and in each channel, with
-//! *all* of its labelled residues carrying that channel's label: a peptide
-//! comes from one population of cells, so mixed label states are not
-//! generated. Labels are registered modifications (UNIMOD accessions for the
-//! usual labels), so precursor and fragment masses, every output and every
-//! viewer carry them; a label on a residue that already has a modification
-//! (acetyl-K, a static TMT) is one combined modification. [`Labels`] knows
-//! which modifications are labels, the channel of a peptide and its light
-//! form.
+//! Each configured channel gives sites (residues, the peptide N-terminus or
+//! C-terminus) a label, written in IonQuant's notation ([`parse_labels`]:
+//! `K8.014199;R10.008269`, `Kn28.0313`) or as a map of sites to masses. Every
+//! peptide is searched light and in each channel, with *all* of its labelled
+//! sites carrying that channel's label: a peptide comes from one population of
+//! cells, so mixed label states are not generated. Labels are registered
+//! modifications (UNIMOD accessions for the usual labels), so precursor and
+//! fragment masses, every output and every viewer carry them; a label on a
+//! residue that already has a modification (acetyl-K, a static TMT) is one
+//! combined modification. [`Labels`] knows which modifications are labels,
+//! the channel of a peptide and its light form.
 //!
-//! [`quantify`] traces each identified species (a peptide, or a crosslinked
-//! species) in MS1 in every channel at once, with the isotope grids, smoothing
-//! and time warping of LFQ, and integrates all channels over one shared peak,
-//! so their ratios compare like with like. Species identified in one channel
-//! are quantified in the others too.
+//! [`quantify`] traces each identified species (a peptide, a peptide ion at
+//! one charge, or a crosslinked species) in MS1 in every channel at once, with
+//! the isotope grids, smoothing and time warping of LFQ, and integrates all
+//! channels over one shared peak, so their ratios compare like with like.
+//! Species identified in one channel are quantified in the others too
+//! (IonQuant's re-quantify); [`keep_identified`] undoes that for the channels
+//! without an identification of their own. With details, each channel's
+//! traced scans, isotopes, apex, isotope-envelope divergence and the
+//! correlation of the channels' traces are measured too (FragPipe's label
+//! tables).
 //!
 //! Chemical labels (dimethyl labelling) also label the peptide N-terminus
-//! (`"^"`), and the light channel carries a label of its own
+//! (`"^"`, IonQuant's `n`), and the light channel carries a label of its own
 //! ([`SilacSettings::light`]), added as a static modification; each channel's
 //! label is then registered as its difference to light, combined with the
 //! light label into one modification (`Dimethyl:2H(4)`, UNIMOD:199). A
 //! blocked N-terminus (e.g. protein N-terminal acetylation) stays unlabelled.
+//! The peptide C-terminus (`"$"`, IonQuant's `c`, e.g. 18O labelling) works
+//! the same way.
 
 use crate::lfq::{Grid, LfqSettings, Peak, GRID_SIZE, N_ISOTOPES, RT_TOL};
-use crate::mass::{Tolerance, NEUTRON};
+use crate::mass::{Tolerance, NEUTRON, VALID_AA};
 use crate::ml::retention_alignment::Alignment;
 use crate::modification::{ModId, ModName, ModificationError, ModificationSpecificity, Modifications};
 use crate::peptide::Peptide;
@@ -33,21 +42,32 @@ use crate::spectrum::ProcessedSpectrum;
 use dashmap::DashMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
 
 /// One labelled channel (light is implicit)
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SilacChannel {
     /// `heavy`, `medium`
     pub name: String,
-    /// Site → label mass: a residue (one letter) or `^` (the peptide
-    /// N-terminus): `{"K": 8.014199, "R": 10.008269}`, or for dimethyl
-    /// labelling `{"K": 32.056407, "^": 32.056407}`
+    /// Site → label mass: a residue (one letter), `^` (the peptide
+    /// N-terminus) or `$` (the peptide C-terminus): `{"K": 8.014199, "R":
+    /// 10.008269}`, or for dimethyl labelling `{"K": 32.056407, "^": 32.056407}`
     pub labels: BTreeMap<String, f32>,
 }
 
-/// `database.silac`: the labelled channels
+/// `database.silac`: the labelled channels.
+///
+/// Read from either form:
+/// * IonQuant's (FragPipe's Light / Medium / Heavy):
+///   `{"light": "K0;R0", "medium": "K4.025107;R6.020129", "heavy": "K8.014199;R10.008269"}`
+///   ([`parse_labels`]; a channel left empty is not searched, a site at mass 0
+///   carries no label)
+/// * XNova's: `{"light": {...}, "channels": [{"name": "heavy", "labels": {"K": 8.014199}}]}`
+///
+/// and written in XNova's.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(try_from = "SilacInput")]
 pub struct SilacSettings {
     /// Labels of the light channel itself, for chemical labelling (dimethyl
     /// light, `{"K": 28.0313, "^": 28.0313}`): added as static modifications.
@@ -62,10 +82,195 @@ pub struct SilacSettings {
     pub mixed_crosslinks: bool,
 }
 
+/// One channel's labels as written: IonQuant's notation or a map
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LabelInput {
+    Text(String),
+    Sites(BTreeMap<String, f32>),
+}
+
+impl LabelInput {
+    /// Site → mass, sites named as [`SilacChannel::labels`] names them, the
+    /// sites at mass 0 left out
+    fn sites(self) -> Result<BTreeMap<String, f32>, String> {
+        let mut sites = match self {
+            LabelInput::Text(text) => parse_labels(&text)?,
+            LabelInput::Sites(map) => {
+                let text: Vec<String> = map
+                    .iter()
+                    .map(|(site, mass)| {
+                        let site = match site.as_str() {
+                            NTERM => "n",
+                            CTERM => "c",
+                            other => other,
+                        };
+                        format!("{site}{mass}")
+                    })
+                    .collect();
+                parse_labels(&text.join(";"))?
+            }
+        };
+        sites.retain(|_, mass| *mass != 0.0);
+        Ok(sites)
+    }
+}
+
+#[derive(Deserialize)]
+struct ChannelInput {
+    name: String,
+    labels: LabelInput,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SilacInput {
+    #[serde(default)]
+    light: Option<LabelInput>,
+    #[serde(default)]
+    medium: Option<LabelInput>,
+    #[serde(default)]
+    heavy: Option<LabelInput>,
+    #[serde(default)]
+    channels: Vec<ChannelInput>,
+    #[serde(default)]
+    mixed_crosslinks: bool,
+}
+
+impl TryFrom<SilacInput> for SilacSettings {
+    type Error = String;
+
+    fn try_from(input: SilacInput) -> Result<Self, String> {
+        let light = match input.light {
+            Some(l) => l.sites().map_err(|e| format!("silac light: {e}"))?,
+            None => BTreeMap::new(),
+        };
+        let listed = !input.channels.is_empty();
+        let mut channels = Vec::new();
+        for c in input.channels {
+            let labels = c.labels.sites().map_err(|e| format!("silac channel {}: {e}", c.name))?;
+            channels.push(SilacChannel { name: c.name, labels });
+        }
+        for (name, labels) in [("medium", input.medium), ("heavy", input.heavy)] {
+            let Some(labels) = labels else { continue };
+            let labels = labels.sites().map_err(|e| format!("silac {name}: {e}"))?;
+            if labels.is_empty() {
+                continue;
+            }
+            if listed {
+                return Err("silac: give the labelled channels as \"channels\" or as \"medium\" / \"heavy\", not both".into());
+            }
+            channels.push(SilacChannel { name: name.into(), labels });
+        }
+        Ok(SilacSettings { light, channels, mixed_crosslinks: input.mixed_crosslinks })
+    }
+}
+
 /// At most this many labelled channels (plus light)
 pub const MAX_CHANNELS: usize = 4;
 
+/// The peptide N-terminus and C-terminus as label sites
+pub const NTERM: &str = "^";
+pub const CTERM: &str = "$";
+
+/// Read labels in IonQuant's notation (FragPipe's Light, Medium and Heavy
+/// fields): `<sites><mass>;<sites><mass>;...`, the sites being residues
+/// (`A`-`Z`), `n` (the peptide N-terminus), `c` (the C-terminus) and `*` (any
+/// residue): `K8.014199;R10.008269`, `Kn28.0313`. A residue named on its own
+/// takes its own mass over `*`'s. Sites at mass 0 are kept (`K0;R0`: light
+/// SILAC, no label).
+///
+/// Returns site → mass, sites named as [`SilacChannel::labels`] names them
+/// (`K`, `^`, `$`)
+pub fn parse_labels(text: &str) -> Result<BTreeMap<String, f32>, String> {
+    let mut out: BTreeMap<String, f32> = BTreeMap::new();
+    let mut any: Option<f32> = None;
+    for item in text.split(';') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let split = item.find(|c: char| !(c.is_ascii_alphabetic() || c == '*')).unwrap_or(item.len());
+        let (sites, mass) = item.split_at(split);
+        if sites.is_empty() {
+            return Err(format!("{item:?}: name the labelled sites before the mass (A-Z, n, c or *), e.g. K8.014199"));
+        }
+        let mass: f32 = mass.trim().parse().map_err(|_| format!("{item:?}: {:?} is not a mass", mass.trim()))?;
+        if !mass.is_finite() {
+            return Err(format!("{item:?}: the mass must be finite"));
+        }
+        for c in sites.chars() {
+            let site = match c {
+                '*' => {
+                    if any.is_some_and(|m| m != mass) {
+                        return Err(format!("{item:?}: * given twice with different masses"));
+                    }
+                    any = Some(mass);
+                    continue;
+                }
+                'n' => NTERM.to_string(),
+                'c' => CTERM.to_string(),
+                c if c.is_ascii_uppercase() && VALID_AA.contains(&(c as u8)) => c.to_string(),
+                c => {
+                    return Err(format!(
+                        "{item:?}: {c:?} is not a residue (A-Z), n (the N-terminus), c (the C-terminus) or * (any residue)"
+                    ))
+                }
+            };
+            if let Some(&before) = out.get(&site) {
+                if before != mass {
+                    return Err(format!("{item:?}: {c} is given twice ({before} and {mass})"));
+                }
+            }
+            out.insert(site, mass);
+        }
+    }
+    if let Some(mass) = any {
+        for &aa in VALID_AA.iter() {
+            out.entry((aa as char).to_string()).or_insert(mass);
+        }
+    }
+    Ok(out)
+}
+
+/// Labels in IonQuant's notation, as FragPipe writes them: each residue on
+/// its own (`*` when every residue has the same mass), a terminus with the
+/// first residue of its mass: `K8.014199;R10.008269`, `K0;R0`, `Kn28.0313`
+pub fn format_labels(labels: &BTreeMap<String, f32>) -> String {
+    let mut items: Vec<(String, f32)> = Vec::new();
+    let residues: Vec<(&String, f32)> =
+        labels.iter().filter(|(s, _)| s.as_str() != NTERM && s.as_str() != CTERM).map(|(s, &m)| (s, m)).collect();
+    let every = residues.len() == VALID_AA.len()
+        && residues.windows(2).all(|w| w[0].1.to_bits() == w[1].1.to_bits())
+        && VALID_AA.iter().all(|&aa| residues.iter().any(|(r, _)| r.as_bytes() == [aa]));
+    match (every, residues.first()) {
+        (true, Some(&(_, mass))) => items.push(("*".to_string(), mass)),
+        _ => items.extend(residues.iter().map(|(r, m)| (r.to_string(), *m))),
+    }
+    for (site, letter) in [(NTERM, 'n'), (CTERM, 'c')] {
+        let Some(&mass) = labels.get(site) else { continue };
+        match items.iter_mut().find(|(_, m)| m.to_bits() == mass.to_bits()) {
+            Some(item) => item.0.push(letter),
+            None => items.push((letter.to_string(), mass)),
+        }
+    }
+    items.iter().map(|(sites, mass)| format!("{sites}{mass}")).collect::<Vec<_>>().join(";")
+}
+
 impl SilacSettings {
+    /// IonQuant's Light, Medium and Heavy labels ([`parse_labels`]; a channel
+    /// left empty, or with every site at mass 0, is not searched)
+    pub fn from_labels(light: &str, medium: &str, heavy: &str, mixed_crosslinks: bool) -> Result<SilacSettings, String> {
+        let text = |s: &str| (!s.trim().is_empty()).then(|| LabelInput::Text(s.to_string()));
+        SilacSettings::try_from(SilacInput {
+            light: text(light),
+            medium: text(medium),
+            heavy: text(heavy),
+            channels: Vec::new(),
+            mixed_crosslinks,
+        })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.channels.is_empty() {
             return Err("silac: give at least one labelled channel".into());
@@ -74,11 +279,13 @@ impl SilacSettings {
             return Err(format!("silac: at most {MAX_CHANNELS} labelled channels"));
         }
         let site_ok = |site: &str| {
-            site == NTERM || (site.len() == 1 && site.bytes().all(|b| crate::mass::VALID_AA.contains(&b)))
+            site == NTERM || site == CTERM || (site.len() == 1 && site.bytes().all(|b| crate::mass::VALID_AA.contains(&b)))
         };
         for (site, &mass) in &self.light {
             if !site_ok(site) {
-                return Err(format!("silac: light label site {site:?} is not a residue (one letter) or \"^\""));
+                return Err(format!(
+                    "silac: light label site {site:?} is not a residue (one letter), \"^\" (N-terminus) or \"$\" (C-terminus)"
+                ));
             }
             if !mass.is_finite() || mass <= 0.0 {
                 return Err(format!("silac: light label mass of {site} must be positive"));
@@ -98,7 +305,7 @@ impl SilacSettings {
             for (residue, &mass) in &c.labels {
                 if !site_ok(residue) {
                     return Err(format!(
-                        "silac: {residue:?} is not a residue (one letter, e.g. \"K\") or the N-terminus (\"^\")"
+                        "silac: {residue:?} is not a residue (one letter, e.g. \"K\"), the N-terminus (\"^\") or the C-terminus (\"$\")"
                     ));
                 }
                 if !mass.is_finite() || mass <= 0.0 {
@@ -125,6 +332,14 @@ impl SilacSettings {
     /// Channel names, light first
     pub fn names(&self) -> Vec<String> {
         std::iter::once("light".to_string()).chain(self.channels.iter().map(|c| c.name.clone())).collect()
+    }
+
+    /// The labels of a channel by name (`light` too), in IonQuant's notation
+    pub fn labels_of(&self, name: &str) -> Option<String> {
+        if name == "light" {
+            return Some(format_labels(&self.light));
+        }
+        self.channels.iter().find(|c| c.name == name).map(|c| format_labels(&c.labels))
     }
 
     /// The light labels as static modifications (named with their UNIMOD
@@ -164,8 +379,6 @@ impl SilacSettings {
     }
 }
 
-/// The peptide N-terminus as a label site
-pub const NTERM: &str = "^";
 /// Dimethyl (UNIMOD:36), Dimethyl:2H(4) (UNIMOD:199), Dimethyl:2H(6)13C(2) (UNIMOD:330)
 pub const DIMETHYL_LIGHT: f32 = 28.0313;
 pub const DIMETHYL_MEDIUM: f32 = 32.056407;
@@ -174,7 +387,7 @@ pub const DIMETHYL_HEAVY: f32 = 36.07567;
 /// UNIMOD accessions of the usual labels, which ProForma readers (Annotator)
 /// know
 fn accession(mass: f32) -> Option<&'static str> {
-    const KNOWN: [(f32, &str); 7] = [
+    const KNOWN: [(f32, &str); 9] = [
         // dimethyl labelling: light, medium (CD2O), heavy (13CD2O, NaBD3CN)
         (DIMETHYL_LIGHT, "UNIMOD:36"),
         (DIMETHYL_MEDIUM, "UNIMOD:199"),
@@ -187,6 +400,9 @@ fn accession(mass: f32) -> Option<&'static str> {
         (6.020129, "UNIMOD:188"),
         // Label:2H(4): Lys4
         (4.025107, "UNIMOD:481"),
+        // Label:18O(2) and Label:18O(1): C-terminal 18O labelling
+        (4.008491, "UNIMOD:193"),
+        (2.004246, "UNIMOD:258"),
     ];
     KNOWN.iter().find(|(m, _)| (m - mass).abs() < 1e-3).map(|(_, n)| *n)
 }
@@ -199,6 +415,74 @@ fn on_residue(specificity: ModificationSpecificity, residue: u8) -> bool {
         PeptideN(Some(r)) | PeptideC(Some(r)) | ProteinN(Some(r)) | ProteinC(Some(r)) => r == residue,
         _ => false,
     }
+}
+
+/// The labels of one terminus (the peptide N- or C-terminus)
+#[derive(Clone, Debug, Default)]
+struct Terminus {
+    /// Per labelled channel (channel `c` at `c - 1`): its label (the
+    /// difference to light) and the mass it adds
+    label: Vec<Option<(ModId, f32)>>,
+    /// (channel, terminal modification already there) → both together
+    combined: HashMap<(u8, ModId), ModId>,
+    /// Terminal modification → (channel, the modification without the label)
+    reverse: HashMap<ModId, (u8, Option<ModId>)>,
+}
+
+impl Terminus {
+    /// The modification of channel `c` on a light terminus carrying
+    /// `existing`, and the mass it adds; `None` if the channel does not label
+    /// it or the terminus is blocked
+    fn get(&self, c: u8, existing: Option<ModId>) -> Option<(ModId, f32)> {
+        let (id, mass) = self.label.get(c as usize - 1).copied().flatten()?;
+        match existing {
+            None => Some((id, mass)),
+            Some(base) => self.combined.get(&(c, base)).map(|&both| (both, mass)),
+        }
+    }
+
+    /// Register channel `c`'s label `id` (adding `mass`), and its
+    /// combinations with the configured modifications of this terminus. With
+    /// a light terminal label, only that is relabelled: another terminal
+    /// modification blocks the terminus
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &mut self,
+        c: u8,
+        id: ModId,
+        mass: f32,
+        light: Option<f32>,
+        n_terminal: bool,
+        configured: &[(ModificationSpecificity, ModId)],
+        registry: &mut Modifications,
+    ) -> Result<(), ModificationError> {
+        use ModificationSpecificity::*;
+        self.reverse.insert(id, (c, None));
+        for &(specificity, base) in configured {
+            let here = match n_terminal {
+                true => matches!(specificity, PeptideN(_) | ProteinN(_)),
+                false => matches!(specificity, PeptideC(_) | ProteinC(_)),
+            };
+            let plain = if n_terminal { PeptideN(None) } else { PeptideC(None) };
+            let relabels = match light {
+                Some(light) => specificity == plain && (registry.get(base).mass - light).abs() < 1e-4,
+                None => true,
+            };
+            if !here || !relabels {
+                continue;
+            }
+            let total = registry.get(base).mass + mass;
+            let both = registry.insert(total, named(total).as_ref())?;
+            self.combined.insert((c, base), both);
+            self.reverse.insert(both, (c, Some(base)));
+        }
+        Ok(())
+    }
+}
+
+/// A label's name: its UNIMOD accession when known
+fn named(mass: f32) -> Option<ModName> {
+    accession(mass).and_then(|a| a.parse().ok())
 }
 
 /// The labels of a database, as modification ids
@@ -214,18 +498,15 @@ pub struct Labels {
     reverse: HashMap<(ModId, u8), (u8, Option<ModId>)>,
     /// Residues labelled in some channel
     residues: Vec<u8>,
-    /// Per labelled channel: the N-terminal label (its difference to light)
-    nterm: Vec<Option<(ModId, f32)>>,
-    /// (channel, N-terminal modification already there) → both together
-    combined_nterm: HashMap<(u8, ModId), ModId>,
-    /// N-terminal modification → (channel, the modification without the label)
-    reverse_nterm: HashMap<ModId, (u8, Option<ModId>)>,
+    /// The peptide N-terminus' and C-terminus' labels
+    nterm: Terminus,
+    cterm: Terminus,
     pub mixed_crosslinks: bool,
 }
 
 impl Labels {
     /// Register the labels of `settings` in `registry`, and each configured
-    /// modification (`configured`) of a labelled residue combined with its label
+    /// modification (`configured`) of a labelled site combined with its label
     pub fn register(
         settings: &SilacSettings,
         registry: &mut Modifications,
@@ -236,40 +517,23 @@ impl Labels {
             mixed_crosslinks: settings.mixed_crosslinks,
             ..Default::default()
         };
-        let named = |mass: f32| -> Option<ModName> { accession(mass).and_then(|a| a.parse().ok()) };
-        let light_nterm = settings.light.get(NTERM).copied();
         for (k, channel) in settings.channels.iter().enumerate() {
             let c = k as u8 + 1;
             let mut map = HashMap::new();
-            let mut nterm = None;
+            let (mut nterm, mut cterm) = (None, None);
             for (site, &full) in &channel.labels {
                 // registered as the difference to light (all of it for SILAC)
-                let mass = full - settings.light.get(site).copied().unwrap_or(0.0);
+                let light = settings.light.get(site).copied();
+                let mass = full - light.unwrap_or(0.0);
                 let id = registry.insert(mass, named(mass).as_ref())?;
-                if site == NTERM {
-                    nterm = Some((id, mass));
-                    labels.reverse_nterm.insert(id, (c, None));
-                    for &(specificity, base) in configured {
-                        let n_terminal = matches!(
-                            specificity,
-                            ModificationSpecificity::PeptideN(_) | ModificationSpecificity::ProteinN(_)
-                        );
-                        // with a light N-terminal label, only it is relabelled:
-                        // another N-terminal modification blocks the amine
-                        let relabels = match light_nterm {
-                            Some(light) => {
-                                specificity == ModificationSpecificity::PeptideN(None)
-                                    && (registry.get(base).mass - light).abs() < 1e-4
-                            }
-                            None => true,
-                        };
-                        if !n_terminal || !relabels {
-                            continue;
-                        }
-                        let total = registry.get(base).mass + mass;
-                        let both = registry.insert(total, named(total).as_ref())?;
-                        labels.combined_nterm.insert((c, base), both);
-                        labels.reverse_nterm.insert(both, (c, Some(base)));
+                if site == NTERM || site == CTERM {
+                    let n_terminal = site == NTERM;
+                    let terminus = if n_terminal { &mut labels.nterm } else { &mut labels.cterm };
+                    terminus.register(c, id, mass, light, n_terminal, configured, registry)?;
+                    if n_terminal {
+                        nterm = Some((id, mass));
+                    } else {
+                        cterm = Some((id, mass));
                     }
                     continue;
                 }
@@ -290,20 +554,10 @@ impl Labels {
                 }
             }
             labels.channels.push(map);
-            labels.nterm.push(nterm);
+            labels.nterm.label.push(nterm);
+            labels.cterm.label.push(cterm);
         }
         Ok(labels)
-    }
-
-    /// The N-terminal modification of channel `c` on a light N-terminus
-    /// carrying `nterm`, and the mass it adds; `None` if the channel has no
-    /// N-terminal label or the N-terminus is blocked
-    fn nterm_label(&self, c: u8, nterm: Option<ModId>) -> Option<(ModId, f32)> {
-        let (id, mass) = self.nterm.get(c as usize - 1).copied().flatten()?;
-        match nterm {
-            None => Some((id, mass)),
-            Some(base) => self.combined_nterm.get(&(c, base)).map(|&both| (both, mass)),
-        }
     }
 
     /// Light channel plus labelled ones
@@ -321,7 +575,8 @@ impl Labels {
             .channels
             .iter()
             .flat_map(|m| m.values().map(|v| v.0))
-            .chain(self.nterm.iter().flatten().map(|v| v.0))
+            .chain(self.nterm.label.iter().flatten().map(|v| v.0))
+            .chain(self.cterm.label.iter().flatten().map(|v| v.0))
             .collect();
         ids.sort();
         ids.dedup();
@@ -333,41 +588,46 @@ impl Labels {
         self.combined.iter().filter(|((_, _, base), _)| bases.contains(base)).map(|(_, &id)| id).collect()
     }
 
+    /// `peptide` (light) in channel `c`, every labelled site carrying the
+    /// label; `None` if the channel labels none of its sites, or cannot label
+    /// a modified residue of it. Channel 0 is the peptide itself.
+    pub fn state(&self, peptide: &Peptide, c: u8) -> Option<Peptide> {
+        if c == 0 {
+            return Some(peptide.clone());
+        }
+        let labels = self.channels.get(c as usize - 1)?;
+        let mut p = peptide.clone();
+        let mut any = false;
+        for i in 0..p.sequence.len() {
+            let aa = p.sequence[i];
+            let Some(&(id, mass)) = labels.get(&aa) else { continue };
+            let labelled = match p.modifications[i] {
+                None => Some(id),
+                Some(m) => self.combined.get(&(c, aa, m)).copied(),
+            };
+            p.modifications[i] = Some(labelled?);
+            p.monoisotopic += mass;
+            any = true;
+        }
+        if let Some((id, mass)) = self.nterm.get(c, p.nterm) {
+            p.nterm = Some(id);
+            p.monoisotopic += mass;
+            any = true;
+        }
+        if let Some((id, mass)) = self.cterm.get(c, p.cterm) {
+            p.cterm = Some(id);
+            p.monoisotopic += mass;
+            any = true;
+        }
+        any.then_some(p)
+    }
+
     /// `peptide` (light) and the peptide in each channel that labels any of
-    /// its residues, every labelled residue carrying the label
+    /// its sites ([`Labels::state`])
     pub fn states(&self, peptide: Peptide) -> Vec<Peptide> {
         let mut out = Vec::with_capacity(self.len());
-        for (k, labels) in self.channels.iter().enumerate() {
-            let c = k as u8 + 1;
-            let mut p = peptide.clone();
-            let (mut any, mut ok) = (false, true);
-            for i in 0..p.sequence.len() {
-                let aa = p.sequence[i];
-                let Some(&(id, mass)) = labels.get(&aa) else { continue };
-                let labelled = match p.modifications[i] {
-                    None => Some(id),
-                    Some(m) => self.combined.get(&(c, aa, m)).copied(),
-                };
-                match labelled {
-                    Some(x) => {
-                        p.modifications[i] = Some(x);
-                        p.monoisotopic += mass;
-                        any = true;
-                    }
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if ok {
-                if let Some((id, mass)) = self.nterm_label(c, p.nterm) {
-                    p.nterm = Some(id);
-                    p.monoisotopic += mass;
-                    any = true;
-                }
-            }
-            if any && ok {
+        for c in 1..self.len() as u8 {
+            if let Some(p) = self.state(&peptide, c) {
                 out.push(p);
             }
         }
@@ -375,15 +635,18 @@ impl Labels {
         out
     }
 
-    /// The channel of a peptide: `0` light, `None` if it has no residue that
+    /// The channel of a peptide: `0` light, `None` if it has no site that
     /// any channel labels (all channels look the same)
     pub fn channel(&self, peptide: &Peptide) -> Option<u8> {
         let mut labellable = false;
-        if !self.reverse_nterm.is_empty() {
-            if let Some(&(c, _)) = peptide.nterm.and_then(|m| self.reverse_nterm.get(&m)) {
+        for (terminus, existing) in [(&self.nterm, peptide.nterm), (&self.cterm, peptide.cterm)] {
+            if terminus.reverse.is_empty() {
+                continue;
+            }
+            if let Some(&(c, _)) = existing.and_then(|m| terminus.reverse.get(&m)) {
                 return Some(c);
             }
-            labellable = (1..self.len() as u8).any(|c| self.nterm_label(c, peptide.nterm).is_some());
+            labellable |= (1..self.len() as u8).any(|c| terminus.get(c, existing).is_some());
         }
         for (i, aa) in peptide.sequence.iter().enumerate() {
             if !self.residues.contains(aa) {
@@ -399,12 +662,24 @@ impl Labels {
         labellable.then_some(0)
     }
 
+    /// FragPipe's `Label Count` of a (light) peptide: its sites that some
+    /// channel labels (residues and termini)
+    pub fn label_count(&self, peptide: &Peptide) -> usize {
+        let residues = peptide.sequence.iter().filter(|aa| self.residues.contains(aa)).count();
+        let terminal = |t: &Terminus, existing: Option<ModId>| (1..self.len() as u8).any(|c| t.get(c, existing).is_some());
+        residues + terminal(&self.nterm, peptide.nterm) as usize + terminal(&self.cterm, peptide.cterm) as usize
+    }
+
     /// The light form of a peptide (labels removed)
     pub fn unlabel(&self, peptide: &Peptide) -> Peptide {
         let mut p = peptide.clone();
-        if let Some(&(c, base)) = p.nterm.and_then(|m| self.reverse_nterm.get(&m)) {
+        if let Some(&(c, base)) = p.nterm.and_then(|m| self.nterm.reverse.get(&m)) {
             p.nterm = base;
-            p.monoisotopic -= self.nterm[c as usize - 1].map_or(0.0, |l| l.1);
+            p.monoisotopic -= self.nterm.label[c as usize - 1].map_or(0.0, |l| l.1);
+        }
+        if let Some(&(c, base)) = p.cterm.and_then(|m| self.cterm.reverse.get(&m)) {
+            p.cterm = base;
+            p.monoisotopic -= self.cterm.label[c as usize - 1].map_or(0.0, |l| l.1);
         }
         for i in 0..p.sequence.len() {
             let aa = p.sequence[i];
@@ -424,7 +699,9 @@ impl Labels {
         }
         let labels = &self.channels[channel as usize - 1];
         let residues: f32 = peptide.sequence.iter().filter_map(|aa| labels.get(aa).map(|l| l.1)).sum();
-        residues + self.nterm_label(channel, peptide.nterm).map_or(0.0, |l| l.1)
+        residues
+            + self.nterm.get(channel, peptide.nterm).map_or(0.0, |l| l.1)
+            + self.cterm.get(channel, peptide.cterm).map_or(0.0, |l| l.1)
     }
 }
 
@@ -443,6 +720,43 @@ pub struct Identified {
     pub masses: Vec<f32>,
     /// Theoretical isotope envelope
     pub envelope: [f32; N_ISOTOPES],
+    /// Trace this precursor charge only (a peptide ion); `None`: every
+    /// charge of the search, summed
+    pub charge: Option<u8>,
+}
+
+/// What one channel of a species shows in one run, over the shared peak
+/// (FragPipe's label tables)
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelPeak {
+    /// MS1 scans of the peak with the channel's monoisotopic peak
+    pub scans: u32,
+    /// Isotopes (of the first three) found in at least one scan of the peak
+    pub isotopes: u8,
+    /// The channel's apex, in the run's own retention time (minutes)
+    pub apex_rt: f32,
+    /// Kullback-Leibler divergence of the channel's isotope envelope, summed
+    /// over the peak, from the theoretical one; NaN without signal
+    pub kl: f64,
+    /// Normalized spectral angle of that envelope against the theoretical one
+    pub spectral_angle: f64,
+}
+
+impl Default for ChannelPeak {
+    fn default() -> Self {
+        ChannelPeak { scans: 0, isotopes: 0, apex_rt: f32::NAN, kl: f64::NAN, spectral_angle: 0.0 }
+    }
+}
+
+impl ChannelPeak {
+    /// Is this a peak of the channel's own: at least `min_scans` MS1 scans
+    /// with its monoisotopic peak and `min_isotopes` isotopes (IonQuant's
+    /// feature criteria), its isotope envelope at `spectral_angle` or better
+    pub fn passes(&self, lfq: &LfqSettings) -> bool {
+        self.scans as usize >= lfq.min_scans.max(1)
+            && self.isotopes as usize >= lfq.min_isotopes.max(1)
+            && self.spectral_angle >= lfq.spectral_angle
+    }
 }
 
 /// One quantified species
@@ -454,6 +768,19 @@ pub struct SilacQuant {
     pub peak: Peak,
     /// Integrated intensity, `areas[run][channel]`
     pub areas: Vec<Vec<f64>>,
+    /// With details: `channels[run][channel]`; empty without
+    pub channels: Vec<Vec<ChannelPeak>>,
+    /// With details: per run, the Pearson correlation of each pair of
+    /// channels' traces over the peak, at [`pair_index`]; NaN where a trace
+    /// is flat. Empty without details
+    pub correlations: Vec<Vec<f32>>,
+}
+
+/// Where the channel pair `(a, b)`, `a < b`, of `n` channels sits among the
+/// pairs `(0, 1), (0, 2), ..., (1, 2), ...` ([`SilacQuant::correlations`])
+pub fn pair_index(a: usize, b: usize, n: usize) -> usize {
+    debug_assert!(a < b && b < n);
+    a * (n - 1) - a * a.saturating_sub(1) / 2 + (b - a - 1)
 }
 
 /// Runs need at least this many shared species for a retention-time fit
@@ -528,16 +855,39 @@ struct Range {
     isotope: usize,
 }
 
+/// The ranges `ranges` (sorted by `mz_lo`, at most `max_width` wide) that
+/// hold the centroid `mass` at 1/K0 `mobility`
+fn hits<'a>(ranges: &'a [Range], max_width: f32, mass: f32, mobility: Option<f32>) -> impl Iterator<Item = &'a Range> + 'a {
+    let end = ranges.partition_point(|r| r.mz_lo <= mass);
+    ranges[..end]
+        .iter()
+        .rev()
+        .take_while(move |r| r.mz_lo >= mass - max_width)
+        .filter(move |r| mass <= r.mz_hi && !mobility.is_some_and(|x| x < r.mobility_lo || x > r.mobility_hi))
+}
+
+/// Per (species, run and channel): scans and summed intensity of each isotope
+#[derive(Clone, Default)]
+struct Seen {
+    scans: [u32; N_ISOTOPES],
+    intensity: [f64; N_ISOTOPES],
+}
+
 /// Quantify every identified species in all channels. Each species is traced
-/// at every precursor charge and the first isotopes of each channel's mass,
-/// around the (aligned) retention time of its best identification, in every
-/// run; all channels and runs are integrated over one peak.
+/// at every precursor charge (or its own, [`Identified::charge`]) and the
+/// first isotopes of each channel's mass, around the (aligned) retention time
+/// of its best identification, in every run; all channels and runs are
+/// integrated over one peak. With `details`, each channel's scans, isotopes,
+/// apex, envelope divergence and the channels' correlations are measured too
+/// (a second pass over the MS1 spectra), and a channel keeps its intensity in
+/// a run only where its own peak passes [`ChannelPeak::passes`].
 pub fn quantify(
     ids: &[Identified],
     lfq: &LfqSettings,
     ms1: &[ProcessedSpectrum],
     n_files: usize,
     precursor_charge: (u8, u8),
+    details: bool,
 ) -> Vec<SilacQuant> {
     if ids.is_empty() || ms1.is_empty() || n_files == 0 {
         return Vec::new();
@@ -566,8 +916,17 @@ pub fn quantify(
         } else {
             (f32::MIN, f32::MAX)
         };
+        let charges = match reference.charge {
+            Some(z) => z.max(1)..=z.max(1),
+            None => precursor_charge.0.max(1)..=precursor_charge.1.max(1),
+        };
         for (channel, &mass) in reference.masses.iter().enumerate() {
-            for charge in precursor_charge.0.max(1)..=precursor_charge.1.max(1) {
+            // a channel that labels none of the species' sites looks like
+            // light: it has no intensity of its own
+            if channel > 0 && (mass - reference.masses[0]).abs() < 1e-6 {
+                continue;
+            }
+            for charge in charges.clone() {
                 for isotope in 0..N_ISOTOPES {
                     let mz = (mass + isotope as f32 * NEUTRON) / charge as f32;
                     let (mz_lo, mz_hi) = ppm.bounds(mz);
@@ -587,15 +946,8 @@ pub fn quantify(
         let rt = aligned(a, spectrum.scan_start_time);
         for (k, (&mass, &intensity)) in spectrum.masses.iter().zip(spectrum.intensities.iter()).enumerate() {
             let mobility = spectrum.mobilities.get(k).copied();
-            let end = ranges.partition_point(|r| r.mz_lo <= mass);
-            for r in ranges[..end].iter().rev() {
-                if r.mz_lo < mass - max_width {
-                    break;
-                }
-                if mass > r.mz_hi
-                    || (rt - r.rt).abs() > RT_TOL
-                    || mobility.is_some_and(|x| x < r.mobility_lo || x > r.mobility_hi)
-                {
+            for r in hits(&ranges, max_width, mass, mobility) {
+                if (rt - r.rt).abs() > RT_TOL {
                     continue;
                 }
                 let reference = &ids[species[r.species][0]];
@@ -616,16 +968,145 @@ pub fn quantify(
         }
     });
 
-    let mut found: Vec<SilacQuant> = grids
+    let n_pairs = n_ch * n_ch.saturating_sub(1) / 2;
+    let mut found: Vec<(usize, SilacQuant)> = grids
         .into_par_iter()
         .filter_map(|(s, mut grid)| {
-            let (peak, flat) = grid.summarize_traces().integrate(lfq)?;
+            let mut traces = grid.summarize_traces();
+            // a run's channels co-elute: one time warp for all of them
+            let (peak, flat) = traces.integrate_grouped(lfq, n_ch)?;
             let areas = flat.chunks(n_ch).map(|c| c.to_vec()).collect();
-            Some(SilacQuant { identifications: species[s].clone(), peak, areas })
+            let mut correlations = Vec::new();
+            if let (true, Some((left, right))) = (details, traces.window) {
+                for run in 0..n_files {
+                    let mut pairs = vec![f32::NAN; n_pairs];
+                    for a in 0..n_ch {
+                        for b in a + 1..n_ch {
+                            let x = &traces.dot_product.row_slice(run * n_ch + a)[left..=right];
+                            let y = &traces.dot_product.row_slice(run * n_ch + b)[left..=right];
+                            if let Some(r) = crate::ms1quant::trace::pearson(x, y) {
+                                pairs[pair_index(a, b, n_ch)] = r as f32;
+                            }
+                        }
+                    }
+                    correlations.push(pairs);
+                }
+            }
+            Some((s, SilacQuant { identifications: species[s].clone(), peak, areas, channels: Vec::new(), correlations }))
         })
         .collect();
+
+    if details && !found.is_empty() {
+        // each channel's own view of the peak: a second pass over MS1, within
+        // the peak's bounds in every (run, channel)
+        let at: HashMap<usize, usize> = found.iter().enumerate().map(|(k, (s, _))| (*s, k)).collect();
+        let half_bin = RT_TOL / GRID_SIZE as f32;
+        let seen: Vec<Mutex<Vec<Seen>>> = found.iter().map(|_| Mutex::new(vec![Seen::default(); n_files * n_ch])).collect();
+        ms1.par_iter().for_each(|spectrum| {
+            let Some(a) = alignments.get(spectrum.file_id) else { return };
+            let rt = aligned(a, spectrum.scan_start_time);
+            let mut here: Vec<(usize, usize, usize, f32)> = Vec::new();
+            for (k, (&mass, &intensity)) in spectrum.masses.iter().zip(spectrum.intensities.iter()).enumerate() {
+                let mobility = spectrum.mobilities.get(k).copied();
+                for r in hits(&ranges, max_width, mass, mobility) {
+                    let Some(&f) = at.get(&r.species) else { continue };
+                    let slot = spectrum.file_id * n_ch + r.channel;
+                    let Some(bounds) = found[f].1.peak.files.get(slot) else { continue };
+                    if rt < bounds.start_rt - half_bin || rt > bounds.end_rt + half_bin {
+                        continue;
+                    }
+                    here.push((f, slot, r.isotope, intensity));
+                }
+            }
+            // a scan counts once per species, run, channel and isotope
+            here.sort_by_key(|h| (h.0, h.1, h.2));
+            let mut i = 0;
+            while i < here.len() {
+                let (f, slot, isotope, _) = here[i];
+                let mut sum = 0.0f64;
+                while i < here.len() && (here[i].0, here[i].1, here[i].2) == (f, slot, isotope) {
+                    sum += here[i].3 as f64;
+                    i += 1;
+                }
+                let mut acc = seen[f].lock().unwrap();
+                acc[slot].scans[isotope] += 1;
+                acc[slot].intensity[isotope] += sum;
+            }
+        });
+        for (k, (s, quant)) in found.iter_mut().enumerate() {
+            let envelope = ids[species[*s][0]].envelope;
+            let acc = seen[k].lock().unwrap();
+            quant.channels = (0..n_files)
+                .map(|run| {
+                    (0..n_ch)
+                        .map(|ch| {
+                            let slot = run * n_ch + ch;
+                            let v = &acc[slot];
+                            let total: f64 = v.intensity.iter().sum();
+                            let (angle, kl) = match total > 0.0 {
+                                true => crate::ms1quant::trace::envelope_agreement(&v.intensity, &envelope),
+                                false => (0.0, f64::NAN),
+                            };
+                            ChannelPeak {
+                                scans: v.scans[0],
+                                isotopes: v.scans.iter().filter(|&&n| n > 0).count() as u8,
+                                apex_rt: match total > 0.0 {
+                                    true => alignments[run].inverse(quant.peak.files[slot].apex_rt),
+                                    false => f32::NAN,
+                                },
+                                kl,
+                                spectral_angle: angle,
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            // each channel's own peak must be a peak: IonQuant's feature
+            // criteria (min scans, min isotopes) and XNova's min spectral angle
+            for (run, peaks) in quant.channels.iter().enumerate() {
+                for (ch, peak) in peaks.iter().enumerate() {
+                    if !peak.passes(lfq) {
+                        quant.areas[run][ch] = 0.0;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut found: Vec<SilacQuant> = found.into_iter().map(|(_, q)| q).collect();
     found.sort_by(|a, b| b.peak.score.total_cmp(&a.peak.score));
     found
+}
+
+/// Re-quantify off (IonQuant's `--requantify 0`): each species keeps its
+/// intensity (and details) only in the runs and channels it was identified
+/// in itself; the others are left at 0
+pub fn keep_identified(quants: &mut [SilacQuant], ids: &[Identified]) {
+    for q in quants {
+        let own: HashSet<(usize, usize)> =
+            q.identifications.iter().map(|&i| (ids[i].file_id, ids[i].channel as usize)).collect();
+        let n_ch = q.areas.first().map_or(0, Vec::len);
+        for (run, areas) in q.areas.iter_mut().enumerate() {
+            for (c, area) in areas.iter_mut().enumerate() {
+                if own.contains(&(run, c)) {
+                    continue;
+                }
+                *area = 0.0;
+                if let Some(peak) = q.channels.get_mut(run).and_then(|r| r.get_mut(c)) {
+                    *peak = ChannelPeak::default();
+                }
+                if let Some(pairs) = q.correlations.get_mut(run) {
+                    for other in 0..n_ch {
+                        if other != c {
+                            if let Some(x) = pairs.get_mut(pair_index(c.min(other), c.max(other), n_ch)) {
+                                *x = f32::NAN;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// `a / b`, or `None` when either is missing
@@ -646,6 +1127,24 @@ pub fn median_ratio(ratios: &mut [f64]) -> Option<f64> {
         // geometric mean of the middle two (symmetric for H/L and L/H)
         (ratios[n / 2 - 1] * ratios[n / 2]).sqrt()
     })
+}
+
+/// IonQuant's normalization of label log-ratios (its changelog, 1.5.5): the
+/// median of the log2 ratios within [-log2 1.5, log2 1.5], to be taken off
+/// every ratio; 0 when none is in that range
+pub fn centre(log2_ratios: &[f64]) -> f64 {
+    let bound = 1.5f64.log2();
+    let mut inside: Vec<f64> = log2_ratios.iter().copied().filter(|x| x.is_finite() && x.abs() <= bound).collect();
+    if inside.is_empty() {
+        return 0.0;
+    }
+    inside.sort_by(f64::total_cmp);
+    let n = inside.len();
+    if n % 2 == 1 {
+        inside[n / 2]
+    } else {
+        (inside[n / 2 - 1] + inside[n / 2]) / 2.0
+    }
 }
 
 #[cfg(test)]
@@ -826,13 +1325,197 @@ mod test {
             score: 30.0,
             masses: vec![light_mass, heavy_mass],
             envelope: [1.0, 0.7, 0.3],
+            charge: None,
         };
         let lfq = LfqSettings { spectral_angle: 0.5, ..Default::default() };
-        let found = quantify(&[id], &lfq, &ms1, 1, (charge, charge));
+        let found = quantify(std::slice::from_ref(&id), &lfq, &ms1, 1, (charge, charge), false);
         assert_eq!(found.len(), 1);
         let a = &found[0].areas[0];
         let r = ratio(a[1], a[0]).unwrap();
         assert!((r - 2.0).abs() < 0.1, "heavy / light {r} ({a:?})");
         assert_eq!(median_ratio(&mut [4.0, 1.0]).unwrap(), 2.0);
+        assert!(found[0].channels.is_empty() && found[0].correlations.is_empty(), "no details asked for");
+
+        // with details: each channel's scans, isotopes, apex, envelope and
+        // the channels' correlation (same profile: 1). The grid spans 1% of
+        // the run: a 100-minute run, MS1 scans every 3 s around the peak
+        let mut long: Vec<ProcessedSpectrum> = Vec::new();
+        for scan in 0..120 {
+            let rt = 47.0 + scan as f32 * 0.05;
+            let profile = (-((rt - 50.0) / 0.12).powi(2)).exp();
+            let mut pairs: Vec<(f32, f32)> = Vec::new();
+            for (mass, scale) in [(light_mass, 1000.0f32), (heavy_mass, 2000.0f32)] {
+                for (iso, abundance) in [1.0f32, 0.7, 0.3].iter().enumerate() {
+                    pairs.push(((mass + iso as f32 * NEUTRON) / charge as f32, scale * abundance * profile + 1.0));
+                }
+            }
+            pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            long.push(ProcessedSpectrum {
+                level: 1,
+                id: scan.to_string(),
+                file_id: 0,
+                scan_start_time: rt,
+                ion_injection_time: 0.0,
+                precursors: Vec::new(),
+                masses: pairs.iter().map(|p| p.0).collect(),
+                intensities: pairs.iter().map(|p| p.1).collect(),
+                charges: vec![1; pairs.len()],
+                mobilities: Vec::new(),
+                total_ion_current: 0.0,
+                markers: 0,
+                faims_cv: None,
+            });
+        }
+        // the run's end
+        long.push(ProcessedSpectrum { scan_start_time: 100.0, masses: vec![], intensities: vec![], charges: vec![], ..long[0].clone() });
+        let ms1 = long;
+        let ion = Identified { charge: Some(charge), rt: 50.0, ..id.clone() };
+        let found = quantify(std::slice::from_ref(&ion), &lfq, &ms1, 1, (1, 4), true);
+        assert_eq!(found.len(), 1);
+        let a = &found[0].areas[0];
+        assert!((ratio(a[1], a[0]).unwrap() - 2.0).abs() < 0.1, "{a:?}");
+        let channels = &found[0].channels[0];
+        assert_eq!(channels.len(), 2);
+        for c in channels {
+            assert!(c.passes(&lfq), "{c:?}");
+            assert!(c.scans >= 3, "{c:?}");
+            assert_eq!(c.isotopes, 3, "{c:?}");
+            assert!((c.apex_rt - 50.0).abs() < 0.1, "{c:?}");
+            assert!(c.kl.is_finite() && c.kl < 0.01, "{c:?}");
+        }
+        let r = found[0].correlations[0][pair_index(0, 1, 2)];
+        assert!(r > 0.99, "correlation {r}");
+
+        // re-quantify off: only light was identified, so heavy is left out
+        let mut kept = found.clone();
+        keep_identified(&mut kept, std::slice::from_ref(&ion));
+        assert!(kept[0].areas[0][0] > 0.0 && kept[0].areas[0][1] == 0.0, "{:?}", kept[0].areas);
+        assert_eq!(kept[0].channels[0][1].scans, 0);
+        assert!(kept[0].correlations[0][0].is_nan());
+        // a charge that was not traced finds nothing
+        let other = Identified { charge: Some(3), ..ion };
+        assert!(quantify(&[other], &lfq, &ms1, 1, (1, 4), true).is_empty());
+    }
+
+    /// IonQuant's label notation: residues, n, c and *, masses; read and written
+    #[test]
+    fn label_notation() {
+        let heavy = parse_labels("K8.014199;R10.008269").unwrap();
+        assert_eq!(heavy, BTreeMap::from([("K".to_string(), 8.014199), ("R".to_string(), 10.008269)]));
+        assert_eq!(format_labels(&heavy), "K8.014199;R10.008269");
+        let dimethyl = parse_labels(" Kn28.0313 ; ").unwrap();
+        assert_eq!(dimethyl, BTreeMap::from([("K".to_string(), 28.0313), (NTERM.to_string(), 28.0313)]));
+        assert_eq!(format_labels(&dimethyl), "Kn28.0313");
+        assert_eq!(format_labels(&parse_labels("nK36.07567").unwrap()), "Kn36.07567");
+        let oxygen = parse_labels("c4.008491").unwrap();
+        assert_eq!(oxygen, BTreeMap::from([(CTERM.to_string(), 4.008491)]));
+        assert_eq!(format_labels(&oxygen), "c4.008491");
+        assert_eq!(format_labels(&parse_labels("K0;R0").unwrap()), "K0;R0");
+        // * labels every residue, a residue of its own wins
+        let any = parse_labels("*1;K8").unwrap();
+        assert_eq!(any.len(), VALID_AA.len());
+        assert_eq!((any["K"], any["A"], any["R"]), (8.0, 1.0, 1.0));
+        assert_eq!(format_labels(&parse_labels("*0.5").unwrap()), "*0.5");
+        assert_eq!(format_labels(&parse_labels("*0.5;n1").unwrap()), "*0.5;n1");
+        assert_eq!(format_labels(&parse_labels("K8;R8;n8").unwrap()), "Kn8;R8");
+        assert!(parse_labels("").unwrap().is_empty());
+        for bad in ["8.01", "K", "Kx8", "B8", "k8", "K8;K9", "K8.0.1", "*1;*2", "Kinf"] {
+            assert!(parse_labels(bad).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    /// `database.silac` in IonQuant's form reads as XNova's; both forms at once are refused
+    #[test]
+    fn settings_from_label_strings() {
+        let from = |v: serde_json::Value| serde_json::from_value::<SilacSettings>(v);
+        let dimethyl = from(serde_json::json!({"light": "Kn28.0313", "medium": "Kn32.056407", "heavy": "Kn36.07567"})).unwrap();
+        assert_eq!(dimethyl, SilacSettings::dimethyl(true, true));
+        let silac = from(serde_json::json!({"light": "K0;R0", "heavy": "K8.014199;R10.008269"})).unwrap();
+        assert_eq!(silac, duplex());
+        assert_eq!(SilacSettings::from_labels("K0;R0", "", "K8.014199;R10.008269", false).unwrap(), duplex());
+        // a medium channel at mass 0 is no channel
+        assert_eq!(from(serde_json::json!({"medium": "K0", "heavy": "K8.014199;R10.008269"})).unwrap(), duplex());
+        // XNova's own form reads as before, with n / c / * accepted as sites
+        let written = serde_json::to_value(SilacSettings::dimethyl(true, false)).unwrap();
+        assert_eq!(from(written).unwrap(), SilacSettings::dimethyl(true, false));
+        let maps = from(serde_json::json!({"channels": [{"name": "heavy", "labels": {"K": 8.014199, "c": 4.008491}}]})).unwrap();
+        assert_eq!(maps.channels[0].labels.get(CTERM), Some(&4.008491));
+        assert!(from(serde_json::json!({"heavy": "K8", "channels": [{"name": "x", "labels": {"R": 10.0}}]})).is_err());
+        assert!(from(serde_json::json!({"heavy": "Q8"})).unwrap().validate().is_ok());
+        assert!(from(serde_json::json!({"heavy": "K8;X2"})).is_err());
+        assert!(from(serde_json::json!({"heavvy": "K8"})).is_err(), "unknown key");
+        assert_eq!(dimethyl.labels_of("light").as_deref(), Some("Kn28.0313"));
+        assert_eq!(dimethyl.labels_of("heavy").as_deref(), Some("Kn36.07567"));
+    }
+
+    /// C-terminal labels (18O): every peptide C-terminus labelled; channel,
+    /// light form, shift and label count follow
+    #[test]
+    fn c_terminal_labels() {
+        let builder: Builder = serde_json::from_value(serde_json::json!({
+            "fasta": "none",
+            "static_mods": {"C": 57.021465},
+            "silac": {"heavy": "c4.008491"}
+        }))
+        .unwrap();
+        let params = builder.make_parameters().unwrap();
+        let labels = params.labels.clone().unwrap();
+        let fasta = crate::fasta::Fasta::parse(">p\nMACDKEFGHRLMNPQRSTWYAG\n".into(), "rev_", false);
+        let peptides = params.digest(&fasta);
+        let show = |p: &Peptide| p.display(&params.modifications.registry).to_string();
+        let light = peptides.iter().find(|p| show(p) == "EFGHR").expect("EFGHR");
+        let heavy = peptides
+            .iter()
+            .find(|p| p.sequence.as_ref() == b"EFGHR" && labels.channel(p) == Some(1))
+            .unwrap_or_else(|| panic!("heavy EFGHR in {:?}", peptides.iter().map(show).collect::<Vec<_>>()));
+        assert!((heavy.monoisotopic - light.monoisotopic - 4.008491).abs() < 1e-3);
+        assert!(heavy.cterm.is_some() && show(heavy).contains("UNIMOD:193"), "{}", show(heavy));
+        assert_eq!(labels.channel(light), Some(0));
+        assert_eq!(show(&labels.unlabel(heavy)), "EFGHR");
+        assert!((labels.shift(light, 1) - 4.008491).abs() < 1e-4);
+        assert_eq!(labels.label_count(light), 1);
+        // every peptide has a C-terminus: all get a heavy copy
+        let plain: Vec<&Peptide> = peptides.iter().filter(|p| p.sequence.as_ref() == b"STWYAG").collect();
+        assert_eq!(plain.len(), 2);
+    }
+
+    #[test]
+    fn pairs_and_centring() {
+        let n = 4;
+        let mut seen = Vec::new();
+        for a in 0..n {
+            for b in a + 1..n {
+                seen.push(pair_index(a, b, n));
+            }
+        }
+        assert_eq!(seen, (0..6).collect::<Vec<_>>());
+        assert_eq!(pair_index(0, 1, 2), 0);
+        // only ratios within 1.5-fold count for the median
+        assert!((centre(&[0.1, 0.2, 0.3, -3.0, 4.0]) - 0.2).abs() < 1e-12);
+        assert_eq!(centre(&[-3.0, 4.0, f64::NAN]), 0.0);
+    }
+
+    /// Label counts of SILAC peptides: their K and R
+    #[test]
+    fn label_counts() {
+        let builder: Builder = serde_json::from_value(serde_json::json!({
+            "fasta": "none",
+            "silac": {"light": "K0;R0", "medium": "K4.025107;R6.020129", "heavy": "K8.014199;R10.008269"}
+        }))
+        .unwrap();
+        let params = builder.make_parameters().unwrap();
+        let labels = params.labels.clone().unwrap();
+        assert_eq!(labels.names, ["light", "medium", "heavy"]);
+        let fasta = crate::fasta::Fasta::parse(">p\nMACDKEFGHRLMNPQRSTWYAG\n".into(), "rev_", true);
+        let peptides = params.digest(&fasta);
+        let missed = peptides.iter().find(|p| p.sequence.as_ref() == b"EFGHRLMNPQR" && labels.channel(p) == Some(0));
+        if let Some(p) = missed {
+            assert_eq!(labels.label_count(p), 2);
+        }
+        let one = peptides.iter().find(|p| p.sequence.as_ref() == b"EFGHR" && labels.channel(p) == Some(0)).unwrap();
+        assert_eq!(labels.label_count(one), 1);
+        let medium = labels.state(one, 1).unwrap();
+        assert!((medium.monoisotopic - one.monoisotopic - 6.020129).abs() < 1e-3);
+        assert!(labels.state(one, 3).is_none());
     }
 }

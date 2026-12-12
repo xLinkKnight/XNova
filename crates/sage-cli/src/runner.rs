@@ -43,6 +43,7 @@ mod qc;
 mod library;
 mod sites;
 pub use qc::QcReport;
+mod label_tables;
 mod silac_tables;
 mod tmt_quant;
 mod summary_tables;

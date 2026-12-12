@@ -104,6 +104,12 @@ pub struct LfqSettings {
     /// PXD014777 10 ppm gave E. coli -1.98 and 15 ppm -1.88, expected -2)
     #[serde(default = "default_timstof_ppm")]
     pub timstof_ppm_tolerance: f32,
+    /// Labeling (SILAC, dimethyl): quantify every channel of an identified
+    /// species, also those without an identification of their own
+    /// (IonQuant's `--requantify`, on by default); off: only the channels
+    /// identified in a run are quantified there
+    #[serde(default = "default_true")]
+    pub requantify: bool,
 }
 
 fn default_long_form() -> bool {
@@ -165,6 +171,7 @@ impl Default for LfqSettings {
             msstats: false,
             timstof_ms1: Default::default(),
             timstof_ppm_tolerance: default_timstof_ppm(),
+            requantify: true,
         }
     }
 }
@@ -436,6 +443,9 @@ pub struct Traces {
     rt_step: f32,
     /// Each file's time warp (bins): warped bin `i` holds the file's bin `i + warp`
     warps: Vec<isize>,
+    /// The integrated peak's bounds (warped bins, inclusive), set by
+    /// [`Traces::integrate`]
+    pub window: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -478,6 +488,29 @@ impl Traces {
     /// Calculate and apply time warping factors
     fn warp(&mut self) {
         let time_warps = self.find_time_warps(&self.dot_product, 75);
+        Self::apply_time_warps(&mut self.spectral_angle, &time_warps);
+        Self::apply_time_warps(&mut self.dot_product, &time_warps);
+        self.warps = time_warps;
+    }
+
+    /// Time warping for rows that come in groups of `group` which co-elute
+    /// (a run's SILAC channels): one warp per group, found on its summed
+    /// trace, so that a weak or interfered channel is not shifted onto
+    /// another peak on its own
+    fn warp_grouped(&mut self, group: usize) {
+        if group <= 1 {
+            return self.warp();
+        }
+        let (rows, cols) = (self.dot_product.rows, self.dot_product.cols);
+        let n = rows / group;
+        let mut summed = Matrix::new(vec![0.0; n * cols], n, cols);
+        for row in 0..n * group {
+            for (c, x) in self.dot_product.row_slice(row).iter().enumerate() {
+                summed[(row / group, c)] += x;
+            }
+        }
+        let warps = time_warps(&summed, self.reference_file_id / group, 75);
+        let time_warps: Vec<isize> = (0..rows).map(|row| warps.get(row / group).copied().unwrap_or(0)).collect();
         Self::apply_time_warps(&mut self.spectral_angle, &time_warps);
         Self::apply_time_warps(&mut self.dot_product, &time_warps);
         self.warps = time_warps;
@@ -542,33 +575,7 @@ impl Traces {
     /// * For each LC-MS run, find the time warping shif that maximizes dot product
     ///   with the `reference` run
     pub fn find_time_warps(&self, matrix: &Matrix, slack: isize) -> Vec<isize> {
-        let reference = matrix.row_slice(self.reference_file_id);
-        let mut offsets = vec![0; matrix.rows];
-
-        for (row, offset) in offsets.iter_mut().enumerate() {
-            let run = matrix.row_slice(row);
-
-            let mut best_offset = (0isize, 0.0);
-            for offset in -slack..=slack {
-                let mut dot = 0.0;
-                for (i, ref_int) in reference.iter().enumerate() {
-                    let j = i as isize + offset;
-                    if j >= 0 && j < run.len() as isize {
-                        dot += ref_int * run[j as usize];
-                    }
-                }
-
-                // Without evidence for a shift, preserve the trace. For tied
-                // correlations, prefer the smallest displacement.
-                if dot > best_offset.1
-                    || (dot == best_offset.1 && offset.abs() < best_offset.0.abs())
-                {
-                    best_offset = (offset, dot);
-                }
-            }
-            *offset = best_offset.0;
-        }
-        offsets
+        time_warps(matrix, self.reference_file_id, slack)
     }
 
     /// Perform local Correlation Optimization Warping
@@ -633,7 +640,17 @@ impl Traces {
     ///   of length `n_files` containing the summed MS1 intensities
     pub fn integrate(&mut self, settings: &LfqSettings) -> Option<(Peak, Vec<f64>)> {
         self.warp();
+        self.integrate_warped(settings)
+    }
 
+    /// [`Traces::integrate`] with rows in groups of `group` that co-elute
+    /// (a run's SILAC channels) warped together ([`Traces::warp_grouped`])
+    pub fn integrate_grouped(&mut self, settings: &LfqSettings, group: usize) -> Option<(Peak, Vec<f64>)> {
+        self.warp_grouped(group);
+        self.integrate_warped(settings)
+    }
+
+    fn integrate_warped(&mut self, settings: &LfqSettings) -> Option<(Peak, Vec<f64>)> {
         let (scores, spectral) = self.scores(settings.peak_scoring);
         let mut best = Peak::default();
         for (rt, s) in scores.iter().enumerate() {
@@ -698,8 +715,41 @@ impl Traces {
             .enumerate()
             .map(|(file, &area)| self.peak_file(file, best.rt, left, right, area))
             .collect();
+        self.window = Some((left, right));
         Some((best, areas))
     }
+}
+
+/// For each row of `matrix`, the shift within `slack` bins that maximizes its
+/// dot product with row `reference` (see [`Traces::find_time_warps`])
+fn time_warps(matrix: &Matrix, reference: usize, slack: isize) -> Vec<isize> {
+    let reference = matrix.row_slice(reference);
+    let mut offsets = vec![0; matrix.rows];
+
+    for (row, offset) in offsets.iter_mut().enumerate() {
+        let run = matrix.row_slice(row);
+
+        let mut best_offset = (0isize, 0.0);
+        for offset in -slack..=slack {
+            let mut dot = 0.0;
+            for (i, ref_int) in reference.iter().enumerate() {
+                let j = i as isize + offset;
+                if j >= 0 && j < run.len() as isize {
+                    dot += ref_int * run[j as usize];
+                }
+            }
+
+            // Without evidence for a shift, preserve the trace. For tied
+            // correlations, prefer the smallest displacement.
+            if dot > best_offset.1
+                || (dot == best_offset.1 && offset.abs() < best_offset.0.abs())
+            {
+                best_offset = (offset, dot);
+            }
+        }
+        *offset = best_offset.0;
+    }
+    offsets
 }
 
 impl Grid {
@@ -816,6 +866,7 @@ impl Grid {
             rt_min: self.rt_min,
             rt_step: self.rt_step,
             warps: vec![0; self.files],
+            window: None,
         }
     }
 }
@@ -952,6 +1003,7 @@ mod alignment_integration_tests {
             rt_min: 0.0,
             rt_step: 0.01,
             warps: vec![0; n],
+            window: None,
         }
     }
 

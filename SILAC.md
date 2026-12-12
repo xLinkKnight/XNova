@@ -1,26 +1,31 @@
 # SILAC
 
 XNova searches and quantifies SILAC samples (stable isotope labelling by amino
-acids in cell culture), duplex or triplex, in linear and in crosslink searches.
+acids in cell culture), dimethyl-labelled samples and other MS1 labels, duplex
+or triplex, in linear and in crosslink searches.
 
 ## Configuration
 
-Labelled channels go under `database` (light, unlabelled, is implicit):
+Labelled channels go under `database`, in IonQuant's notation (FragPipe's
+Light, Medium and Heavy fields):
 
 ```json
 "database": {
   "silac": {
-    "channels": [
-      { "name": "medium", "labels": { "K": 4.025107, "R": 6.020129 } },
-      { "name": "heavy",  "labels": { "K": 8.014199, "R": 10.008269 } }
-    ],
+    "light": "K0;R0",
+    "medium": "K4.025107;R6.020129",
+    "heavy": "K8.014199;R10.008269",
     "mixed_crosslinks": false
   }
 }
 ```
 
-* `channels`: one to four labelled channels, each a name and its label mass per
-  residue (one-letter codes; any residue, usually K and R). Usual labels:
+* `light`, `medium`, `heavy`: each channel's labels: the labelled sites, then the
+  label's mass, the items separated by `;`. Sites are residues (`A`-`Z`), `n` (the
+  peptide N-terminus), `c` (the C-terminus) and `*` (any residue; a residue named
+  on its own takes its own mass): `K8.014199;R10.008269`, `Kn28.0313`,
+  `c4.008491` (18O). A site at mass 0 carries no label (`K0;R0`: light SILAC). A
+  channel left out or empty is not searched. Usual labels:
 
   | Label | Mass (Da) | Written as |
   |---|---|---|
@@ -28,17 +33,40 @@ Labelled channels go under `database` (light, unlabelled, is implicit):
   | Lys6 / Arg6 (¹³C₆) | 6.020129 | `UNIMOD:188` |
   | Lys8 (¹³C₆ ¹⁵N₂) | 8.014199 | `UNIMOD:259` |
   | Arg10 (¹³C₆ ¹⁵N₄) | 10.008269 | `UNIMOD:267` |
+  | ¹⁸O₂ / ¹⁸O (C-terminus) | 4.008491 / 2.004246 | `UNIMOD:193` / `UNIMOD:258` |
 
   Other masses are written as the mass (`K[+6.0138]`).
+* Chemical labels label the light channel too. Dimethyl labelling:
+  `"light": "Kn28.0313", "medium": "Kn32.056407", "heavy": "Kn36.07567"`. The
+  light labels are added as fixed modifications (leave them out of the static
+  modifications), and each channel gives its full masses on those sites.
+* XNova's earlier form still reads, with up to four labelled channels named as
+  you like: `"channels": [{"name": "heavy", "labels": {"K": 8.014199, "R":
+  10.008269}}]`, and for chemical labels `"light": {"K": 28.0313, "^": 28.0313}`
+  (`^` the N-terminus, `$` the C-terminus). sage.exe writes this form into
+  `results.json`. Give the channels one way or the other, not both.
 * `mixed_crosslinks` (crosslink searches): `false` (default) pairs only peptides
   of one channel; `true` also crosslinks between channels, e.g. when lysates
-  were mixed before crosslinking.
-* MS1 tracing uses the LFQ settings under `quant.lfq_settings`: `ppm_tolerance`,
-  `mobility_pct_tolerance`, `spectral_angle`, and `peptide_q_value` as the
-  identification cutoff. `"lfq": true` is not needed.
+  were mixed before crosslinking. Crosslinks between channels are identified,
+  not quantified.
+* Quantification settings, under `quant.lfq_settings` (`"lfq": true` is not
+  needed):
+  * MS1 tracing: `ppm_tolerance`, `mobility_pct_tolerance`, `spectral_angle`,
+    and `peptide_q_value` as the identification cutoff;
+  * `requantify` (default `true`, IonQuant's `--requantify`): quantify every
+    channel of an identified peptide, also those without an identification of
+    their own; `false`: a channel only in the runs that identified it;
+  * `proteins.uniqueness`: the peptides of a protein's ratios, `"unique_razor"`
+    (default), `"unique"` or `"all"`;
+  * `fragpipe_tables` (default `true`): FragPipe's label tables; `normalize`
+    (default `true`): their log2 ratios centred as IonQuant's; `min_scans` (3)
+    and `min_isotopes` (2): what a channel's own peak needs in them.
 
-In `sage-gui`: Quantification tab → SILAC / dimethyl (off, duplex, triplex,
-dimethyl duplex or triplex), with presets for each label or any mass.
+In `sage-gui`: Quantification tab → Mode *labeling*, then the Labeling section:
+presets (SILAC duplex, SILAC triplex as FragPipe's SILAC3 workflow, dimethyl
+duplex and triplex), the Light, Medium and Heavy labels, Re-quantify, Min scans
+and Min isotopes, Mixed crosslinks, Peptide-protein uniqueness, Normalize ratios
+and FragPipe tables.
 
 ## Search
 
@@ -73,10 +101,12 @@ below `peptide_q_value`) and crosslinked species (target-target, crosslink
 q-value at or below it) is traced in MS1 **in every channel at once**: its
 first three isotopes at every precursor charge, around the aligned retention
 time of its best identification, in every run. The traces are smoothed and
-time-warped as in LFQ, and all channels and runs are integrated over **one
-shared peak**, so the ratios compare like with like. A species identified in
-one channel only is quantified in the others too. Runs are aligned on species
-identified in several runs.
+time-warped as in LFQ (a run's channels, which co-elute, by one warp), and all
+channels and runs are integrated over **one shared peak**, so the ratios compare
+like with like. With `requantify` (default) a species identified in one channel
+only is quantified in the others too; without it, a channel keeps its intensity
+only in the runs that identified it. Runs are aligned on species identified in
+several runs.
 
 Tables (needs MS1 spectra in the files):
 
@@ -85,33 +115,67 @@ Tables (needs MS1 spectra in the files):
   in), `psms`, `peak_score`, `spectral_angle`, then the intensity of each channel
   in each run (`<run> light`, `<run> heavy`) and each labelled channel's ratio to
   light per run (`<run> heavy/light`; empty when either is zero).
-* `silac_proteins.sage.tsv`: per protein, the median ratio of its unique
-  peptides (peptides of that protein only) per run and channel, and how many
-  peptides gave a ratio. Shared peptides are left out.
-* `crosslinks.silac.tsv`: the same per crosslinked species (`link_type`,
-  `peptides` and `proteins` of each peptide); link-site isomers have the same MS1
-  signal and share a row.
+* `silac_proteins.sage.tsv`: per protein group, the median ratio of its peptides
+  per run and channel, and how many peptides gave a ratio. The peptides are
+  picked by `proteins.uniqueness`: unique+razor (default; each shared peptide
+  counts for the group with the most peptides), unique, or all.
+* FragPipe's label tables (`fragpipe_tables`), one set per sample of the
+  experiment design (`quant.experiments`; several samples: a folder each), with
+  the columns of FragPipe's documentation: `ion_label_quant.tsv` (per peptide
+  ion: each channel's modified peptide, intensity, traced scans, isotopes, apex
+  retention time in seconds, log10 KL and probability; log2 ratios ML, HL, HM;
+  Pearson correlations LM, LH, MH), `peptide_label_quant.tsv` and
+  `protein_label_quant.tsv` (ratio counts and median log2 ratios, by
+  `proteins.uniqueness`). In them a channel keeps its intensity in a run only
+  where its own peak has `min_scans` MS1 scans with its monoisotopic peak,
+  `min_isotopes` isotopes and the `spectral_angle`; with `normalize` the log2
+  ratios are centred on the median of those within 1.5-fold, as IonQuant's.
+* `crosslinks.silac.tsv`: the same as `silac.sage.tsv` per crosslinked species
+  (`link_type`, `peptides` and `proteins` of each peptide); link-site isomers
+  have the same MS1 signal and share a row.
+* `crosslinks_silac_residue_pairs.tsv` and `crosslinks_silac_protein_pairs.tsv`:
+  per pair of linked residues and of proteins, per sample: each channel's
+  intensity summed over the pair's species and the median ratio of its species
+  to light (`<sample> heavy/light`, `<sample> heavy/light species`).
 
-Ratios are not normalised: apply your own normalisation (e.g. median-centring
-on all peptides) for unequal mixing.
+`silac.sage.tsv`, `silac_proteins.sage.tsv` and the crosslink tables are not
+normalised: apply your own normalisation (e.g. median-centring on all peptides)
+for unequal mixing.
 
 ## Checks and limitations
 
-* Tested on synthetic data: label states and masses, labelled lysines linking
-  and same-channel pairing (cpu and reflect backends), a 1 : 2 light : heavy
-  MS1 trace read as a ratio of 2.0, and Annotator resolving the labels.
-* Negative control: one unlabelled Pol II DSSO run (timsTOF) searched as a
-  duplex. Crosslink matches at 1% were all light; heavy / light peptide ratios
-  had a median of 0.014 (protein medians 0.001 to 0.10) and crosslinked species
-  about 0.001, as they should without a heavy sample. 2.9% of the linear PSMs at
-  1% were called heavy; 44 of those 46 were long peptides whose light form was
-  identified at the same time, typical of a precursor mass read whole isotopes
-  off (their b ions are the same in both states). The MS1 ratios of those
-  peptides were unaffected. Expect such heavy calls in light-only data and
-  check heavy identifications against their MS1 ratio.
-* **Not yet tested on a real SILAC sample.** Check the ratios of a known mixture
-  before relying on them.
+* **Checked on PRIDE PXD022659** (Pino et al., J Proteome Res 2021): HeLa
+  Lys8/Arg10, heavy and light lysates mixed at 70, 50, 30, 10, 1 and 0.1% heavy,
+  one DDA run each (Q Exactive HF-X). The label tables' peptide medians of log2
+  H/L came out at +1.20, -0.15, -1.46 and -3.50 from 70 to 10% heavy (designed
+  +1.22, 0, -1.22, -3.17; FragPipe on the same series +1.19, -0.17, -1.58, -3.66),
+  for about 15,000 peptides from 70 to 30% heavy, as FragPipe's. Like FragPipe's,
+  ratios below 10-fold are not measured with re-quantify on (a re-quantified
+  heavy channel at 1% heavy is mostly another ion at its m/z); with re-quantify
+  off, half as many peptides, a little closer, and 1% heavy at -7.36 (188
+  peptides; designed -6.63). Details: [the quantification guide](docs/quantification.md#labeling-silac-dimethyl-and-other-ms1-labels).
+* Tested on synthetic data: label states and masses (residues, N- and C-terminal
+  labels), the label notation, labelled lysines linking and same-channel pairing
+  (cpu and reflect backends), a 1 : 2 light : heavy MS1 trace read as a ratio of
+  2.0 with each channel's scans, isotopes, apex and correlation, and Annotator
+  resolving the labels.
+* Negative controls: the guide's DSSO ribosome run (Thermo) searched as a duplex
+  gave 775 crosslinked species, 644 residue pairs and 294 protein pairs with heavy
+  at the noise. One unlabelled Pol II DSSO run (timsTOF) searched as a duplex
+  (XNova 2.x): crosslink matches at 1% were all light; heavy / light peptide
+  ratios had a median of 0.014 (protein medians 0.001 to 0.10) and crosslinked
+  species about 0.001, as they should without a heavy sample. 2.9% of the linear
+  PSMs at 1% were called heavy; 44 of those 46 were long peptides whose light form
+  was identified at the same time, typical of a precursor mass read whole
+  isotopes off (their b ions are the same in both states). Expect such heavy
+  calls in light-only data and check heavy identifications against their MS1
+  ratio.
+* Not tested: dimethyl and C-terminal (18O) labels on real data, labelled
+  crosslinks (no public SILAC crosslink data was used), timsTOF SILAC data, and
+  FragPipe-Analyst or other readers of the label tables.
 * Arginine-to-proline conversion and incomplete labelling are not modelled.
+* FAIMS runs are traced over all their MS1 scans together (the log warns), not
+  one compensation voltage at a time as label-free quantification does.
 
 # Isotope-labelled proteins (¹⁵N, ¹³C)
 
