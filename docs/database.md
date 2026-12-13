@@ -12,6 +12,34 @@ How the proteins are digested into the peptides XNova searches, which precursor 
 
 In the example: trypsin with 3 missed cleavages, peptides of 6 to 50 residues and charges 2 to 6 (the paper's settings), and XNova's defaults for the rest. **Estimate** on the [Files](files.md) tab counts the peptides and fragments these settings make before a search is run.
 
+## Enzymes
+
+Tick one or more enzymes. Several are searched as a co-digestion: peptides are cut wherever any of them cleaves (trypsin and Lys-C, trypsin and Asp-N). Hover over an enzyme for its rule.
+
+| Enzyme | Cuts | Not before |
+|---|---|---|
+| Trypsin | after K and R | P |
+| Trypsin/P | after K and R | (cuts before P too) |
+| Lys-C | after K | P |
+| Lys-N | before K | |
+| Arg-C | after R | P |
+| Asp-N | before D | |
+| Glu-C | after E | P |
+| Chymotrypsin | after F, Y, W and L | P |
+| Chymotrypsin (high specificity) | after F, Y and W | P |
+| ProAlanase | after P and A | |
+
+**Add custom enzyme rule** makes one that is not in the list: **Cleave at**, the residues it cuts at (one-letter codes); **Not before**, residues that stop it when they come next (empty for none); and the **Side**, after the residue (C-terminal, as trypsin cuts) or before it (N-terminal, as Asp-N cuts). Examples:
+
+| Enzyme | Cleave at | Not before | Side |
+|---|---|---|---|
+| Glu-C in phosphate buffer (after D and E) | `DE` | `P` | after |
+| Asp-N in ammonium bicarbonate (before D and E) | `DE` | | before |
+| Pepsin, simplified (after F and L) | `FL` | | after |
+| Thermolysin (before A, F, I, L, M and V) | `AFILMV` | | before |
+
+**Non-specific search (no enzyme)** takes every peptide bond as a cleavage site, for immunopeptidomics or endogenous peptides: the database grows very large, so keep the peptide length range narrow (8 to 12, say). Missed cleavages then do not apply.
+
 ## Every option
 
 <!-- options:database -->

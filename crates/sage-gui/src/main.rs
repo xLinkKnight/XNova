@@ -2607,8 +2607,9 @@ fn database_tab(ui: &mut Ui, s: &mut Settings) {
         }
         if ui
             .button("Add custom enzyme rule")
-            .on_hover_text("For an enzyme not in the list. Example: Glu-C in phosphate buffer = cleave at DE, \
-                not before P, after. Pepsin-like: cleave at FL, after.")
+            .on_hover_text("For an enzyme not in the list: the residues it cleaves at, residues that stop it when they \
+                come next, and the side. Examples: Glu-C in phosphate buffer = cleave at DE, not before P, after; \
+                Asp-N in ammonium bicarbonate = cleave at DE, before; pepsin, simplified = cleave at FL, after.")
             .clicked()
         {
             s.custom_enzymes.push(settings::EnzymeRule {
@@ -2864,12 +2865,32 @@ fn labelled_proteins(ui: &mut Ui, s: &mut Settings) {
         });
 }
 
-const TARGET_TIP: &str = "Where the modification can occur:\n\
+const TARGET_TIP: &str = "Where the modification can occur, one target per row (phospho on S, T and Y is three rows):\n\
     • one amino acid: C, M, S, K, …\n\
-    • ^ peptide N-terminus (any residue), ^Q only when the N-terminal residue is Q\n\
-    • $ peptide C-terminus, $K\n\
-    • [ protein N-terminus, [M\n\
-    • ] protein C-terminus";
+    • ^ any peptide N-terminus (TMT, +229.162932); ^Q only when the peptide starts with Q (pyro-Glu, -17.026549), \
+    ^E when it starts with E (pyro-Glu, -18.010565)\n\
+    • $ any peptide C-terminus; $K only when the peptide ends with K\n\
+    • [ the protein N-terminus (acetyl, +42.010565); [M only when the protein starts with M\n\
+    • ] the protein C-terminus (amidation, -0.984016)\n\
+    A terminus takes at most one amino acid after it. The Site rule column narrows a residue further (a position on \
+    the peptide, a motif in the protein).";
+
+/// The Modifications table's other columns (their headings and cells)
+const TYPE_TIP: &str = "Fixed or variable:\n\
+    • Fixed: on every occurrence of the target, always: carbamidomethyl C (+57.021464) after iodoacetamide, TMT on K \
+    and the peptide N-terminus ^ (+229.162932)\n\
+    • Variable: searched with and without: oxidised M (+15.994915), phospho on S, T and Y (+79.966331), acetyl on \
+    the protein N-terminus [ (+42.010565). Each variable modification makes the search larger (Limits, below).";
+const MASS_TIP: &str = "The monoisotopic mass the modification adds, in Da; negative for a loss. Examples: carbamidomethyl \
+    +57.021464, oxidation +15.994915, phospho +79.966331, acetyl +42.010565, deamidation +0.984016, methyl +14.015650, \
+    GlyGly (the ubiquitin remnant) +114.042927, TMTpro +304.207146, pyro-Glu from Q -17.026549.";
+const MAX_PER_PEPTIDE_TIP: &str = "Variable modifications only: how often this modification may occur on one peptide, \
+    e.g. 1 for a rare or large modification, 3 for phospho. 0: no limit of its own, only Max variable mods (Limits, \
+    below) for all variable modifications together.";
+const NAME_TIP: &str = "The name written to the results (ProForma), usually the Unimod accession: UNIMOD:4 \
+    (carbamidomethyl), UNIMOD:35 (oxidation), UNIMOD:21 (phospho), UNIMOD:1 (acetyl), UNIMOD:7 (deamidation), \
+    UNIMOD:121 (GlyGly). The presets and the Unimod lookup fill it in. Empty: the results give the mass instead, \
+    e.g. M[+15.9949].";
 
 /// Enter a Unimod accession, look the record up and add it at one of its sites
 fn unimod_panel(ui: &mut Ui, s: &mut Settings, lk: &mut unimod::Lookup) {
@@ -2999,9 +3020,25 @@ fn unimod_panel(ui: &mut Ui, s: &mut Settings, lk: &mut unimod::Lookup) {
     });
 }
 
-pub const SITE_RULE_TIP: &str = "Where the modification may sit (named modifications):\n• position: anywhere, not the peptide's first residue (not N-term), not its last (not C-term, e.g. GlyGly or acetyl on K, which block trypsin), or neither (internal)\n• motif (optional): a PROSITE-style pattern around the site, matched against the protein, so it may reach past the peptide: N-{P}-[ST] (N-glycosylation sequon), [ST]-P (proline-directed). Elements: a residue, x (any), [..] (one of), {..} (none of), x(2) (repeated); the site is the first element, or the one marked * (R-x-x-[ST]*). Decoys keep their target's sites.";
-pub const SEARCH_TIP: &str = "How a variable modification is searched:\n• indexed (default): every modified form is a peptide of the search index\n• library sites: indexed, but only at the protein sites the site library (below the table) lists for it, e.g. the sites.tsv of an earlier search with site localization\n• mass offset: not indexed. Every spectrum is also searched at its precursor mass less the modification, with fragments matched shifted and not, and the modification is placed on each residue it may take. At most one per peptide, on a residue without another modification. For large or rare modifications that would grow the index too much, e.g. a crosslinker's monolinks (DSSO hydrolysed, 176.01433 on K). Linear searches only.\nFixed modifications are always indexed.";
-pub const NEUTRAL_LOSS_TIP: &str = "Neutral losses (Da, comma-separated) of fragments that contain the modified residue: those fragments are also matched less the loss, e.g. 97.976896 (H3PO4) for phospho on S and T (filled in by the phospho presets). Leave empty for none.";
+pub const SITE_RULE_TIP: &str = "Where the modification may sit, beyond its target (a single residue as the target):\n\
+• Position: anywhere (default); not N-term: never the peptide's first residue; not C-term: never its last (GlyGly or \
+acetyl on K, which stop trypsin cutting there); internal: neither.\n\
+• Motif (optional): a PROSITE-style pattern around the modified residue, matched against the protein, so it can reach \
+past the peptide's ends, up to 8 residues on each side.\n\
+  - elements joined by -: a residue (N), x (any residue), [ST] (one of), {P} (none of)\n\
+  - a count after an element repeats it: x(3) is x-x-x (1 to 16; one exact number, no ranges)\n\
+  - the modified residue is the first element, or the one marked * (R-x-x-[ST]*)\n\
+  - the target must be one of the residues the site allows; letters may be lower case\n\
+Examples:\n\
+  N-{P}-[ST]: the N-glycosylation sequon (deamidation +0.984016 on N, after PNGase F)\n\
+  [ST]-P: proline-directed phosphorylation (an S row and a T row)\n\
+  R-x-x-[ST]*, or R-x(2)-[ST]*: basophilic sites (PKA, Akt)\n\
+  [ST]-x(2)-[DE]: acidic sites (CK2)\n\
+  [VILMF]-K*-x-[ED]: the SUMO consensus, on K\n\
+  R-G-G: arginine methylation in RGG motifs\n\
+Positions past the protein's end never match. Decoys keep their targets' sites.";
+pub const SEARCH_TIP: &str = "How a variable modification is searched:\n• indexed (default): every modified form is a peptide of the search index\n• library sites: indexed, but only at the protein sites the site library (below the table) lists for it, e.g. phospho only at the sites an earlier search localized (its sites.tsv): a much smaller search\n• mass offset: not indexed. Every spectrum is also searched at its precursor mass less the modification, with fragments matched shifted and not, and the modification is placed on each residue it may take. At most one per peptide, on a residue without another modification. For large or rare modifications that would grow the index too much, e.g. a crosslinker's monolinks (DSSO hydrolysed, 176.01433 on K). Linear searches only.\nFixed modifications are always indexed.";
+pub const NEUTRAL_LOSS_TIP: &str = "Neutral losses (Da) of fragments that contain the modified residue: those fragments are also matched less the loss. Examples: 97.976896 (H3PO4) for phospho on S and T (the phospho presets fill it in); 63.998285 (CH3SOH) for oxidised M. Several: separated by commas, e.g. 97.976896, 79.966331. Leave empty for none.";
 
 /// Position and motif of a modification (Modifications table, saved modifications)
 pub fn site_rule_ui(
@@ -3145,7 +3182,8 @@ fn modifications_tab(
 ) {
     heading(ui, "Modifications");
     note(ui, "Fixed modifications are always present (e.g. carbamidomethyl C after iodoacetamide). \
-        Variable modifications may or may not be present; each one increases search time.");
+        Variable modifications may or may not be present; each one increases search time. Add rows from the menus \
+        below or by their Unimod accession; hover over a column's heading for what it takes, with examples.");
 
     ui.horizontal(|ui| {
         ComboBox::from_id_salt("add_preset")
@@ -3194,11 +3232,11 @@ fn modifications_tab(
 
     let mut remove = None;
     egui::Grid::new("mods").num_columns(9).spacing([12.0, 6.0]).striped(true).show(ui, |ui| {
-        ui.label(theme::bold("Type")).on_hover_text("Fixed: always applied. Variable: searched with and without.");
+        ui.label(theme::bold("Type")).on_hover_text(TYPE_TIP);
         ui.label(theme::bold("Target")).on_hover_text(TARGET_TIP);
-        ui.label(theme::bold("Mass shift")).on_hover_text("Monoisotopic mass added to the residue, in Da. Negative values allowed (e.g. -17.026549 for pyro-Glu from Q).");
-        ui.label(theme::bold("Max per peptide")).on_hover_text("Variable modifications only: how often this modification may occur on one peptide. 0 = only limited by 'Max variable mods'.");
-        ui.label(theme::bold("Name (optional)")).on_hover_text("ProForma name written to the results, e.g. UNIMOD:35 for oxidation. Leave empty to report the mass.");
+        ui.label(theme::bold("Mass shift")).on_hover_text(MASS_TIP);
+        ui.label(theme::bold("Max per peptide")).on_hover_text(MAX_PER_PEPTIDE_TIP);
+        ui.label(theme::bold("Name (optional)")).on_hover_text(NAME_TIP);
         ui.label(theme::bold("Site rule")).on_hover_text(SITE_RULE_TIP);
         ui.label(theme::bold("Neutral loss")).on_hover_text(NEUTRAL_LOSS_TIP);
         ui.label(theme::bold("Search")).on_hover_text(SEARCH_TIP);
@@ -3212,16 +3250,18 @@ fn modifications_tab(
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut m.kind, ModKind::Fixed, "Fixed");
                     ui.selectable_value(&mut m.kind, ModKind::Variable, "Variable");
-                });
+                })
+                .response
+                .on_hover_text(TYPE_TIP);
             let bad = settings::check_target(&m.target).is_err();
             let target = ui.add(TextEdit::singleline(&mut m.target).desired_width(50.0).text_color_opt(bad.then_some(Color32::RED)));
             target.on_hover_text(TARGET_TIP);
-            mass(ui, &mut m.mass).on_hover_text("Monoisotopic mass shift in Da, e.g. 15.994915 for oxidation.");
+            mass(ui, &mut m.mass).on_hover_text(MASS_TIP);
             ui.add_enabled_ui(m.kind == ModKind::Variable, |ui| theme::number(ui, &mut m.max_count, 0..=10, 1.0, |d| d))
                 .inner
-                .on_hover_text("0 = no per-modification limit.");
+                .on_hover_text(MAX_PER_PEPTIDE_TIP);
             ui.add(TextEdit::singleline(&mut m.name).hint_text("UNIMOD:…").desired_width(110.0))
-                .on_hover_text("e.g. UNIMOD:4 (carbamidomethyl), UNIMOD:35 (oxidation), UNIMOD:21 (phospho)");
+                .on_hover_text(NAME_TIP);
             let bad_rule = settings::rule_problem(m);
             let bad_motif = bad_rule.is_some() && !m.motif.trim().is_empty();
             site_rule_ui(ui, ("rule", i), &mut m.position, &mut m.motif, bad_motif)

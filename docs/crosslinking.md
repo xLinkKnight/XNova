@@ -16,6 +16,18 @@ Turns the crosslink search on and sets it up: the crosslinker and the residues i
 
 In the example: DSSO on lysines (not on protein N-termini), and XNova's defaults for the rest. [CROSSLINKING.md](../CROSSLINKING.md) gives every crosslink option and output in detail.
 
+## Your own crosslinker
+
+Choose **Custom** as the **Reagent**; three more fields appear:
+
+- **Linker mass**: the mass the linker adds to the two peptides together, in Da. DSS: 138.06808. A zero-length coupling (EDC, DMTMM), which joins an amine to a carboxyl and loses water: -18.010565.
+- **MS-cleavable**: for a linker that breaks in the collision cell, leaving a stub on each peptide. Give the stubs under **Cleavable linker fragments**: the short and the long stub must add up to the linker mass, or the search will not start.
+- **Asymmetric** (under Cleavable linker fragments): when the linker's two arms leave different stubs, as cliXlink's do; each arm then has its own short and long stub.
+
+Then set **Reactive groups** and **Reactive residues** as for any linker: Same for a homobifunctional linker (K, or KSTY with the weaker side reactions of NHS esters), Different for a heterobifunctional one, each end with its own residues. The linker can be saved under a name and is kept on this computer, next to saved modifications.
+
+Example: DSSO typed in by hand. Linker mass 158.00376, residues K, MS-cleavable, short stub 54.01056 (the alkene), long stub 103.99320 (the sulfenic acid; 54.01056 + 103.99320 = 158.00376), additional stub 85.98264 (the thiol). A monolink of your linker (one end on a lysine, the other hydrolysed) is a variable modification on the [Modifications](modifications.md) tab: the linker mass plus water, 176.01433 for DSSO.
+
 ## Every option
 
 <!-- options:crosslinking -->

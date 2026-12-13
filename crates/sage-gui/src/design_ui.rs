@@ -432,6 +432,18 @@ pub(crate) fn summary(s: &Settings) -> String {
     parts.join(", ")
 }
 
+/// The regular expression's help, with examples
+const REGEX_TIP: &str = "Matched against each file name without its extension. Named groups (?<name>...) fill fields: \
+    condition, rep (bio rep), tech, fraction, batch (or date), plex, type.\n\
+    Building blocks: \\d a digit, \\d+ one or more digits, \\d{8} exactly eight, [^_]+ everything up to the next _, \
+    .* anything, ^ and $ the name's start and end.\n\
+    Examples:\n\
+    • 20261212_timsTOF_KO-A_4584409: ^(?<date>\\d{8})_[^_]+_(?<condition>[^_]+)_\\d+$\n\
+    • HeLa_Ctrl_R2_F07: _(?<condition>[^_]+)_R(?<rep>\\d+)_F(?<fraction>\\d+)$\n\
+    • KO_2_inj3: ^(?<condition>[^_]+)_(?<rep>\\d+)_inj(?<tech>\\d+)$\n\
+    • Plex3_F05: ^Plex(?<plex>\\d+)_F(?<fraction>\\d+)\n\
+    The preview shows what the first runs give, and how many runs match.";
+
 /// The rows of the runs as shown: filtered and sorted
 fn shown(s: &Settings, st: &DesignUi, paths: &[String], isobaric: bool, crosslinking: bool) -> Vec<usize> {
     let needle = st.filter.trim().to_lowercase();
@@ -638,9 +650,14 @@ fn toolbar(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[String], i
         if ui
             .button("Import…")
             .on_hover_text(
-                "A sample sheet (CSV or TSV with a header row: a column naming each run's file, and any of condition, \
-                 replicate, tech rep, fraction, batch, plex, type, channel, sample), a FragPipe manifest (.fp-manifest), \
-                 or an MSstats or MSstatsTMT annotation. You choose what each column is before it is applied.",
+                "A sample sheet: CSV or TSV with a header row, a column naming each run's file and any of condition, \
+                 replicate, tech rep, fraction, batch, plex, type, channel and sample. For example:\n\
+                 File,Condition,Replicate,Fraction\n\
+                 HeLa_Ctrl_R1_F01.raw,Control,1,1\n\
+                 HeLa_Ctrl_R1_F02.raw,Control,1,2\n\
+                 HeLa_KO_R1_F01.raw,KO,1,1\n\
+                 Also a FragPipe manifest (.fp-manifest), or an MSstats or MSstatsTMT annotation. You choose what each \
+                 column is before it is applied; rows find their runs by file name, with or without its extension.",
             )
             .clicked()
         {
@@ -1192,10 +1209,7 @@ fn parse_panel(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[String
         }
         // a regular expression with named groups
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Regular expression").color(theme::muted(ui))).on_hover_text(
-                "Matched against each file name without its extension. Named groups fill fields: condition, rep (bio rep), \
-                 tech, fraction, batch (or date), plex, type. Example: ^(?<date>\\d{8})_[^_]+_(?<condition>[^_]+)_(?<rep>\\d+)$",
-            );
+            ui.label(RichText::new("Regular expression").color(theme::muted(ui))).on_hover_text(REGEX_TIP);
             ui.add(
                 TextEdit::singleline(&mut st.regex)
                     .hint_text(r"^(?<date>\d{8})_[^_]+_(?<condition>[^_]+)_\d+$")
@@ -1671,7 +1685,9 @@ fn labels_panel(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[Strin
         &format!(
             "Optional: the condition each {} carries in each run. XNova's label tables then add each condition over the \
              reference, whichever label carries it: per sample, and their median over the samples. A replicate with the \
-             labels the other way round (a label swap) points the same way as the others.",
+             labels the other way round (a label swap) points the same way as the others. For example: select the \
+             forward runs, type Control and Treated in the boxes, Set labels; then select the reverse runs, Set labels \
+             the same and Swap light and heavy.",
             if linker { "linker form (light, heavy)" } else { "label" }
         ),
     );

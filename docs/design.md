@@ -24,6 +24,20 @@ The experiment design: which runs are which samples, their conditions and replic
 
 The tab adapts to the search: with isobaric labels the runs have plexes rather than conditions (the channels hold the samples, below), and the line under the title names the quantification (label-free, MS1 labels, isobaric, crosslinking, isotope-labelled linker).
 
+## Quick start: common designs
+
+Select runs first (click, drag, Shift+click, Ctrl+A), then act on them; Ctrl+Z undoes any step.
+
+1. **Label-free, the condition in the file names** (`20261212_timsTOF_KO-A_4584409.d`): Ctrl+A, then in **Parse file names** click the condition's token (`KO-A`), choose **Use as** Condition and **Apply**. Each run becomes a replicate of its condition, numbered 1, 2, ... in the order shown. Without such a token, select each condition's runs, type the condition and press **Set**.
+2. **Fractionated samples** (`HeLa_Ctrl_R1_F01.raw` ... `HeLa_Ctrl_R1_F12.raw`): select one sample's fractions and press **Fractions of one sample**, or give every run its condition, replicate and fraction at once with a regular expression: `_(?<condition>[^_]+)_R(?<rep>\d+)_F(?<fraction>\d+)$`. See [Fractionated samples](#fractionated-samples).
+3. **Injections of one sample**: select the repeated runs of one sample and press **Injections of one sample**: one biological replicate, technical replicates 1, 2, ..., each a column of its own.
+4. **Library or QC runs** that should be searched but not quantified: **Type** identify only; runs to leave out of the search: **Type** excluded.
+5. **Crosslinking with linear controls** (the same samples without crosslinker, for protein amounts): **Type** linear control. They are searched for linear peptides only and left out of the crosslink tables.
+6. **TMT and other isobaric labels**: give the runs their plex (a token of their names, or **Plex** in the box above the table), then each plex's channels their samples in the grid below the table, or let **Plan a layout…** propose a balanced layout with bridges. See [Isobaric labels](#isobaric-labels-plexes-and-channels).
+7. **SILAC with a label swap**: give the runs their conditions as usual, then, in **Labels** under the table, the condition each label carries: select the forward runs, type Control under light and Treated under heavy, **Set labels**; select the reverse runs, **Set labels** the same and **Swap light and heavy**. See [label swaps](#ms1-labels-label-swaps).
+
+Without any of this, each run is a sample of its own.
+
 ## Fractionated samples
 
 A sample separated off-line (SEC, SCX, high-pH reversed phase, ...) into fractions, each run on its own, is one sample: give its runs the same condition, biological replicate and technical replicate, and its fractions their numbers. Select a sample's runs and press **Fractions of one sample**: they take the condition typed in the box (else the first run's), the first run's replicate (else the condition's next one), and fractions 1, 2, ... in the order shown (unless they have numbers already); the **Conditions** list then says, for example, "2 sample(s) of up to 6 fractions". Setting a condition on runs whose names hold fractions (`F01`, `Fr2`) but have no fraction numbers makes each run a sample of its own, and the tab says so.
@@ -71,6 +85,35 @@ Checked on PRIDE PXD022659 (HeLa SILAC, Lys8 and Arg10, mixed at known heavy sha
 - **Conditions**: each condition's colour, runs and replicates; type a new name to rename it, or another condition's name to merge them (its replicates numbered on).
 - **Import…** a sample sheet: CSV or TSV with a header row (a column naming each run's file, and any of condition, replicate, tech rep, fraction, batch, plex, type, channel, sample), a FragPipe manifest (`.fp-manifest`), or an MSstats or MSstatsTMT annotation. You choose what each column is before it is applied; rows are matched to runs by file name, then by name without its extension, then by the one run whose name holds it. **Paste a sheet…** takes rows copied from a spreadsheet (Ctrl+V with no field selected does it at once); one column without a header fills a field of the selected runs in order.
 - **Export**: the design table (`design.tsv`), a FragPipe manifest, an MSstats or MSstatsTMT annotation, or the table on the clipboard (Ctrl+C copies the selected runs).
+
+### Regular expressions: examples
+
+A regular expression describes the parts of a name; each named group `(?<name>...)` fills the field of its name: `condition`, `rep`, `tech`, `fraction`, `batch` (or `date`), `plex` or `type`. It is matched against the name without its extension, and the preview under it shows what the first runs give.
+
+| File name | Regular expression | Gives |
+|---|---|---|
+| `20261212_timsTOF_KO-A_4584409.d` | `^(?<date>\d{8})_[^_]+_(?<condition>[^_]+)_\d+$` | batch 20261212, condition KO-A |
+| `HeLa_Ctrl_R2_F07.raw` | `_(?<condition>[^_]+)_R(?<rep>\d+)_F(?<fraction>\d+)$` | condition Ctrl, replicate 2, fraction 7 |
+| `KO_2_inj3.raw` | `^(?<condition>[^_]+)_(?<rep>\d+)_inj(?<tech>\d+)$` | condition KO, replicate 2, technical replicate 3 |
+| `Plex3_F05.raw` | `^Plex(?<plex>\d+)_F(?<fraction>\d+)` | plex 3, fraction 5 |
+| `QC_HeLa_0412.raw` | `^(?<type>QC)_` | type identify only |
+
+The building blocks: `\d` a digit, `\d+` one or more digits, `\d{8}` exactly eight, `[^_]+` everything up to the next `_`, `.*` anything, `^` and `$` the name's start and end, `(?<name>...)` a group that fills a field. A run whose name does not match keeps its fields.
+
+### Sample sheets: examples
+
+A sample sheet is a table with a header row and a row per run, from a spreadsheet saved as CSV or TSV, or copied and pasted (**Paste a sheet…**). Before it is applied, each column's meaning can be chosen, or the column left out; headers such as File, Condition, Replicate, Tech rep, Fraction, Batch, Plex and Type are recognized. A row finds its run by the file name, with or without its extension.
+
+```
+File,Condition,Replicate,Fraction,Type
+HeLa_Ctrl_R1_F01.raw,Control,1,1,sample
+HeLa_Ctrl_R1_F02.raw,Control,1,2,sample
+HeLa_KO_R1_F01.raw,KO,1,1,sample
+HeLa_KO_R1_F02.raw,KO,1,2,sample
+QC_HeLa_0412.raw,,,,QC
+```
+
+The Type column takes sample (or crosslinked), linear (a linear control), identify (or QC, library) and exclude. With isobaric labels, a sheet can also give each plex's channels their samples, as an MSstatsTMT annotation does (its `Mixture`, `Channel`, `Condition` and `BioReplicate` columns). A single column of values without a header fills one field of the selected runs, in the order shown.
 
 ## Isobaric labels: plexes and channels
 
