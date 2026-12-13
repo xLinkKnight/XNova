@@ -8,6 +8,13 @@
 //! every API request must carry this session's random token (the page gets
 //! it in its address), and requests whose `Host` or `Origin` is not this
 //! server are refused (DNS rebinding). The page also forbids being framed.
+//!
+//! It also serves results explorers too large to hold their data in one page
+//! (`open_explorer`): the page reads Parquet tables from the `explorer`
+//! folder beside it, which a browser does not allow a `file://` page to do.
+//! Their addresses carry the token in the path, since the page's own
+//! requests are relative to it, and only `explorer.html` and the files under
+//! `explorer/` are served.
 
 use super::picker;
 use super::results::{Folder, PanelSettings};
@@ -42,6 +49,8 @@ struct State {
     token: String,
     runs: RwLock<Vec<Arc<Run>>>,
     folders: RwLock<Vec<Arc<Folder>>>,
+    /// results folders whose explorer this server serves (canonical paths)
+    explorers: RwLock<Vec<PathBuf>>,
     /// runs open one at a time (a second or two each), and so do folders
     opening: Mutex<()>,
     opening_folder: Mutex<()>,
@@ -69,6 +78,7 @@ impl Server {
             token: new_token()?,
             runs: RwLock::new(Vec::new()),
             folders: RwLock::new(Vec::new()),
+            explorers: RwLock::new(Vec::new()),
             opening: Mutex::new(()),
             opening_folder: Mutex::new(()),
         });
@@ -98,6 +108,24 @@ impl Server {
     /// returns its id
     pub fn open_results(&self, folder: &Path) -> Result<u32, String> {
         open_folder(&self.state, folder).map(|f| f.id)
+    }
+
+    /// The address of a results folder's explorer: its `explorer.html`, which
+    /// reads the Parquet tables in `explorer/` from this server
+    pub fn open_explorer(&self, folder: &Path) -> Result<String, String> {
+        let folder = std::fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        if !folder.join("explorer.html").is_file() {
+            return Err(format!("{} holds no explorer.html", folder.display()));
+        }
+        let mut list = self.state.explorers.write().map_err(|_| "the server's list of explorers is unusable".to_string())?;
+        let id = match list.iter().position(|f| *f == folder) {
+            Some(i) => i,
+            None => {
+                list.push(folder);
+                list.len() - 1
+            }
+        };
+        Ok(format!("http://127.0.0.1:{}/explorer/{}/{id}/explorer.html", self.state.port, self.state.token))
     }
 
     /// The table row of a spectrum's match in an open results folder
@@ -213,6 +241,23 @@ fn respond(request: tiny_http::Request, status: u16, kind: &str, body: Vec<u8>, 
     let _ = request.respond(response);
 }
 
+/// A results explorer's page holds its scripts and styles (no other site's);
+/// it reads only from this server
+const EXPLORER_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; \
+                            connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+/// A file of a results explorer, streamed from disk
+fn respond_file(request: tiny_http::Request, kind: &str, file: std::fs::File) {
+    let response = tiny_http::Response::from_file(file)
+        .with_header(header("Content-Type", kind))
+        .with_header(header("Cache-Control", "no-store"))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
+        .with_header(header("Referrer-Policy", "no-referrer"))
+        .with_header(header("X-Frame-Options", "DENY"))
+        .with_header(header("Content-Security-Policy", EXPLORER_CSP));
+    let _ = request.respond(response);
+}
+
 fn respond_json(request: tiny_http::Request, value: &Value) {
     respond(request, 200, "application/json", serde_json::to_vec(value).unwrap_or_default(), &[]);
 }
@@ -278,6 +323,8 @@ fn content_type(name: &str) -> &'static str {
         "css" => "text/css; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "json" => "application/json; charset=utf-8",
+        "parquet" => "application/vnd.apache.parquet",
         _ => "application/octet-stream",
     }
 }
@@ -302,6 +349,9 @@ fn handle(state: &State, mut request: tiny_http::Request) {
     }
     let (path, params) = split_url(request.url());
     let path = path.trim_start_matches('/').to_string();
+    if let Some(rest) = path.strip_prefix("explorer/") {
+        return explorer_file(state, request, rest);
+    }
     let Some(api) = path.strip_prefix("api/").map(String::from) else {
         let name = if path.is_empty() { "index.html" } else { path.as_str() };
         return match page_file(name) {
@@ -324,6 +374,34 @@ fn handle(state: &State, mut request: tiny_http::Request) {
         Ok(Reply::Bytes(kind, bytes, extra)) => respond(request, 200, kind, bytes, &extra),
         Err((status, message)) => fail(request, status, &message),
     }
+}
+
+/// `/explorer/<token>/<id>/<file>`: a file of an explorer opened with
+/// `open_explorer`
+fn explorer_file(state: &State, request: tiny_http::Request, rest: &str) {
+    let mut parts = rest.splitn(3, '/');
+    let (token, id, file) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    if token != state.token {
+        return fail(request, 403, "missing or wrong session token: open the results explorer from XNova again");
+    }
+    let folder = id.parse::<usize>().ok().and_then(|i| state.explorers.read().ok()?.get(i).cloned());
+    match folder.and_then(|folder| explorer_path(&folder, file)).and_then(|path| std::fs::File::open(path).ok()) {
+        Some(f) => respond_file(request, content_type(file), f),
+        None => fail(request, 404, "not found"),
+    }
+}
+
+/// `explorer.html` or a file under `explorer/` in a (canonical) results
+/// folder: nothing else in it, and nothing outside it
+fn explorer_path(folder: &Path, file: &str) -> Option<PathBuf> {
+    let parts: Vec<&str> = file.split('/').collect();
+    let allowed = file == "explorer.html" || (parts.len() >= 2 && parts[0] == "explorer");
+    let clean = parts.iter().all(|p| !p.is_empty() && *p != "." && *p != ".." && !p.contains(['\\', ':', '\0']));
+    if !allowed || !clean {
+        return None;
+    }
+    let path = std::fs::canonicalize(parts.iter().fold(folder.to_path_buf(), |p, c| p.join(c))).ok()?;
+    (path.starts_with(folder) && path.is_file()).then_some(path)
 }
 
 enum Reply {
@@ -822,6 +900,47 @@ mod test {
     }
 
     #[test]
+    fn an_explorer_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("xnova-explorer-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("explorer").join("runs")).unwrap();
+        std::fs::write(dir.join("explorer.html"), "<html>the page</html>").unwrap();
+        std::fs::write(dir.join("explorer").join("manifest.json"), "{}").unwrap();
+        std::fs::write(dir.join("explorer").join("runs").join("part-00000.parquet"), "PAR1 PAR1").unwrap();
+        std::fs::write(dir.join("results.json"), "{}").unwrap();
+        let server = Server::start().unwrap();
+        let (port, token) = (server.state.port, server.state.token.clone());
+        let host = format!("127.0.0.1:{port}");
+        let url = server.open_explorer(&dir).unwrap();
+        assert!(url.ends_with("/0/explorer.html") && url.contains(&token), "{url}");
+        assert_eq!(server.open_explorer(&dir).unwrap(), url, "the same folder keeps its address");
+        assert!(server.open_explorer(&dir.join("explorer")).is_err(), "no explorer.html there");
+        let base = format!("/explorer/{token}/0");
+        let page = get(port, &format!("{base}/explorer.html"), &host, None);
+        assert!(page.starts_with("HTTP/1.1 200") && page.contains("the page") && page.contains("script-src 'unsafe-inline'"), "{page}");
+        let manifest = get(port, &format!("{base}/explorer/manifest.json"), &host, None);
+        assert!(manifest.starts_with("HTTP/1.1 200") && manifest.contains("application/json"), "{manifest}");
+        assert!(get(port, &format!("{base}/explorer/runs/part-00000.parquet"), &host, None).contains("PAR1 PAR1"));
+        // the page and its folder only: not the results beside them, nothing above
+        for path in [
+            format!("{base}/results.json"),
+            format!("{base}/explorer/../results.json"),
+            format!("{base}/explorer/%2e%2e/results.json"),
+            format!("{base}/explorer/..%5Cresults.json"),
+            format!("{base}/explorer"),
+            format!("{base}/explorer/runs"),
+            format!("/explorer/{token}/1/explorer.html"),
+        ] {
+            assert!(get(port, &path, &host, None).starts_with("HTTP/1.1 404"), "{path}");
+        }
+        // another token, or another host name: refused
+        assert!(get(port, &format!("/explorer/{token}x/0/explorer.html"), &host, None).starts_with("HTTP/1.1 403"));
+        assert!(get(port, &format!("{base}/explorer.html"), &format!("evil.example:{port}"), None).starts_with("HTTP/1.1 403"));
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn base64_of_floats() {
         assert_eq!(base64_f32(&[]), "");
         assert_eq!(base64_f32(&[1.0]), "AACAPw==");
@@ -830,7 +949,8 @@ mod test {
 
     /// Serve the viewer until stopped, for trying the page in a browser:
     /// `XNOVA_RAWVIEW_SECONDS=600 cargo test -p sage-gui serve_raw_viewer -- --ignored --nocapture`
-    /// (`XNOVA_RAWVIEW_RESULTS`: a results folder opened first)
+    /// (`XNOVA_RAWVIEW_RESULTS`: a results folder opened first;
+    /// `XNOVA_EXPLORER_FOLDER`: a results folder whose explorer is served)
     #[test]
     #[ignore]
     fn serve_raw_viewer() {
@@ -841,6 +961,9 @@ mod test {
             extra.push(("results", id.to_string()));
         }
         println!("{}", server.url(&extra));
+        if let Some(folder) = std::env::var_os("XNOVA_EXPLORER_FOLDER") {
+            println!("{}", server.open_explorer(Path::new(&folder)).unwrap());
+        }
         let seconds: u64 = std::env::var("XNOVA_RAWVIEW_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
         std::thread::sleep(std::time::Duration::from_secs(seconds));
     }

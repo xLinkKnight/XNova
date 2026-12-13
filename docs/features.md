@@ -1,5 +1,5 @@
 <!-- nav -->
-[Guide](README.md) · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Design](design.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · **What XNova does** · [Benchmarks](benchmark.md)
+[Guide](README.md) · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Design](design.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · [Results explorer](explorer.md) · **What XNova does** · [Benchmarks](benchmark.md)
 <!-- /nav -->
 
 # What XNova does
@@ -214,5 +214,5 @@ Sage's anonymous usage statistics are off unless you tick **send anonymous usage
 - Built-in support for reading gzipped-mzML files
 
 <!-- pager -->
-← [Raw-data viewer](raw-data-viewer.md) · [Guide](README.md) · [Benchmarks](benchmark.md) →
+← [Results explorer](explorer.md) · [Guide](README.md) · [Benchmarks](benchmark.md) →
 <!-- /pager -->

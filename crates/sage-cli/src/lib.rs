@@ -1,4 +1,5 @@
 pub mod alloc;
+pub mod explorer;
 pub mod input;
 pub mod memory;
 pub mod output;

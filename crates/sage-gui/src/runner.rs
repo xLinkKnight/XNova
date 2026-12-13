@@ -236,6 +236,33 @@ fn read_lines(source: impl Read, push: &(dyn Fn(String) + Sync)) {
     }
 }
 
+/// `sage.exe --explorer <folder>`: the results explorer of a folder searched
+/// before; the page's path, or what went wrong
+pub fn write_explorer(sage: &Path, folder: &Path) -> Result<PathBuf, String> {
+    if !sage.is_file() {
+        return Err(format!("sage.exe was not found ({})", sage.display()));
+    }
+    let mut cmd = Command::new(sage);
+    cmd.arg("--explorer").arg(folder);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().map_err(|e| format!("sage.exe did not start ({e})"))?;
+    let page = folder.join("explorer.html");
+    if out.status.success() && page.is_file() {
+        return Ok(page);
+    }
+    let text = String::from_utf8_lossy(&out.stderr);
+    if text.contains("--explorer") || text.contains("unexpected argument") {
+        return Err("this sage.exe is too old to write the explorer: use the sage.exe of this XNova".into());
+    }
+    let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no message").trim().to_string();
+    Err(format!("sage.exe could not write it: {last}"))
+}
+
 /// `sage.exe` next to this program (both are built into `target\release`,
 /// and released in one folder)
 pub fn find_sage() -> Option<PathBuf> {
@@ -466,6 +493,13 @@ mod raw_conversion_test {
 #[cfg(test)]
 mod sage_exe_tests {
     use super::*;
+
+    /// The explorer needs a sage.exe; without one the message says so
+    #[test]
+    fn the_explorer_needs_sage() {
+        let err = write_explorer(Path::new("Z:\\no\\sage.exe"), Path::new("Z:\\no\\results")).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+    }
 
     #[test]
     fn sage_versions_are_read() {

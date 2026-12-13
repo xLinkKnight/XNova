@@ -59,6 +59,11 @@ pub struct Search {
     #[serde(skip_serializing)]
     pub write_annotator: bool,
 
+    /// Write `explorer.html`, the results explorer (on unless
+    /// `"write_explorer": false` or `--no-explorer`)
+    #[serde(skip_serializing)]
+    pub write_explorer: bool,
+
     #[serde(skip_serializing)]
     pub annotate_matches: bool,
 
@@ -124,6 +129,7 @@ pub struct Input {
     pub write_pin: Option<bool>,
     pub write_report: Option<bool>,
     pub write_annotator: Option<bool>,
+    pub write_explorer: Option<bool>,
     pub score_type: Option<ScoreType>,
     /// `true` for the built-in diagnostic ions, or a list of ions
     pub diagnostic_ions: Option<sage_core::diagnostic::DiagnosticIonsConfig>,
@@ -365,6 +371,9 @@ impl Input {
         }
         if matches.get_flag("write-annotator") {
             input.write_annotator = Some(true);
+        }
+        if matches.get_flag("no-explorer") {
+            input.write_explorer = Some(false);
         }
         if matches.get_flag("annotate-matches") {
             input.annotate_matches = Some(true);
@@ -720,6 +729,7 @@ impl Input {
             bruker_config: self.bruker_config.unwrap_or_default(),
             write_report: self.write_report.unwrap_or(false),
             write_annotator: self.write_annotator.unwrap_or(false),
+            write_explorer: self.write_explorer.unwrap_or(true),
             protein_grouping: self.protein_grouping.unwrap_or(true),
             protein_grouping_peptide_fdr: self.protein_grouping_peptide_fdr.unwrap_or(0.01),
             crosslink: self.crosslink,

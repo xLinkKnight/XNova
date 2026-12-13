@@ -1,5 +1,5 @@
 <!-- nav -->
-**Guide** · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Design](design.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · [What XNova does](features.md) · [Benchmarks](benchmark.md)
+**Guide** · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Design](design.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · [Results explorer](explorer.md) · [What XNova does](features.md) · [Benchmarks](benchmark.md)
 <!-- /nav -->
 
 # XNova user guide
@@ -25,6 +25,7 @@ A tour of `sage-gui`, XNova's desktop app, page by page: what each tab is for, a
 | [Progress](progress.md) | a search as it runs: its steps, its log and its report |
 | [Annotated spectra](annotated-spectra.md) | every match's annotated spectrum, the crosslink plot, the protein network, the FDR figures and xiVIEW |
 | [Raw-data viewer](raw-data-viewer.md) | timsTOF and Thermo runs in your web browser, with every match on its raw data |
+| [Results explorer](explorer.md) | every search's `explorer.html`: the experiment, its LC and MS methods and design (change conditions, leave samples out), QC over acquisition time, proteins, peptides and crosslinks, and comparisons, PCA and heat maps with figures for publication |
 
 Also: [what XNova does](features.md), its [benchmarks](benchmark.md), [CROSSLINKING.md](../CROSSLINKING.md) (every crosslink option and output, in detail) and [SILAC.md](../SILAC.md).
 

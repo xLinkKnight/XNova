@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="XNova">
+<!--XNOVA:MODE-->
+<title><!--XNOVA:TITLE--></title>
+<style>/*XNOVA:CSS*/</style>
+</head>
+<body data-theme="dark">
+<canvas id="bg" aria-hidden="true"></canvas>
+<div id="boot"><div><div class="ring"></div>Opening the results...</div></div>
+
+<div class="app hidden" id="app">
+  <aside class="side">
+    <div class="panel glass">
+      <div class="brand"><div class="logo">X</div><div><b>XNova</b><small>Results explorer</small></div></div>
+      <nav class="nav" id="nav"></nav>
+      <div class="foot" id="sidefoot"></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="top glass">
+      <div class="crumb"><span id="crumbpage">Overview</span><span class="faint">/</span><b id="title" contenteditable="true" spellcheck="false" title="The experiment's name: click to change it"></b></div>
+      <div class="search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="q" placeholder="Search proteins, genes, peptides, crosslinks, runs" autocomplete="off" spellcheck="false">
+        <kbd>/</kbd>
+        <div class="results glass hidden" id="qres"></div>
+      </div>
+      <button class="btn icon" id="themebtn" title="Light or dark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+      <button class="btn icon" id="motionbtn" title="Pause or play the background"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="8" cy="9" r="4"/><circle cx="16" cy="15" r="5"/></svg></button>
+    </header>
+
+    <section class="page" id="page-overview"></section>
+    <section class="page" id="page-experiment"></section>
+    <section class="page" id="page-qc"></section>
+    <section class="page" id="page-proteins"></section>
+    <section class="page" id="page-peptides"></section>
+    <section class="page" id="page-crosslinks"></section>
+    <section class="page" id="page-compare"></section>
+    <section class="page" id="page-multivariate"></section>
+    <section class="page" id="page-distributions"></section>
+  </main>
+</div>
+
+<aside class="drawer glass" id="figdrawer" aria-label="Figure editor"></aside>
+<aside class="drawer wide glass" id="detail" aria-label="Details"></aside>
+<div id="tip" role="tooltip"></div>
+<div id="toasts"></div>
+
+<script id="xnova-data" type="application/gzip-base64">XNOVA:DATA</script>
+<script>/*XNOVA:JS*/</script>
+</body>
+</html>

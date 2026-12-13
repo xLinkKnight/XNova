@@ -1222,6 +1222,9 @@ impl Runner {
         sage_cloudpath::write_bytes_sync(&path, bytes)?;
         self.parameters.output_paths.push(path);
         part.done();
+        if self.parameters.write_explorer {
+            crate::explorer::after_search(&self.parameters);
+        }
         // the settings, files and checks for people; results.json has them as JSON
         crate::summary::to_log(&self.parameters);
 

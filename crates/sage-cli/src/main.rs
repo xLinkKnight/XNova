@@ -46,7 +46,7 @@ fn cli() -> Command {
         .about("\u{1F52E} Sage \u{1F9D9} - Proteomics searching so fast it feels like magic!")
         .arg(
             Arg::new("parameters")
-                .required_unless_present("gpu-info")
+                .required_unless_present_any(["gpu-info", "explorer"])
                 .value_parser(clap::builder::NonEmptyStringValueParser::new())
                 .help("Path to configuration parameters (JSON file)")
                 .value_hint(ValueHint::FilePath),
@@ -113,6 +113,23 @@ fn cli() -> Command {
                 .long("write-report")
                 .action(clap::ArgAction::SetTrue)
                 .help("Write `.html` report file"),
+        )
+        .arg(
+            Arg::new("explorer")
+                .long("explorer")
+                .value_name("RESULTS_FOLDER")
+                .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                .value_hint(ValueHint::DirPath)
+                .help(
+                    "Write the results explorer (explorer.html) for a results folder searched \
+                     before, from its results.json and tables, and exit",
+                ),
+        )
+        .arg(
+            Arg::new("no-explorer")
+                .long("no-explorer")
+                .action(clap::ArgAction::SetTrue)
+                .help("Do not write the results explorer (explorer.html) at the end of the search"),
         )
         .arg(
             Arg::new("write-annotator")
@@ -216,6 +233,12 @@ fn run(matches: ArgMatches) -> anyhow::Result<()> {
 
     if matches.get_flag("gpu-info") {
         gpu_info();
+        return Ok(());
+    }
+
+    if let Some(folder) = matches.get_one::<String>("explorer") {
+        let path = sage_cli::explorer::rebuild(std::path::Path::new(folder))?;
+        println!("{}", path.display());
         return Ok(());
     }
 

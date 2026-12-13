@@ -1,5 +1,5 @@
 <!-- nav -->
-[Guide](README.md) · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Design](design.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · **Raw-data viewer** · [What XNova does](features.md) · [Benchmarks](benchmark.md)
+[Guide](README.md) · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Design](design.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · **Raw-data viewer** · [Results explorer](explorer.md) · [What XNova does](features.md) · [Benchmarks](benchmark.md)
 <!-- /nav -->
 
 # Raw-data viewer
@@ -45,5 +45,5 @@ Its best crosslink in its raw data: the precursor in its MS1 frame within its io
 See [what XNova does](features.md#raw-data-viewer-timstof-and-thermo-runs-and-every-match-in-its-raw-data) for more.
 
 <!-- pager -->
-← [Annotated spectra](annotated-spectra.md) · [Guide](README.md) · [What XNova does](features.md) →
+← [Annotated spectra](annotated-spectra.md) · [Guide](README.md) · [Results explorer](explorer.md) →
 <!-- /pager -->

@@ -307,6 +307,10 @@ struct SageGui {
     /// The last raw-data viewer message: (error?, text), and its page
     rawview_message: Option<(bool, String)>,
     rawview_page: Option<String>,
+    /// A results folder's explorer being written by sage.exe (`--explorer`): its page
+    explorer_loading: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    /// The last results-explorer message: (error?, text)
+    explorer_message: Option<(bool, String)>,
     /// Whether to look for a new XNova version, and what was found (update.rs)
     updates: update::Updates,
 }
@@ -448,6 +452,8 @@ impl SageGui {
             rawview_loading: None,
             rawview_message: None,
             rawview_page: None,
+            explorer_loading: None,
+            explorer_message: None,
             updates: update::Updates::load(),
         };
         if let Some(state) = state_path()
@@ -647,16 +653,13 @@ impl SageGui {
         if self.rawview_loading.is_some() {
             return;
         }
-        if self.rawview.is_none() {
-            match rawview::server::Server::start() {
-                Ok(server) => self.rawview = Some(std::sync::Arc::new(server)),
-                Err(e) => {
-                    self.rawview_message = Some((true, e));
-                    return;
-                }
+        let server = match self.local_server() {
+            Ok(server) => server,
+            Err(e) => {
+                self.rawview_message = Some((true, e));
+                return;
             }
-        }
-        let Some(server) = self.rawview.clone() else { return };
+        };
         let theme = if self.dark { "dark" } else { "light" }.to_string();
         let Some(folder) = folder.map(Path::to_path_buf) else {
             let url = server.url(&[("theme", theme)]);
@@ -681,6 +684,17 @@ impl SageGui {
         self.rawview_message = Some((false, "Raw-data viewer: reading the results…".into()));
     }
 
+    /// XNova's local web server (the raw-data viewer, and results explorers
+    /// that read their tables from a folder), started when first needed
+    fn local_server(&mut self) -> Result<std::sync::Arc<rawview::server::Server>, String> {
+        if let Some(server) = &self.rawview {
+            return Ok(server.clone());
+        }
+        let server = std::sync::Arc::new(rawview::server::Server::start()?);
+        self.rawview = Some(server.clone());
+        Ok(server)
+    }
+
     /// A results folder read for the raw-data viewer: open its page
     fn poll_rawview(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.rawview_loading else { return };
@@ -703,6 +717,77 @@ impl SageGui {
             Err(e) => (true, format!("Raw-data viewer: your web browser did not open ({e}): open the page with the link")),
         });
         self.rawview_page = Some(url);
+    }
+
+    /// Open a results folder's explorer (`explorer.html`) in the web
+    /// browser; sage.exe writes it first for a folder searched before it
+    /// existed, or searched again since
+    fn open_explorer(&mut self, folder: &Path) {
+        if self.explorer_loading.is_some() {
+            return;
+        }
+        let page = folder.join("explorer.html");
+        let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let fresh = match (modified(&page), modified(&folder.join("results.json"))) {
+            (Some(page), Some(results)) => page >= results,
+            _ => false,
+        };
+        if fresh {
+            self.show_explorer(&page);
+            return;
+        }
+        let (sage, folder) = (PathBuf::from(&self.sage_exe), folder.to_path_buf());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(runner::write_explorer(&sage, &folder));
+        });
+        self.explorer_loading = Some(rx);
+        self.explorer_message = Some((false, "Results explorer: writing explorer.html…".into()));
+    }
+
+    /// sage.exe has written a folder's explorer: open it
+    fn poll_explorer(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.explorer_loading else { return };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.explorer_loading = None;
+                match result {
+                    Ok(page) => self.show_explorer(&page),
+                    Err(e) => self.explorer_message = Some((true, format!("Results explorer: {e}"))),
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(200)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.explorer_loading = None,
+        }
+    }
+
+    fn show_explorer(&mut self, page: &Path) {
+        // a large experiment's page reads its tables from the folder beside
+        // it, which a browser allows over http only: through the local server
+        if explorer_reads_folder(page) {
+            let folder = page.parent().unwrap_or(Path::new("."));
+            let url = self.local_server().and_then(|server| server.open_explorer(folder));
+            self.explorer_message = Some(match url.and_then(|url| open_url(&url).map_err(|e| format!("your web browser did not open ({e})"))) {
+                Ok(()) => (false, "Results explorer opened in your web browser (it reads its tables through XNova: keep XNova open while you use it)".into()),
+                Err(e) => (true, format!("Results explorer: {e}")),
+            });
+            return;
+        }
+        self.explorer_message = Some(match open_url(&file_url(page)) {
+            Ok(()) => (false, "Results explorer opened in your web browser".into()),
+            Err(e) => (true, format!("Results explorer: your web browser did not open ({e}); open {} yourself", page.display())),
+        });
+    }
+
+    /// The last results-explorer message
+    fn explorer_status(&self, ui: &mut Ui) {
+        if self.explorer_loading.is_some() {
+            ui.spinner();
+        }
+        if let Some((error, text)) = &self.explorer_message {
+            let color = if *error { theme::status_of(ui).bad } else { theme::muted(ui) };
+            ui.label(RichText::new(text).color(color).small());
+        }
     }
 
     /// The last raw-data viewer message and a link to its page
@@ -1101,6 +1186,7 @@ impl SageGui {
         self.follow_job(ctx);
         self.poll_xiview(ctx);
         self.poll_rawview(ctx);
+        self.poll_explorer(ctx);
         // a new XNova version: asked once at start, after the user's yes
         self.updates.poll();
         self.updates.start(ctx);
@@ -1267,9 +1353,20 @@ impl SageGui {
                 {
                     self.open_rawview(Some(Path::new(&out)), None);
                 }
+                if ui
+                    .add_enabled(
+                        !running && self.explorer_loading.is_none() && Path::new(&out).join("results.json").is_file(),
+                        egui::Button::new("Open results explorer"),
+                    )
+                    .on_hover_text(EXPLORER_TIP)
+                    .clicked()
+                {
+                    self.open_explorer(Path::new(&out));
+                }
                 if self.tab != Tab::Viewer {
                     self.xiview_status(ui);
                     self.rawview_status(ui);
+                    self.explorer_status(ui);
                 }
                 if let Some(job) = &self.job {
                     use theme::StepMark;
@@ -1853,6 +1950,8 @@ impl SageGui {
         let xiview_ready = self.xiview_loading.is_none();
         let mut rawview_open: Option<PathBuf> = None;
         let rawview_ready = self.rawview_loading.is_none();
+        let mut explorer_open: Option<PathBuf> = None;
+        let explorer_ready = self.explorer_loading.is_none();
         let running = t.state == progress::State::Running;
         // keep clear of the scroll bar on the right
         ui.set_max_width(ui.available_width() - 20.0);
@@ -2038,6 +2137,14 @@ impl SageGui {
                 {
                     rawview_open = Some(PathBuf::from(&out));
                 }
+                if Path::new(&out).join("results.json").is_file()
+                    && ui
+                        .add_enabled(explorer_ready, egui::Button::new("Open results explorer"))
+                        .on_hover_text(EXPLORER_TIP)
+                        .clicked()
+                {
+                    explorer_open = Some(PathBuf::from(&out));
+                }
             });
         }
 
@@ -2060,6 +2167,9 @@ impl SageGui {
         }
         if let Some(out) = rawview_open {
             self.open_rawview(Some(&out), None);
+        }
+        if let Some(out) = explorer_open {
+            self.open_explorer(&out);
         }
     }
 
@@ -3930,6 +4040,36 @@ const XIVIEW_TIP: &str = "Show the crosslinks of this results folder in xiVIEW (
     J. Mol. Biol. 2024, doi:10.1016/j.jmb.2024.168656), xiSPEC (Kolbowski et al., Nucleic Acids Res. 2018) and \
     xiNET (Combe et al., Mol. Cell. Proteomics 2015) when you use them; see the README.";
 
+const EXPLORER_TIP: &str = "Open this results folder's explorer (explorer.html) in your web browser: the experiment, \
+    its LC and MS methods and design, QC over acquisition time, proteins, peptides and crosslinks, and statistics \
+    (comparisons with volcano plots, PCA, correlation and heat maps) with figures you can edit and download. \
+    Change conditions or leave samples out there and every statistic follows. One file: it works offline and can be \
+    shared. Every search writes it; for a folder searched before, XNova writes it first.";
+
+/// A local file as a `file:///` address for the web browser
+/// Does an explorer page read its data from the `explorer` folder beside it
+/// (a large experiment), rather than hold them? Said near its start.
+fn explorer_reads_folder(page: &Path) -> bool {
+    let mut head = [0u8; 4096];
+    let n = std::fs::File::open(page).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+    String::from_utf8_lossy(&head[..n]).contains(r#"<meta name="xnova-data" content="folder">"#)
+}
+
+fn file_url(path: &Path) -> String {
+    let text = path.display().to_string().replace('\\', "/");
+    let mut url = String::from("file:///");
+    for c in text.trim_start_matches('/').chars() {
+        match c {
+            ' ' => url.push_str("%20"),
+            '#' => url.push_str("%23"),
+            '%' => url.push_str("%25"),
+            '?' => url.push_str("%3F"),
+            _ => url.push(c),
+        }
+    }
+    url
+}
+
 /// Open a web page in the default web browser: the browser registered for
 /// http (Windows: Settings > Apps > Default apps), started with the page;
 /// if that fails, the system's URL handler
@@ -4708,6 +4848,34 @@ impl Default for Watch {
 
 /// Screenshots of settings tabs, rendered off-screen:
 /// `SAGE_GUI_FIGURES=<folder> cargo test -p sage-gui screenshots -- --ignored`
+#[cfg(test)]
+mod explorer_tests {
+    use super::*;
+
+    /// A large experiment's explorer is told apart by its head
+    #[test]
+    fn explorer_pages_that_read_a_folder() {
+        let dir = std::env::temp_dir().join(format!("xnova-explorer-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("explorer.html");
+        std::fs::write(&page, "<!doctype html><head><meta name=\"xnova-data\" content=\"folder\"></head>").unwrap();
+        assert!(explorer_reads_folder(&page));
+        std::fs::write(&page, "<!doctype html><head><meta name=\"xnova-data\" content=\"embedded\"></head>").unwrap();
+        assert!(!explorer_reads_folder(&page));
+        assert!(!explorer_reads_folder(&dir.join("missing.html")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A results page's address for the web browser: spaces and # escaped
+    #[test]
+    fn file_urls_for_the_browser() {
+        assert_eq!(
+            file_url(Path::new("C:\\Users\\me\\My results #1\\explorer.html")),
+            "file:///C:/Users/me/My%20results%20%231/explorer.html"
+        );
+    }
+}
+
 #[cfg(test)]
 mod screenshots {
     use super::*;

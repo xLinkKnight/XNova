@@ -41,6 +41,15 @@ regex = "1.0"
 ryu = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# the results explorer: its data gzip-compressed and base64-encoded in the page
+flate2 = "1"
+base64 = "0.13"
+# the results explorer's tables as Parquet (already built for timsrust's
+# file manager; same version, gzip only)
+parquet = { version = "57.3.1", default-features = false, features = ["flate2-zlib-rs"] }
+# the results explorer: a Thermo run's acquisition time, scans and method
+# (already built for sage-cloudpath; same version)
+sage-plus-raw = "0.2.0"
 sysinfo = "0.29"
 url = "2.0"
 maud = "0.27.0"

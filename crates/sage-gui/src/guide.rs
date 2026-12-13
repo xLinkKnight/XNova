@@ -134,7 +134,7 @@ fn fill_between(page: &Path, start: &str, end: &str, content: &str) {
 
 /// The guide's pages in order, with their titles in the navigation line at
 /// the top of each page
-const PAGES: [(&str, &str); 14] = [
+const PAGES: [(&str, &str); 15] = [
     ("README.md", "Guide"),
     ("files.md", "Files"),
     ("database.md", "Database & enzyme"),
@@ -147,6 +147,7 @@ const PAGES: [(&str, &str); 14] = [
     ("progress.md", "Progress"),
     ("annotated-spectra.md", "Annotated spectra"),
     ("raw-data-viewer.md", "Raw-data viewer"),
+    ("explorer.md", "Results explorer"),
     ("features.md", "What XNova does"),
     ("benchmark.md", "Benchmarks"),
 ];
