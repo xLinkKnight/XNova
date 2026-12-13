@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v2.7.0] - 2026-12-13
 
 ### Added
 - **Design tab** (after Quantification): the experiment design of the Files tab's runs in a table made for hundreds of them. Select runs by click, drag, Shift+click, Ctrl+click or Ctrl+A (with a filter and "only runs not assigned yet"), then set their condition, biological replicate (numbered on as runs join a condition; fractions that follow each other stay one sample), technical replicate, fraction, batch, plex or type; double-click a cell to type; right-click for a run's menu. Undo (Ctrl+Z), redo (Ctrl+Y) and reset cover every change. **Parse file names**: click a token of a run's name to pick that position in every selected run (delimiters `_`, `-`, space, `.` and others; letters and digits apart; counted from the end; the folder's name), with suggestions of what each position holds (a date, a condition, replicates, fractions, plexes, run numbers) and regular expressions with named groups. Conditions can be renamed and merged. Sample sheets come in from CSV or TSV files, the clipboard, FragPipe manifests and MSstats or MSstatsTMT annotations (each column's meaning chosen before it is applied), and go out as `design.tsv`, a FragPipe manifest or an MSstats or MSstatsTMT annotation. The guide has a page for it (`docs/design.md`).
@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Channel check after the search** (`tmt-report/channel_qc.tsv`; crosslink searches also `channel_qc_crosslinks.tsv`): each channel's summed reporters (its loading) against the median of its plex's sample channels'; a sample channel under 10% (empty, or the wrong label type), one over 5 times (a carrier channel left in) and a channel marked empty that holds over 30% are named in the log. On PRIDE PXD005486 (TMT-10) the channels lay between 0.91 and 1.12 of the plex's median; 127N marked empty (96%), or a search as TMT-11 (131C, 2%), each flagged its one channel.
 
 ### Changed
+- **The guide and the hover hints explain with examples:** the Modifications table column by column (targets and their termini, masses, names, neutral losses, how a modification is searched), the motif syntax with six motifs (N-glycosylation sequon, proline-directed, basophilic, acidic, SUMO, RGG), common setups (phospho, TMT, N-glycosites, ubiquitin remnants, protein N-terminal acetyl, pyro-Glu); the Design tab's common designs step by step, regular expressions and sample sheets; enzymes and custom enzyme rules; your own crosslinker.
 - The experiment design and the plexes' channels moved from the Quantification tab to the Design tab; the Quantification tab says what the design holds, with a button to open it.
 - FragPipe-Analyst's `experiment_annotation.tsv` needs one replicate number per column: with technical replicates the columns of a condition are numbered 1, 2, ... there (`MSstats.csv` and `design.tsv` keep them technical replicates).
 
