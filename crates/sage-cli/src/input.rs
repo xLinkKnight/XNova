@@ -266,6 +266,9 @@ pub struct QuantOptions {
     pub lfq_options: Option<LfqOptions>,
     /// The experiment design: each run's experiment and replicate
     pub experiments: Option<Vec<sage_core::ms1quant::proteins::RunDesign>>,
+    /// The condition label ratios are taken over (each run's `labels` say
+    /// which label carries it); unset, the light label's in the first run
+    pub reference_condition: Option<String>,
 }
 
 #[derive(Serialize, Default, Clone)]
@@ -286,6 +289,9 @@ pub struct QuantSettings {
     /// Each run's experiment and replicate (runs not listed: their own experiment)
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub experiments: Vec<sage_core::ms1quant::proteins::RunDesign>,
+    /// The condition label ratios are taken over (`quant.reference_condition`)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reference_condition: String,
 }
 
 impl From<QuantOptions> for QuantSettings {
@@ -303,6 +309,7 @@ impl From<QuantOptions> for QuantSettings {
             formula,
             unimod_formulas,
             experiments: value.experiments.unwrap_or_default(),
+            reference_condition: value.reference_condition.map(|r| r.trim().to_string()).unwrap_or_default(),
         }
     }
 }

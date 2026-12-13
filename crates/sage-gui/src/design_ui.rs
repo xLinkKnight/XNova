@@ -33,6 +33,7 @@ enum Column {
     Fraction,
     Batch,
     Plex,
+    Labels,
 }
 
 impl Column {
@@ -46,6 +47,7 @@ impl Column {
             Column::Fraction => "Fraction",
             Column::Batch => "Batch",
             Column::Plex => "Plex",
+            Column::Labels => "Labels",
         }
     }
 
@@ -59,6 +61,7 @@ impl Column {
             Column::Fraction => Some(Field::Fraction),
             Column::Batch => Some(Field::Batch),
             Column::Plex => Some(Field::Plex),
+            Column::Labels => None,
         }
     }
 
@@ -70,6 +73,7 @@ impl Column {
             Column::BioRep | Column::TechRep | Column::Fraction => 68.0,
             Column::Batch => 100.0,
             Column::Plex => 110.0,
+            Column::Labels => 190.0,
         }
     }
 
@@ -90,16 +94,53 @@ impl Column {
                 when a condition is set.",
             Column::Batch => "The batch (acquisition day, column, ...), for the statistics.",
             Column::Plex => "The isobaric plex: the runs (fractions) of one plex share it.",
+            Column::Labels => "MS1 labelling: the condition each label carries in the run (L light, M medium, H heavy), so \
+                that ratios keep one direction when a replicate has the labels the other way round. Set them in Labels, \
+                below the table.",
         }
     }
 }
 
-fn columns(isobaric: bool) -> Vec<Column> {
+fn columns(isobaric: bool, labelled: bool) -> Vec<Column> {
     if isobaric {
         vec![Column::Run, Column::Type, Column::Plex, Column::Fraction, Column::TechRep, Column::Batch]
+    } else if labelled {
+        vec![Column::Run, Column::Type, Column::Condition, Column::BioRep, Column::Labels, Column::TechRep, Column::Fraction, Column::Batch]
     } else {
         vec![Column::Run, Column::Type, Column::Condition, Column::BioRep, Column::TechRep, Column::Fraction, Column::Batch]
     }
+}
+
+/// MS1 labelling: the labels a run's conditions can sit on (SILAC or
+/// dimethyl channels, else an isotope-labelled linker's light and heavy
+/// forms), as sage.exe's label tables name them; empty without, and with
+/// isobaric labels (hyperplexing has the plex grid's lanes)
+pub(crate) fn label_names(s: &Settings) -> Vec<String> {
+    if s.tmt != Tmt::None {
+        return Vec::new();
+    }
+    if s.labels.enabled {
+        return s.labels.core().map(|c| c.names()).unwrap_or_default();
+    }
+    if s.crosslink.enabled && s.crosslink.heavy_linker {
+        return vec!["light".into(), "heavy".into()];
+    }
+    Vec::new()
+}
+
+/// A label's letter in the runs' table (`L`, `M`, `H`)
+fn label_letter(label: &str) -> String {
+    label.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default()
+}
+
+/// What sage.exe will make of the runs' labels: the samples' label
+/// conditions, as its label tables take them (the label-free design)
+fn label_conditions_of(s: &Settings, files: &[String], names: &[String]) -> Option<(sage_core::ms1quant::proteins::Design, sage_core::ms1quant::proteins::LabelConditions)> {
+    use sage_core::ms1quant::proteins::{design, label_conditions, RunDesign};
+    let rows: Vec<RunDesign> = serde_json::from_value(serde_json::Value::Array(s.design.to_json(files, false))).ok()?;
+    let d = design(files, &rows);
+    let lc = label_conditions(&d, files, &rows, names, &s.reference_condition)?;
+    Some((d, lc))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +216,8 @@ pub struct DesignUi {
     plan_reference: bool,
     /// Hyperplexing: a sample per SILAC label (a lane of each plex per label)
     lanes: bool,
+    /// MS1 labelling: the conditions typed for each label
+    label_text: Vec<String>,
 }
 
 impl Default for DesignUi {
@@ -228,6 +271,7 @@ impl Default for DesignUi {
             plan_prefix: "P".into(),
             plan_reference: true,
             lanes: false,
+            label_text: Vec::new(),
         }
     }
 }
@@ -244,6 +288,12 @@ impl DesignUi {
         st.cells = cells.iter().copied().collect();
         st.condition = "KO-A".into();
         st
+    }
+
+    /// The guide's labels picture: these conditions typed for the labels
+    pub(crate) fn with_label_text(mut self, text: &[&str]) -> Self {
+        self.label_text = text.iter().map(|t| t.to_string()).collect();
+        self
     }
 }
 
@@ -399,6 +449,7 @@ fn shown(s: &Settings, st: &DesignUi, paths: &[String], isobaric: bool, crosslin
                 || [name.to_lowercase(), r.condition.to_lowercase(), r.batch.to_lowercase(), r.plex.to_lowercase()]
                     .iter()
                     .any(|x| x.contains(&needle))
+                || r.labels.values().any(|c| c.to_lowercase().contains(&needle))
                 || type_label(r.run_type, crosslinking).contains(&needle)
         })
         .collect();
@@ -415,6 +466,7 @@ fn shown(s: &Settings, st: &DesignUi, paths: &[String], isobaric: bool, crosslin
                 Column::Fraction => (r.fraction, String::new()),
                 Column::Batch => (None, r.batch.to_lowercase()),
                 Column::Plex => (None, r.plex.to_lowercase()),
+                Column::Labels => (None, r.labels.iter().map(|(l, c)| format!("{l} {c}")).collect::<Vec<_>>().join(" ").to_lowercase()),
             }
         };
         out.sort_by(|&a, &b| {
@@ -489,6 +541,7 @@ pub(crate) fn design_tab(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi) {
         runs_table(ui, s, st, &paths, &order, isobaric, crosslinking);
         if !isobaric {
             conditions_panel(ui, s, st, &paths, &order);
+            labels_panel(ui, s, st, &paths, &order);
         }
     }
     if isobaric {
@@ -1245,13 +1298,15 @@ fn apply_fields(design: &mut Design, rows: &[(String, Vec<(Field, String)>)]) ->
 /// The runs' table: a row each, drawn only when shown
 fn runs_table(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[String], order: &[usize], isobaric: bool, crosslinking: bool) {
     ui.add_space(4.0);
-    let cols = columns(isobaric);
+    let label_names = label_names(s);
+    let cols = columns(isobaric, !label_names.is_empty());
     let full = ui.available_width().max(560.0);
     let fixed: f32 = cols.iter().map(|c| c.width()).sum();
     let run_w = (full - fixed).max(220.0);
     let width_of = |c: Column| if c == Column::Run { run_w } else { c.width() };
     let files: Vec<String> = paths.iter().map(|p| file_name(p).to_string()).collect();
     let conditions: Vec<String> = s.design.conditions(&files).into_iter().map(|(c, _)| c).collect();
+    let label_conditions = s.design.label_conditions(&files);
 
     // the header: click to sort
     let (hrect, _) = ui.allocate_exact_size(vec2(full, ROW), Sense::hover());
@@ -1427,6 +1482,21 @@ fn runs_table(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[String]
                                 painter.rect_filled(chip, 5.0, tint(condition_color(i), 90));
                                 painter.galley(pos2(chip.left() + 7.0, chip.center().y - galley.size().y / 2.0), galley, text_color);
                             }
+                            Column::Labels => {
+                                // each label's condition: its letter and a chip
+                                let mut x = cell.left() + 3.0;
+                                for label in &label_names {
+                                    let Some(condition) = r.labels.get(label) else { continue };
+                                    let i = label_conditions.iter().position(|c| c == condition).unwrap_or(0);
+                                    let galley = ui.fonts(|f| {
+                                        f.layout_no_wrap(format!("{} {condition}", label_letter(label)), FontId::proportional(12.5), text_color)
+                                    });
+                                    let chip = Rect::from_min_size(pos2(x, cell.center().y - 9.0), vec2(galley.size().x + 12.0, 18.0));
+                                    painter.rect_filled(chip, 5.0, tint(condition_color(conditions.len() + i), 90));
+                                    painter.galley(pos2(chip.left() + 6.0, chip.center().y - galley.size().y / 2.0), galley, text_color);
+                                    x = chip.right() + 4.0;
+                                }
+                            }
                             _ => {
                                 let text = c.field().map(|f| r.get(f)).unwrap_or_default();
                                 painter.text(left, Align2::LEFT_CENTER, text, FontId::proportional(13.0), text_color);
@@ -1580,6 +1650,112 @@ fn conditions_panel(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[S
             }
         });
     });
+}
+
+/// MS1 labelling: which condition each label carries in the selected runs,
+/// label swaps, the reference the ratios are over, and what sage.exe will
+/// make of them
+fn labels_panel(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[String], order: &[usize]) {
+    let names = label_names(s);
+    if names.is_empty() {
+        return;
+    }
+    let files: Vec<String> = paths.iter().map(|p| file_name(p).to_string()).collect();
+    let targets = st.targets(paths, order);
+    let n = targets.len();
+    st.label_text.resize(names.len(), String::new());
+    let linker = !s.labels.enabled;
+    heading(ui, "Labels");
+    note(
+        ui,
+        &format!(
+            "Optional: the condition each {} carries in each run. XNova's label tables then add each condition over the \
+             reference, whichever label carries it: per sample, and their median over the samples. A replicate with the \
+             labels the other way round (a label swap) points the same way as the others.",
+            if linker { "linker form (light, heavy)" } else { "label" }
+        ),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for (i, label) in names.iter().enumerate() {
+            ui.label(RichText::new(label).color(theme::muted(ui)));
+            ui.add(TextEdit::singleline(&mut st.label_text[i]).hint_text(if i == 0 { "Control" } else { "Treated" }).desired_width(110.0));
+        }
+        let none_tip = "Select runs first: click, drag, Shift+click, Ctrl+click or Ctrl+A";
+        let set = ui
+            .add_enabled(n > 0, egui::Button::new("Set labels"))
+            .on_hover_text(format!("The {n} selected run(s) carry these conditions in these labels (an empty box: no condition there)"))
+            .on_disabled_hover_text(none_tip);
+        if set.clicked() {
+            st.checkpoint(s);
+            let labels: BTreeMap<String, String> = names.iter().cloned().zip(st.label_text.iter().cloned()).collect();
+            s.design.set_labels(&targets, &labels);
+            st.say(format!("{n} run(s): labels set"), Level::Ok);
+        }
+        let (first, last) = (&names[0], &names[names.len() - 1]);
+        if ui
+            .add_enabled(n > 0, egui::Button::new(format!("Swap {first} and {last}")))
+            .on_hover_text("A label swap: the selected runs' two labels exchange their conditions")
+            .on_disabled_hover_text(none_tip)
+            .clicked()
+        {
+            st.checkpoint(s);
+            s.design.swap_labels(&targets, first, last);
+            st.say(format!("{n} run(s): {first} and {last} swapped"), Level::Ok);
+        }
+        if ui.add_enabled(n > 0, egui::Button::new("Clear")).on_disabled_hover_text(none_tip).clicked() {
+            st.checkpoint(s);
+            s.design.set_labels(&targets, &BTreeMap::new());
+        }
+    });
+    let conditions = s.design.label_conditions(&files);
+    if conditions.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Ratios over").color(theme::muted(ui)));
+        let shown = if s.reference_condition.is_empty() { "the first run's light".to_string() } else { s.reference_condition.clone() };
+        ComboBox::from_id_salt("design_label_reference").selected_text(shown).show_ui(ui, |ui| {
+            ui.selectable_value(&mut s.reference_condition, String::new(), "the first run's light")
+                .on_hover_text("The condition the light label carries in the first run given labels");
+            for c in &conditions {
+                ui.selectable_value(&mut s.reference_condition, c.clone(), c);
+            }
+        })
+        .response
+        .on_hover_text("The reference condition: the denominator of every ratio between conditions (quant.reference_condition)");
+    });
+    if let Some((d, lc)) = label_conditions_of(s, &files, &names) {
+        {
+            let pairs = lc.pairs();
+            let samples: BTreeSet<usize> = pairs.iter().map(|&(x, _)| x).collect();
+            let over: BTreeSet<usize> = pairs.iter().map(|&(_, c)| c).collect();
+            let swapped = lc.swapped();
+            let (level, text) = if pairs.is_empty() {
+                (Level::Warn, format!("No sample carries both {} and another condition: no ratios between conditions.", lc.reference()))
+            } else {
+                (
+                    Level::Ok,
+                    format!(
+                        "{} over {}: {} sample(s){}",
+                        over.iter().map(|&c| lc.conditions[c].as_str()).collect::<Vec<_>>().join(", "),
+                        lc.reference(),
+                        samples.len(),
+                        match swapped.len() {
+                            0 => String::new(),
+                            k => format!(
+                                ", {k} with the labels swapped ({})",
+                                swapped.iter().map(|&x| d.samples[x].name.as_str()).collect::<Vec<_>>().join(", ")
+                            ),
+                        }
+                    ),
+                )
+            };
+            ui.label(RichText::new(text).color(level_color(ui, level)));
+            for w in &lc.warnings {
+                ui.label(RichText::new(w).color(level_color(ui, Level::Warn)));
+            }
+        }
+    }
 }
 
 /// What a channel cell shows
@@ -2503,6 +2679,44 @@ mod tests {
         assert_eq!((p3[0].sample.as_str(), p3[1].sample.as_str()), ("A_5", "B_5"));
         assert_eq!(p3[9].role, ChannelRole::Bridge);
         assert_eq!(p3[9].sample, "Bridge_P3");
+    }
+
+    #[test]
+    fn label_swaps_are_set_swapped_and_said() {
+        let mut s = Settings::default();
+        s.labels.enabled = true;
+        s.labels.set(crate::settings::LabelPreset::SilacDuplex);
+        for f in ["fwd_1.raw", "fwd_2.raw", "rev_1.raw"] {
+            s.spectra.push(format!("C:/silac/{f}"));
+        }
+        assert_eq!(label_names(&s), ["light", "heavy"]);
+        let mut h = harness(s);
+        h.state_mut().1.selected = ["fwd_1.raw".to_string(), "fwd_2.raw".to_string()].into();
+        h.state_mut().1.label_text = vec!["C3".into(), "C3b".into()];
+        h.run_steps(2);
+        h.get_by_label("Set labels").click();
+        h.run_steps(2);
+        // the reverse mixture: the same, then swapped
+        h.state_mut().1.selected = ["rev_1.raw".to_string()].into();
+        h.run_steps(2);
+        h.get_by_label("Set labels").click();
+        h.run_steps(2);
+        h.get_by_label("Swap light and heavy").click();
+        h.run_steps(2);
+        let d = &h.state().0.design;
+        assert_eq!(d.get("fwd_2.raw").labels.get("heavy").map(String::as_str), Some("C3b"));
+        let rev = d.get("rev_1.raw").labels;
+        assert_eq!((rev["light"].as_str(), rev["heavy"].as_str()), ("C3b", "C3"));
+        // each run a sample of its own: two forward, one swapped
+        assert!(h.query_by_label_contains("C3b over C3: 3 sample(s), 1 with the labels swapped (rev_1)").is_some());
+        // the reference: C3b (swapped still means against the first sample)
+        h.state_mut().0.reference_condition = "C3b".into();
+        h.run_steps(2);
+        assert!(h.query_by_label_contains("C3 over C3b: 3 sample(s), 1 with the labels swapped (rev_1)").is_some());
+        // without labelling, no labels column or panel
+        h.state_mut().0.labels.enabled = false;
+        h.run_steps(2);
+        assert!(h.query_by_label_contains("Swap light and heavy").is_none());
     }
 
     #[test]

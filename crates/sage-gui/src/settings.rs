@@ -1660,6 +1660,10 @@ pub struct Settings {
     /// The experiment design (Design tab): each run's type, condition,
     /// replicates, fraction, batch and plex (`quant.experiments`)
     pub design: crate::design::Design,
+    /// MS1 labelling: the condition label ratios are taken over
+    /// (`quant.reference_condition`; empty: the light label's in the first
+    /// run)
+    pub reference_condition: String,
     pub tmt: Tmt,
     /// Where the reporter ions are read: MS2, MS3 or ZOOM-HR
     pub tmt_level: sage_core::tmt::QuantLevel,
@@ -1773,6 +1777,7 @@ impl Default for Settings {
             lfq_mobility_pct: 1.0,
             ms1: Ms1Quant::default(),
             design: Default::default(),
+            reference_condition: String::new(),
             tmt: Tmt::None,
             tmt_level: sage_core::tmt::QuantLevel::Ms3,
             tmt_sn: false,
@@ -1817,7 +1822,7 @@ const ENZYME_KEYS: &[&str] = &[
     "missed_cleavages", "min_len", "max_len", "cleave_at", "restrict", "c_terminal", "enzymes",
     "semi_enzymatic",
 ];
-const QUANT_KEYS: &[&str] = &["lfq", "tmt", "tmt_settings", "lfq_settings", "experiments"];
+const QUANT_KEYS: &[&str] = &["lfq", "tmt", "tmt_settings", "lfq_settings", "experiments", "reference_condition"];
 const LFQ_KEYS: &[&str] = &[
     "ppm_tolerance",
     "peptide_q_value",
@@ -2208,6 +2213,9 @@ impl Settings {
         if !design.is_empty() {
             quant.insert("experiments".into(), Value::Array(design));
         }
+        if !self.reference_condition.trim().is_empty() {
+            quant.insert("reference_condition".into(), json!(self.reference_condition.trim()));
+        }
         // each run's own peaks: the modifications' isotope envelopes from Unimod
         if self.lfq && self.ms1.detection == sage_core::ms1quant::PeakDetection::Features {
             let formulas = unimod_formulas(&self.mods);
@@ -2502,6 +2510,12 @@ impl Settings {
                 quant.and_then(|q| q.get("experiments")).and_then(Value::as_array).map_or(&[][..], |v| v.as_slice()),
                 tmt != Tmt::None,
             ),
+            reference_condition: quant
+                .and_then(|q| q.get("reference_condition"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
             tmt,
             tmt_level: match (
                 tmt_settings.and_then(|t| t.get("quant_level")).and_then(|v| serde_json::from_value::<sage_core::tmt::QuantLevel>(v.clone()).ok()),
@@ -3155,6 +3169,20 @@ mod test {
         // read back: the same settings, written the same way
         let back = Settings::from_json(&v).unwrap();
         assert_eq!(back.design, s.design);
+        assert_eq!(back.to_json(&[]), v);
+        // label swaps: each run's labels and the reference condition
+        let mut s = s;
+        let labels: std::collections::BTreeMap<String, String> =
+            [("light".to_string(), "C3b".to_string()), ("heavy".to_string(), "C3".to_string())].into();
+        s.design.set_labels(&["b.raw".to_string()], &labels);
+        s.reference_condition = "C3".into();
+        let v = s.to_json(&[]);
+        assert_eq!(v["quant"]["experiments"][1], json!({"file": "b.raw", "labels": {"heavy": "C3", "light": "C3b"}}));
+        assert_eq!(v["quant"]["reference_condition"], json!("C3"));
+        let design: Vec<sage_core::ms1quant::proteins::RunDesign> = serde_json::from_value(v["quant"]["experiments"].clone()).unwrap();
+        assert_eq!(design[1].labels, labels);
+        let back = Settings::from_json(&v).unwrap();
+        assert_eq!((back.design.clone(), back.reference_condition.clone()), (s.design.clone(), s.reference_condition.clone()));
         assert_eq!(back.to_json(&[]), v);
     }
 

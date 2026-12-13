@@ -113,6 +113,9 @@ pub struct RunRow {
     pub fraction: Option<u32>,
     pub batch: String,
     pub plex: String,
+    /// MS1 labelling: the condition each label carries in the run (label
+    /// swaps), `quant.experiments[].labels`
+    pub labels: BTreeMap<String, String>,
 }
 
 impl RunRow {
@@ -267,6 +270,9 @@ impl Design {
                 if r.run_type != RunType::Sample {
                     m.insert("type".into(), serde_json::to_value(r.run_type).unwrap_or(Value::Null));
                 }
+                if !r.labels.is_empty() {
+                    m.insert("labels".into(), json!(r.labels));
+                }
                 Value::Object(m)
             })
             .collect()
@@ -295,11 +301,62 @@ impl Design {
             r.fraction = x.fraction;
             r.batch = x.batch;
             r.run_type = x.run_type;
+            r.labels = x
+                .labels
+                .into_iter()
+                .map(|(l, c)| (l.trim().to_string(), c.trim().to_string()))
+                .filter(|(l, c)| !l.is_empty() && !c.is_empty())
+                .collect();
             if !r.is_default() && d.row(&r.file).is_none() {
                 d.runs.push(r);
             }
         }
         d
+    }
+
+    /// MS1 labelling: the runs `files` carry these conditions in these
+    /// labels (label -> condition; an empty condition: none)
+    pub fn set_labels(&mut self, files: &[String], labels: &BTreeMap<String, String>) {
+        let given: BTreeMap<String, String> = labels
+            .iter()
+            .map(|(l, c)| (l.trim().to_string(), c.trim().to_string()))
+            .filter(|(l, c)| !l.is_empty() && !c.is_empty())
+            .collect();
+        for f in files {
+            self.row_mut(f).labels = given.clone();
+        }
+        self.prune();
+    }
+
+    /// Label swaps: labels `a` and `b` exchange their conditions in the runs
+    /// `files`
+    pub fn swap_labels(&mut self, files: &[String], a: &str, b: &str) {
+        for f in files {
+            let labels = &mut self.row_mut(f).labels;
+            let (x, y) = (labels.remove(a), labels.remove(b));
+            if let Some(y) = y {
+                labels.insert(a.to_string(), y);
+            }
+            if let Some(x) = x {
+                labels.insert(b.to_string(), x);
+            }
+        }
+        self.prune();
+    }
+
+    /// The conditions the runs' labels carry, in order of their first run
+    pub fn label_conditions(&self, files: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for f in files {
+            if let Some(r) = self.row(f) {
+                for c in r.labels.values() {
+                    if !out.contains(c) {
+                        out.push(c.clone());
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Set `field` of the runs `files` from text; the runs whose text was

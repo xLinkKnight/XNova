@@ -39,7 +39,7 @@ use sage_cloudpath::Url;
 use sage_core::crosslink::{CrosslinkMatch, CrosslinkSettings, LinkKind, PairClass};
 use sage_core::database::{IndexedDatabase, PeptideIx};
 use sage_core::mass::{composition, Composition};
-use sage_core::ms1quant::proteins::{crosslink_design, design, protein_sets, Design, ProteinSets};
+use sage_core::ms1quant::proteins::{crosslink_design, design, label_conditions, protein_sets, Design, LabelConditions, ProteinSets};
 use sage_core::ms1quant::Uniqueness;
 use sage_core::peptide::Peptide;
 use sage_core::scoring::Feature;
@@ -312,6 +312,119 @@ fn cell(x: Option<f64>) -> String {
     x.map(|x| x.to_string()).unwrap_or_default()
 }
 
+/// A species' intensities per sample of `design` (`[sample][channel]`):
+/// summed over the sample's runs (fractions)
+fn sample_areas(q: &SilacQuant, design: &Design, n_ch: usize) -> Vec<Vec<f64>> {
+    let mut out = vec![vec![0.0f64; n_ch]; design.samples.len()];
+    for (run, areas) in q.areas.iter().enumerate() {
+        let Some(sample) = design.run_sample.get(run).copied().flatten() else { continue };
+        for (c, &a) in areas.iter().enumerate().take(n_ch) {
+            out[sample][c] += a;
+        }
+    }
+    out
+}
+
+/// Label swaps: the columns of each condition over the reference whichever
+/// label carries them, per sample of the design (`<sample> <condition>/<reference>`)
+/// and over the samples (`<condition>/<reference>`: their median, how many
+/// gave one, and the log2 spread of their ratios: replicates that disagree,
+/// label-swapped ones especially, show a quantification problem)
+struct Oriented<'a> {
+    lc: &'a LabelConditions,
+    design: &'a Design,
+    pairs: Vec<(usize, usize)>,
+}
+
+impl<'a> Oriented<'a> {
+    fn new(lc: &'a LabelConditions, design: &'a Design) -> Self {
+        Oriented { lc, design, pairs: lc.pairs() }
+    }
+
+    /// The conditions with a ratio in some sample
+    fn conditions(&self) -> BTreeSet<usize> {
+        self.pairs.iter().map(|&(_, c)| c).collect()
+    }
+
+    /// The columns' names; `counts`: each sample's ratio followed by the
+    /// number of entries it is the median of (`peptides`, `species`)
+    fn header(&self, counts: Option<&str>, out: &mut Vec<String>) {
+        let reference = self.lc.reference();
+        for &(s, c) in &self.pairs {
+            let name = format!("{} {}/{reference}", self.design.samples[s].name, self.lc.conditions[c]);
+            out.push(name.clone());
+            if let Some(what) = counts {
+                out.push(format!("{name} {what}"));
+            }
+        }
+        for c in self.conditions() {
+            out.push(format!("{}/{reference}", self.lc.conditions[c]));
+            out.push(format!("{}/{reference} samples", self.lc.conditions[c]));
+            out.push(format!("{}/{reference} spread", self.lc.conditions[c]));
+        }
+    }
+
+    /// The values: per (sample, condition) its ratio (and count), then per
+    /// condition the median over the samples (geometric mean of the middle
+    /// two), how many gave one, and log2 of the highest over the lowest
+    /// (blank under two)
+    fn values(&self, mut per_pair: impl FnMut(usize, usize) -> (Option<f64>, usize), counts: bool, out: &mut Vec<String>) {
+        let mut by_condition: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+        for &(s, c) in &self.pairs {
+            let (ratio, n) = per_pair(s, c);
+            out.push(cell(ratio));
+            if counts {
+                out.push(n.to_string());
+            }
+            if let Some(r) = ratio {
+                by_condition.entry(c).or_default().push(r);
+            }
+        }
+        for c in self.conditions() {
+            let mut list = by_condition.remove(&c).unwrap_or_default();
+            out.push(cell(silac::median_ratio(&mut list)));
+            out.push(list.len().to_string());
+            let spread = (list.len() >= 2).then(|| {
+                let (lo, hi) = list.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+                (hi / lo).log2()
+            });
+            out.push(cell(spread));
+        }
+    }
+}
+
+/// The log's lines about label swaps: which ratios, from how many samples,
+/// how many with the labels swapped, and what was wrong with the labels
+fn log_orientation(what: &str, lc: &LabelConditions, design: &Design) {
+    for w in &lc.warnings {
+        log::warn!("{what}: {w}");
+    }
+    let pairs = lc.pairs();
+    let samples: BTreeSet<usize> = pairs.iter().map(|&(s, _)| s).collect();
+    let conditions: BTreeSet<usize> = pairs.iter().map(|&(_, c)| c).collect();
+    let swapped = lc.swapped();
+    if pairs.is_empty() {
+        log::warn!(
+            "{what}: the runs' labels give no sample both the reference condition {} and another: no ratios between conditions",
+            lc.reference()
+        );
+        return;
+    }
+    log::info!(
+        "{what}: ratios {} over {} whichever label carries them, from {} sample(s){}",
+        conditions.iter().map(|&c| lc.conditions[c].as_str()).collect::<Vec<_>>().join(", "),
+        lc.reference(),
+        samples.len(),
+        match swapped.len() {
+            0 => String::new(),
+            n => format!(
+                "; {n} with the labels swapped ({})",
+                swapped.iter().map(|&s| design.samples[s].name.as_str()).collect::<Vec<_>>().join(", ")
+            ),
+        }
+    );
+}
+
 /// The species table: who it is, where it was identified, and its
 /// intensities and ratios per run and channel
 fn species_tsv(
@@ -321,6 +434,7 @@ fn species_tsv(
     names: &[String],
     filenames: &[String],
     crosslinks: bool,
+    oriented: Option<&Oriented>,
 ) -> anyhow::Result<Vec<u8>> {
     let mut wtr = csv::WriterBuilder::new().delimiter(b'\t').from_writer(vec![]);
     let mut headers: Vec<String> = if crosslinks {
@@ -338,6 +452,9 @@ fn species_tsv(
         for name in &names[1..] {
             headers.push(format!("{file} {name}/light"));
         }
+    }
+    if let Some(o) = oriented {
+        o.header(None, &mut headers);
     }
     wtr.write_record(&headers)?;
     for q in quants {
@@ -361,6 +478,10 @@ fn species_tsv(
         }
         for run in &q.areas {
             record.extend(run[1..].iter().map(|&a| cell(silac::ratio(a, run[0]))));
+        }
+        if let Some(o) = oriented {
+            let by_sample = sample_areas(q, o.design, names.len());
+            o.values(|s, c| (o.lc.ratio(s, c, &by_sample[s]), 1), false, &mut record);
         }
         wtr.write_record(&record)?;
     }
@@ -431,6 +552,7 @@ impl Groups {
 
 /// Per protein group: the median ratio of its peptides per run and channel
 /// (`sequences`: each quantified species' peptide sequence)
+#[allow(clippy::too_many_arguments)]
 fn proteins_tsv(
     quants: &[SilacQuant],
     sequences: &[usize],
@@ -439,11 +561,14 @@ fn proteins_tsv(
     names: &[String],
     filenames: &[String],
     decoy_tag: &str,
+    oriented: Option<&Oriented>,
 ) -> anyhow::Result<Vec<u8>> {
-    // group → (peptides, ratios per (run, channel))
+    // group → (peptides, ratios per (run, channel), oriented ratios per
+    // (sample, condition))
     type Ratios = BTreeMap<(usize, usize), Vec<f64>>;
-    let mut by_protein: BTreeMap<String, (usize, Ratios)> = BTreeMap::new();
+    let mut by_protein: BTreeMap<String, (usize, Ratios, Ratios)> = BTreeMap::new();
     for (q, &sequence) in quants.iter().zip(sequences) {
+        let by_sample = oriented.map(|o| sample_areas(q, o.design, names.len()));
         for g in groups.counted(sequence, uniqueness) {
             let protein = &groups.sets.groups[g];
             if protein.starts_with(decoy_tag) || protein.is_empty() {
@@ -458,6 +583,13 @@ fn proteins_tsv(
                     }
                 }
             }
+            if let (Some(o), Some(by_sample)) = (oriented, &by_sample) {
+                for &(s, c) in &o.pairs {
+                    if let Some(r) = o.lc.ratio(s, c, &by_sample[s]) {
+                        entry.2.entry((s, c)).or_default().push(r);
+                    }
+                }
+            }
         }
     }
     let mut wtr = csv::WriterBuilder::new().delimiter(b'\t').from_writer(vec![]);
@@ -468,8 +600,11 @@ fn proteins_tsv(
             headers.push(format!("{file} {name}/light peptides"));
         }
     }
+    if let Some(o) = oriented {
+        o.header(Some("peptides"), &mut headers);
+    }
     wtr.write_record(&headers)?;
-    for (protein, (n, ratios)) in &mut by_protein {
+    for (protein, (n, ratios, sample_ratios)) in &mut by_protein {
         let mut record = vec![protein.clone(), n.to_string()];
         for run in 0..filenames.len() {
             for c in 1..names.len() {
@@ -478,6 +613,17 @@ fn proteins_tsv(
                 record.push(cell(list.and_then(|l| silac::median_ratio(l))));
                 record.push(count.to_string());
             }
+        }
+        if let Some(o) = oriented {
+            o.values(
+                |s, c| {
+                    let list = sample_ratios.get_mut(&(s, c));
+                    let count = list.as_ref().map_or(0, |l| l.len());
+                    (list.and_then(|l| silac::median_ratio(l)), count)
+                },
+                true,
+                &mut record,
+            );
         }
         wtr.write_record(&record)?;
     }
@@ -493,6 +639,7 @@ fn pair_tables(
     pairs: &[(ResiduePair, &'static str, f32)],
     names: &[String],
     design: &Design,
+    oriented: Option<&Oriented>,
 ) -> anyhow::Result<(Vec<u8>, Vec<u8>, usize, usize)> {
     #[derive(Default)]
     struct Pair {
@@ -503,6 +650,9 @@ fn pair_tables(
         intensity: Vec<Vec<f64>>,
         /// (sample, channel) → the species' ratios
         ratios: BTreeMap<(usize, usize), Vec<f64>>,
+        /// Label swaps: (sample, condition) → the species' ratios over the
+        /// reference
+        oriented: BTreeMap<(usize, usize), Vec<f64>>,
     }
     let n_samples = design.samples.len();
     let n_ch = names.len();
@@ -538,6 +688,13 @@ fn pair_tables(
                     }
                 }
             }
+            if let Some(o) = oriented {
+                for &(s, c) in &o.pairs {
+                    if let Some(r) = o.lc.ratio(s, c, &by_sample[s]) {
+                        entry.oriented.entry((s, c)).or_default().push(r);
+                    }
+                }
+            }
         }
     }
     let columns = |header: &mut Vec<String>| {
@@ -552,6 +709,9 @@ fn pair_tables(
                 header.push(format!("{} {name}/light species", s.name));
             }
         }
+        if let Some(o) = oriented {
+            o.header(Some("species"), header);
+        }
     };
     let values = |pair: &mut Pair, record: &mut Vec<String>| {
         for s in 0..n_samples {
@@ -564,6 +724,17 @@ fn pair_tables(
                 record.push(cell(list.and_then(|l| silac::median_ratio(l))));
                 record.push(count.to_string());
             }
+        }
+        if let Some(o) = oriented {
+            o.values(
+                |s, c| {
+                    let list = pair.oriented.get_mut(&(s, c));
+                    let count = list.as_ref().map_or(0, |l| l.len());
+                    (list.and_then(|l| silac::median_ratio(l)), count)
+                },
+                true,
+                record,
+            );
         }
     };
     let mut w = csv::WriterBuilder::new().delimiter(b'\t').from_writer(vec![]);
@@ -631,18 +802,35 @@ impl Runner {
         if !lfq.requantify {
             silac::keep_identified(&mut quants, &ids);
         }
+        // label swaps: each condition over the reference, whichever label
+        // carries it in each sample
+        let quant = &self.parameters.quant;
+        let run_design = design(filenames, &quant.experiments);
+        let conditions = label_conditions(&run_design, filenames, &quant.experiments, &labels.names, &quant.reference_condition);
+        if let Some(lc) = &conditions {
+            log_orientation("SILAC", lc, &run_design);
+        }
+        let oriented = conditions.as_ref().map(|lc| Oriented::new(lc, &run_design));
         let path = self.make_path("silac.sage.tsv");
         let named: Vec<Named> =
             psms.iter().map(|p| Named { kind: "linear", name: p.name.clone(), proteins: p.proteins.clone() }).collect();
-        sage_cloudpath::write_bytes_sync(&path, species_tsv(&quants, &ids, &named, &labels.names, filenames, false)?)?;
+        sage_cloudpath::write_bytes_sync(&path, species_tsv(&quants, &ids, &named, &labels.names, filenames, false, oriented.as_ref())?)?;
         let groups = Groups::new(psms.iter().map(|p| (&p.light.sequence[..], &p.groups[..])));
         let sequence_of =
             |p: &LinearPsm| groups.index[&String::from_utf8_lossy(&p.light.sequence).into_owned()];
         let sequences: Vec<usize> = quants.iter().map(|q| sequence_of(&psms[q.identifications[0]])).collect();
         let uniqueness = lfq.proteins.uniqueness;
         let proteins_path = self.make_path("silac_proteins.sage.tsv");
-        let proteins =
-            proteins_tsv(&quants, &sequences, &groups, uniqueness, &labels.names, filenames, &self.database.decoy_tag)?;
+        let proteins = proteins_tsv(
+            &quants,
+            &sequences,
+            &groups,
+            uniqueness,
+            &labels.names,
+            filenames,
+            &self.database.decoy_tag,
+            oriented.as_ref(),
+        )?;
         sage_cloudpath::write_bytes_sync(&proteins_path, proteins)?;
         log::info!(
             "SILAC: {} peptides quantified in {} channels ({} identifications; re-quantify {}, protein ratios from {} peptides)",
@@ -779,8 +967,18 @@ impl Runner {
         if !lfq.requantify {
             silac::keep_identified(&mut quants, &ids);
         }
+        // the crosslinked runs' samples (linear controls have no crosslinks);
+        // label swaps: each condition over the reference, whichever label
+        // (or linker form) carries it in each sample
+        let quant = &self.parameters.quant;
+        let design = crosslink_design(filenames, &quant.experiments);
+        let conditions = label_conditions(&design, filenames, &quant.experiments, &names, &quant.reference_condition);
+        if let Some(lc) = &conditions {
+            log_orientation(&format!("{what} (crosslinks)"), lc, &design);
+        }
+        let oriented = conditions.as_ref().map(|lc| Oriented::new(lc, &design));
         let path = self.make_path(&format!("crosslinks.{stem}.tsv"));
-        sage_cloudpath::write_bytes_sync(&path, species_tsv(&quants, &ids, &named, &names, filenames, true)?)?;
+        sage_cloudpath::write_bytes_sync(&path, species_tsv(&quants, &ids, &named, &names, filenames, true, oriented.as_ref())?)?;
         log::info!("{what}: {} crosslinked species quantified ({} identifications)", quants.len(), ids.len());
         if mixed > 0 {
             log::info!("SILAC: {mixed} crosslink matches join peptides of different channels (mixed crosslinks): not quantified");
@@ -792,9 +990,7 @@ impl Runner {
                 (pair, kind, matches[i].crosslink_q)
             })
             .collect();
-        // the crosslinked runs' samples (linear controls have no crosslinks)
-        let design = crosslink_design(filenames, &self.parameters.quant.experiments);
-        let (residues, proteins, n_residues, n_proteins) = pair_tables(&quants, &pairs, &names, &design)?;
+        let (residues, proteins, n_residues, n_proteins) = pair_tables(&quants, &pairs, &names, &design, oriented.as_ref())?;
         let residue_name = format!("crosslinks_{stem}_residue_pairs.tsv");
         let residue_path = self.make_path(&residue_name);
         sage_cloudpath::write_bytes_sync(&residue_path, residues)?;
@@ -833,7 +1029,7 @@ mod test {
         let named = vec![Named { kind: "linear", name: "PEPTIDEK".into(), proteins: "sp|P1|A".into() }];
         let quants = vec![quant(vec![vec![100.0, 300.0], vec![0.0, 50.0]])];
         let files = vec!["a.d".to_string(), "b.d".to_string()];
-        let text = String::from_utf8(species_tsv(&quants, &ids, &named, &names, &files, false).unwrap()).unwrap();
+        let text = String::from_utf8(species_tsv(&quants, &ids, &named, &names, &files, false, None).unwrap()).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],
@@ -844,7 +1040,7 @@ mod test {
         assert!(lines[1].ends_with("\t3\t"), "{}", lines[1]);
         let groups = Groups::new([(&b"PEPTIDEK"[..], &["sp|P1|A".to_string()][..])].into_iter());
         let proteins =
-            String::from_utf8(proteins_tsv(&quants, &[0], &groups, Uniqueness::UniqueRazor, &names, &files, "rev_").unwrap()).unwrap();
+            String::from_utf8(proteins_tsv(&quants, &[0], &groups, Uniqueness::UniqueRazor, &names, &files, "rev_", None).unwrap()).unwrap();
         assert!(proteins.starts_with("protein\tpeptides\ta.d heavy/light\ta.d heavy/light peptides\t"), "{proteins}");
         assert!(proteins.lines().nth(1).unwrap().starts_with("sp|P1|A\t1\t3\t1\t\t0"), "{proteins}");
     }
@@ -866,7 +1062,7 @@ mod test {
         let quants: Vec<SilacQuant> = [2.0, 2.0, 8.0, 4.0].iter().map(|&r| quant(vec![vec![100.0, 100.0 * r]])).collect();
         let sequences: Vec<usize> = ["AAAK", "CCCK", "DDDK", "EEEK"].iter().map(|s| groups.index[*s]).collect();
         let table = |u| {
-            String::from_utf8(proteins_tsv(&quants, &sequences, &groups, u, &names, &files, "rev_").unwrap()).unwrap()
+            String::from_utf8(proteins_tsv(&quants, &sequences, &groups, u, &names, &files, "rev_", None).unwrap()).unwrap()
         };
         let rows = |text: String| -> Vec<String> { text.lines().skip(1).map(String::from).collect() };
         assert_eq!(rows(table(Uniqueness::Unique)), ["A\t2\t2\t2", "B\t1\t4\t1"]);
@@ -901,7 +1097,7 @@ mod test {
         q2.identifications = vec![1];
         let mut q3 = quant(vec![vec![1.0, 4.0], vec![0.0, 0.0], vec![0.0, 0.0]]);
         q3.identifications = vec![2];
-        let (residues, proteins, n_res, n_prot) = pair_tables(&[q1, q2, q3], &pairs, &names, &design).unwrap();
+        let (residues, proteins, n_res, n_prot) = pair_tables(&[q1, q2, q3], &pairs, &names, &design, None).unwrap();
         assert_eq!((n_res, n_prot), (2, 1));
         let residues = String::from_utf8(residues).unwrap();
         let lines: Vec<&str> = residues.lines().collect();
@@ -917,5 +1113,67 @@ mod test {
         assert_eq!((fields[12], fields[13], fields[14]), ("2", "1", "1"));
         let proteins = String::from_utf8(proteins).unwrap();
         assert!(proteins.lines().nth(1).unwrap().starts_with("P1\tP2\tinter\t3\t0.001\t51\t74\t6\t1\t2\t3\t"), "{proteins}");
+    }
+
+    /// Label swaps: F carries C3 light and C3b heavy, g the other way round;
+    /// every table says C3b over C3
+    #[test]
+    fn label_swaps_orient_ratios() {
+        let names = vec!["light".to_string(), "heavy".to_string()];
+        let files = vec!["f1.raw".to_string(), "f2.raw".to_string(), "g.raw".to_string()];
+        let experiments: Vec<RunDesign> = serde_json::from_value(serde_json::json!([
+            {"file": "f1.raw", "experiment": "F", "labels": {"light": "C3", "heavy": "C3b"}},
+            {"file": "f2.raw", "experiment": "F", "labels": {"light": "C3", "heavy": "C3b"}},
+            {"file": "g.raw", "labels": {"light": "C3b", "heavy": "C3"}}
+        ]))
+        .unwrap();
+        let design = design(&files, &experiments);
+        let lc = label_conditions(&design, &files, &experiments, &names, "").unwrap();
+        let oriented = Oriented::new(&lc, &design);
+        // species: F sums its fractions (20 light, 40 heavy: 2), g 8 light (C3b) over 2 heavy (C3): 4
+        let ids = vec![Identified {
+            key: "PEPTIDEK".into(),
+            channel: 1,
+            file_id: 0,
+            rt: 1.0,
+            ims: 0.0,
+            score: 10.0,
+            masses: vec![1000.0, 1008.0],
+            envelope: [1.0, 0.5, 0.2],
+            charge: None,
+            faims_cv: None,
+        }];
+        let named = vec![Named { kind: "linear", name: "PEPTIDEK".into(), proteins: "P1".into() }];
+        let quants = vec![quant(vec![vec![10.0, 20.0], vec![10.0, 20.0], vec![8.0, 2.0]])];
+        let text = String::from_utf8(species_tsv(&quants, &ids, &named, &names, &files, false, Some(&oriented)).unwrap()).unwrap();
+        let header: Vec<&str> = text.lines().next().unwrap().split('\t').collect();
+        assert_eq!(&header[header.len() - 5..], ["F C3b/C3", "g C3b/C3", "C3b/C3", "C3b/C3 samples", "C3b/C3 spread"]);
+        let row: Vec<&str> = text.lines().nth(1).unwrap().split('\t').collect();
+        assert_eq!(&row[row.len() - 5..row.len() - 3], ["2", "4"]);
+        assert!(row[row.len() - 3].starts_with("2.828"), "{row:?}");
+        // two samples, 2 and 4 apart by one doubling
+        assert_eq!(&row[row.len() - 2..], ["2", "1"]);
+        // residue pairs: per sample the median of the species' C3b/C3, then over the samples
+        let pair = ResiduePair { proteins_a: "P1".into(), position_a: "5".into(), proteins_b: "P2".into(), position_b: "7".into() };
+        let pairs = vec![(pair.clone(), "inter", 0.001), (pair, "inter", 0.004)];
+        let mut q1 = quant(vec![vec![10.0, 20.0], vec![10.0, 20.0], vec![5.0, 0.0]]);
+        q1.identifications = vec![0];
+        let mut q2 = quant(vec![vec![30.0, 30.0], vec![0.0, 0.0], vec![1.0, 1.0]]);
+        q2.identifications = vec![1];
+        let (residues, _, _, _) = pair_tables(&[q1, q2], &pairs, &names, &design, Some(&oriented)).unwrap();
+        let residues = String::from_utf8(residues).unwrap();
+        let header: Vec<&str> = residues.lines().next().unwrap().split('\t').collect();
+        assert_eq!(
+            &header[header.len() - 7..],
+            ["F C3b/C3", "F C3b/C3 species", "g C3b/C3", "g C3b/C3 species", "C3b/C3", "C3b/C3 samples", "C3b/C3 spread"]
+        );
+        let row: Vec<&str> = residues.lines().nth(1).unwrap().split('\t').collect();
+        let tail = &row[row.len() - 7..];
+        // F: species 2 and 1 (sqrt 2); g: q1's C3 (heavy) is 0, q2's 1 over 1
+        assert!(tail[0].starts_with("1.414"), "{tail:?}");
+        assert_eq!((tail[1], tail[2], tail[3]), ("2", "1", "1"));
+        assert!(tail[4].starts_with("1.189"), "{tail:?}");
+        assert_eq!(tail[5], "2");
+        assert!((tail[6].parse::<f64>().unwrap() - 0.5).abs() < 1e-12, "{tail:?}");
     }
 }

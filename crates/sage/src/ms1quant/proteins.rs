@@ -8,7 +8,7 @@
 //! reimplemented from the paper).
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What a run is for (`quant.experiments[].type`)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -68,6 +68,12 @@ pub struct RunDesign {
     pub plex: String,
     #[serde(default, rename = "type", skip_serializing_if = "RunType::is_sample")]
     pub run_type: RunType,
+    /// MS1 labelling (SILAC, dimethyl, an isotope-labelled linker's forms):
+    /// the condition each label carries in the run (`{"light": "Control",
+    /// "heavy": "Treated"}`), so that ratios keep one direction whichever
+    /// label carries each condition (label swaps)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
 }
 
 /// A file name without its folders and its spectrum file extension
@@ -249,6 +255,148 @@ pub fn design_of(filenames: &[String], experiments: &[RunDesign], include: impl 
         sample_experiment.push(at);
     }
     Design { samples, run_sample, experiments, sample_experiment }
+}
+
+/// Label swaps: the condition each MS1 label (a channel of the labelling
+/// tables) carries in each sample of a labelling search, from the runs'
+/// `labels`, and the reference condition the ratios are taken over
+#[derive(Clone, Debug, PartialEq)]
+pub struct LabelConditions {
+    /// The conditions, the reference first, the others in order of their
+    /// first sample
+    pub conditions: Vec<String>,
+    /// Per sample of the design, per condition: the channel carrying it
+    pub channel: Vec<Vec<Option<usize>>>,
+    /// What the log should say: labels that are no channel's, samples whose
+    /// runs disagree, a reference no label carries
+    pub warnings: Vec<String>,
+}
+
+impl LabelConditions {
+    pub fn reference(&self) -> &str {
+        &self.conditions[0]
+    }
+
+    /// Condition `c`'s ratio over the reference in `sample`, from the
+    /// sample's channel intensities; none where either is missing
+    pub fn ratio(&self, sample: usize, c: usize, intensity: &[f64]) -> Option<f64> {
+        let (a, b) = (self.channel.get(sample)?.get(c).copied().flatten()?, self.channel[sample][0]?);
+        crate::silac::ratio(*intensity.get(a)?, *intensity.get(b)?)
+    }
+
+    /// The (sample, condition) pairs that give a ratio over the reference:
+    /// samples with both, in sample order
+    pub fn pairs(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (s, row) in self.channel.iter().enumerate() {
+            if row.first().copied().flatten().is_none() {
+                continue;
+            }
+            for c in 1..self.conditions.len() {
+                if row[c].is_some() {
+                    out.push((s, c));
+                }
+            }
+        }
+        out
+    }
+
+    /// The samples whose reference sits on another channel than in the first
+    /// sample with it: the label-swapped ones
+    pub fn swapped(&self) -> Vec<usize> {
+        let first = self.channel.iter().find_map(|row| row.first().copied().flatten());
+        (0..self.channel.len()).filter(|&s| matches!((self.channel[s][0], first), (Some(a), Some(b)) if a != b)).collect()
+    }
+}
+
+/// The label conditions of `design`'s samples (runs `filenames`, their
+/// entries in `experiments`; the labelling tables' channel names
+/// `channels`), the ratios over `reference` (empty, or no label's: the
+/// condition the lowest channel carries in the first sample given labels);
+/// none when no run gives labels. A sample takes its first run's labels.
+pub fn label_conditions(
+    design: &Design,
+    filenames: &[String],
+    experiments: &[RunDesign],
+    channels: &[String],
+    reference: &str,
+) -> Option<LabelConditions> {
+    let mut warnings = Vec::new();
+    let mut unknown: BTreeSet<String> = BTreeSet::new();
+    // per sample: channel -> condition
+    let mut given: Vec<BTreeMap<usize, String>> = Vec::with_capacity(design.samples.len());
+    for sample in &design.samples {
+        let mut first: Option<(&str, &BTreeMap<String, String>)> = None;
+        for &run in &sample.runs {
+            let Some(file) = filenames.get(run) else { continue };
+            let Some(entry) = find_run(experiments, file).filter(|e| !e.labels.is_empty()) else { continue };
+            match first {
+                None => first = Some((file.as_str(), &entry.labels)),
+                Some((f, labels)) if *labels != entry.labels => warnings.push(format!(
+                    "sample {}: its runs give different labels ({f} and {file}): {f}'s are taken",
+                    sample.name
+                )),
+                Some(_) => {}
+            }
+        }
+        let mut row = BTreeMap::new();
+        if let Some((_, labels)) = first {
+            for (label, condition) in labels {
+                let condition = condition.trim();
+                if condition.is_empty() {
+                    continue;
+                }
+                match channels.iter().position(|c| c.eq_ignore_ascii_case(label.trim())) {
+                    Some(ch) => {
+                        row.insert(ch, condition.to_string());
+                    }
+                    None => {
+                        unknown.insert(label.clone());
+                    }
+                }
+            }
+        }
+        given.push(row);
+    }
+    if !unknown.is_empty() {
+        warnings.push(format!(
+            "labels {} are no channel of the search ({}): left out",
+            unknown.into_iter().collect::<Vec<_>>().join(", "),
+            channels.join(", ")
+        ));
+    }
+    let first = given.iter().find(|row| !row.is_empty())?;
+    let mut conditions: Vec<String> = Vec::new();
+    for row in &given {
+        for condition in row.values() {
+            if !conditions.contains(condition) {
+                conditions.push(condition.clone());
+            }
+        }
+    }
+    let wanted = reference.trim();
+    let reference = match conditions.iter().position(|c| c == wanted) {
+        Some(at) => at,
+        None => {
+            let lowest = first.values().next().expect("a label").clone();
+            if !wanted.is_empty() {
+                warnings.push(format!("reference condition {wanted} is no label's condition: {lowest} taken"));
+            }
+            conditions.iter().position(|c| *c == lowest).expect("listed")
+        }
+    };
+    let r = conditions.remove(reference);
+    conditions.insert(0, r);
+    let channel = given
+        .iter()
+        .map(|row| {
+            conditions
+                .iter()
+                .map(|c| row.iter().find(|(_, x)| *x == c).map(|(&ch, _)| ch))
+                .collect()
+        })
+        .collect();
+    Some(LabelConditions { conditions, channel, warnings })
 }
 
 /// MaxLFQ: for every pair of samples the median log-ratio of the ions both
@@ -472,6 +620,52 @@ mod tests {
         assert_eq!(d.run_sample, [Some(0), Some(0), Some(1), Some(2)]);
         assert_eq!(d.samples[0].runs, [0, 1]);
         assert_eq!(d.experiments, ["A", "B", "c"]);
+    }
+
+    #[test]
+    fn label_swaps_keep_each_condition_on_its_own_channel() {
+        let files: Vec<String> = ["fwd_1.raw", "fwd_2.raw", "rev_1.raw", "plain.raw"].iter().map(|s| s.to_string()).collect();
+        let labelled = |file: &str, e: &str, light: &str, heavy: &str| RunDesign {
+            file: file.into(),
+            experiment: e.into(),
+            replicate: Some(1),
+            labels: [("light".to_string(), light.to_string()), ("Heavy".to_string(), heavy.to_string())].into_iter().collect(),
+            ..Default::default()
+        };
+        // two fractions of the forward mixture, one reverse mixture, a run without labels
+        let experiments = [labelled("fwd_1.raw", "Fwd", "C3", "C3b"), labelled("fwd_2.raw", "Fwd", "C3", "C3b"), labelled("rev_1.raw", "Rev", "C3b", "C3")];
+        let d = design(&files, &experiments);
+        let channels = vec!["light".to_string(), "heavy".to_string()];
+        let lc = label_conditions(&d, &files, &experiments, &channels, "").expect("labels given");
+        // the reference: light's condition in the first sample
+        assert_eq!(lc.conditions, ["C3", "C3b"]);
+        assert_eq!(lc.channel, vec![vec![Some(0), Some(1)], vec![Some(1), Some(0)], vec![None, None]]);
+        assert_eq!(lc.pairs(), vec![(0, 1), (1, 1)]);
+        assert_eq!(lc.swapped(), vec![1]);
+        // C3b over C3 whichever label carries it
+        assert_eq!(lc.ratio(0, 1, &[100.0, 300.0]), Some(3.0));
+        assert_eq!(lc.ratio(1, 1, &[300.0, 100.0]), Some(3.0));
+        assert_eq!(lc.ratio(2, 1, &[300.0, 100.0]), None);
+        assert!(lc.warnings.is_empty(), "{:?}", lc.warnings);
+        // the reference asked for; a label that is no channel; runs that disagree
+        let mut odd = experiments.clone();
+        odd[1].labels.insert("light".into(), "C3b".into());
+        odd[2].labels.insert("medium".into(), "X".into());
+        let lc = label_conditions(&d, &files, &odd, &channels, "C3b").expect("labels given");
+        assert_eq!(lc.conditions, ["C3b", "C3"]);
+        assert_eq!(lc.warnings.len(), 2, "{:?}", lc.warnings);
+        assert!(lc.warnings[0].starts_with("sample Fwd_1: its runs give different labels"), "{:?}", lc.warnings);
+        assert!(lc.warnings[1].starts_with("labels medium are no channel"), "{:?}", lc.warnings);
+        let lc = label_conditions(&d, &files, &experiments, &channels, "Nothing").expect("labels given");
+        assert_eq!(lc.reference(), "C3");
+        assert!(lc.warnings[0].contains("Nothing is no label's condition: C3 taken"));
+        // no labels anywhere: none
+        let plain = [RunDesign { file: "fwd_1.raw".into(), experiment: "Fwd".into(), ..Default::default() }];
+        assert!(label_conditions(&design(&files, &plain), &files, &plain, &channels, "").is_none());
+        // labels round trip through the settings JSON
+        let json = serde_json::to_value(&experiments[2]).unwrap();
+        assert_eq!(json["labels"]["light"], "C3b");
+        assert_eq!(serde_json::from_value::<RunDesign>(json).unwrap(), experiments[2]);
     }
 
     #[test]

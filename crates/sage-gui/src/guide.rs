@@ -356,8 +356,9 @@ fn tab_picture(images: &Path, name: &str, tab: Tab, s: &Settings, sage: &str, sa
 /// library runs identified only and a QC run excluded, the KO-A runs
 /// selected with their condition token picked (tab-design); and three
 /// TMTpro-16 plexes of four fractions each, laid out by the planner with a
-/// bridge in 134N (tab-design-isobaric); and two TMT10 plexes hyperplexed
-/// with SILAC, a sample per label (tab-design-hyperplex)
+/// bridge in 134N (tab-design-isobaric); two TMT10 plexes hyperplexed
+/// with SILAC, a sample per label (tab-design-hyperplex); and SILAC
+/// mixtures, two of them label-swapped (tab-design-labels)
 fn design_pictures(images: &Path, s: &Settings, sage: &str) {
     let dir = Path::new(&s.output_directory).parent().map(Path::to_path_buf).unwrap_or_default();
     let mut runs = Vec::new();
@@ -467,6 +468,38 @@ fn design_pictures(images: &Path, s: &Settings, sage: &str) {
     let selected: Vec<String> = Vec::new();
     let cells: Vec<(usize, usize)> = (0..4).map(|k| (k, channels.len() - 1)).collect();
     design_picture(images, "tab-design-hyperplex", &hyper, sage, design_ui::DesignUi::demo(&selected, vec![3], "_ ", &cells));
+
+    // label swaps: SILAC mixtures, Control light and Treated heavy in the
+    // forward ones, the other way round in the reverse ones
+    let mut silac = s.clone();
+    silac.crosslink.enabled = false;
+    silac.labels.enabled = true;
+    silac.labels.set(crate::settings::LabelPreset::SilacDuplex);
+    silac.spectra.clear();
+    let mut reverse = Vec::new();
+    for (mixture, light, heavy) in [("Fwd", "Control", "Treated"), ("Rev", "Treated", "Control")] {
+        for rep in 1..=2 {
+            let names: Vec<String> = (1..=2).map(|f| format!("20261212_Exploris_SILAC_{mixture}{rep}_F{f:02}.raw")).collect();
+            for name in &names {
+                silac.spectra.push(dir.join("silac").join(name).to_string_lossy().into_owned());
+            }
+            silac.design.set_condition(&names, mixture);
+            for (f, name) in names.iter().enumerate() {
+                let r = silac.design.row_mut(name);
+                r.bio_rep = Some(rep);
+                r.fraction = Some(f as u32 + 1);
+            }
+            let labels: std::collections::BTreeMap<String, String> =
+                [("light".to_string(), light.to_string()), ("heavy".to_string(), heavy.to_string())].into();
+            silac.design.set_labels(&names, &labels);
+            if mixture == "Rev" {
+                reverse.extend(names);
+            }
+        }
+    }
+    silac.reference_condition = "Control".into();
+    let st = design_ui::DesignUi::demo(&reverse, vec![3], "_ ", &[]).with_label_text(&["Treated", "Control"]);
+    design_picture(images, "tab-design-labels", &silac, sage, st);
 }
 
 /// The Design tab drawn with `st` as its state, saved as `images/<name>.png`
