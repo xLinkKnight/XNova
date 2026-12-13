@@ -71,7 +71,7 @@ impl Runner {
                     for (sp, subplex) in plex.subplexes.iter().enumerate() {
                         let label = t.label_names.get(subplex.label as usize).filter(|_| t.hyperplexed());
                         // every channel of the label type, the empty ones too
-                        for (c, a) in t.annotation[k].iter().enumerate() {
+                        for (c, a) in t.annotation[k][t.lane(k, sp)].iter().enumerate() {
                             if !channel_in_subplex(t, k, sp, c) {
                                 continue;
                             }
@@ -88,6 +88,13 @@ impl Runner {
                                 super::tmt_quant::condition_and_replicate(a, &plex.name)
                             } else {
                                 (String::new(), String::new())
+                            };
+                            // hyperplexed, a lane sharing the plex's samples:
+                            // the condition of the label's channels, as in the
+                            // reports
+                            let condition = match t.condition_label(k, sp) {
+                                Some(l) if !condition.is_empty() => format!("{condition}_{l}"),
+                                _ => condition,
                             };
                             let sample = if used { t.column(k, sp, c) } else { String::new() };
                             let channel = label.map_or(a.channel.clone(), |l| format!("{}_{l}", a.channel));

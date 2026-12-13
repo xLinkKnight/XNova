@@ -52,24 +52,49 @@ pub(super) struct TmtDesign {
     pub plexes: Vec<Plex>,
     /// Each run's plex (none: a run only identified, or excluded)
     pub run_plex: Vec<Option<usize>>,
-    /// Per plex, per channel of the label type: its annotation (sample `NA`:
-    /// not used)
-    pub annotation: Vec<Vec<ChannelAnnotation>>,
-    /// Per plex, per channel: the column name in the reports (unique)
-    pub columns: Vec<Vec<String>>,
+    /// Per plex, per lane, per channel of the label type: its annotation
+    /// (sample `NA`: not used). With hyperplexing each SILAC label is a lane:
+    /// its own annotation (a sample per channel and label), else the plex's;
+    /// without, one lane
+    pub annotation: Vec<Vec<Vec<ChannelAnnotation>>>,
+    /// Per plex, per lane: annotated for its label alone
+    pub own_lane: Vec<Vec<bool>>,
+    /// Per plex, per lane, per channel: the column name in the reports (unique)
+    pub columns: Vec<Vec<Vec<String>>>,
     /// Hyperplexing (SILAC labels on top of the isobaric ones): the MS1
     /// labels' names, each with sub-plexes of its own; empty without
     pub label_names: Vec<String>,
 }
 
 impl TmtDesign {
+    /// The lane of sub-plex `sp` of plex `k`: its SILAC label's (0 without)
+    pub fn lane(&self, k: usize, sp: usize) -> usize {
+        (self.plexes[k].subplexes[sp].label as usize).min(self.annotation[k].len().saturating_sub(1))
+    }
+
+    /// Channel `c`'s annotation in sub-plex `sp` of plex `k`
+    pub fn channel(&self, k: usize, sp: usize, c: usize) -> &ChannelAnnotation {
+        &self.annotation[k][self.lane(k, sp)][c]
+    }
+
     /// The report column of channel `c` of sub-plex `sp` of plex `k`: the
-    /// channel's sample, and with hyperplexing its MS1 label
+    /// channel's sample (with hyperplexing and a sample the labels share,
+    /// its MS1 label after it)
     pub fn column(&self, k: usize, sp: usize, c: usize) -> String {
-        match self.label_names.get(self.plexes[k].subplexes[sp].label as usize) {
-            Some(label) if self.hyperplexed() => format!("{}_{label}", self.columns[k][c]),
-            _ => self.columns[k][c].clone(),
-        }
+        self.columns[k][self.lane(k, sp)][c].clone()
+    }
+
+    /// The MS1 label of sub-plex `sp` of plex `k` (hyperplexing): its
+    /// channels are `<channel>_<label>` for MSstatsTMT
+    pub fn label_of(&self, k: usize, sp: usize) -> Option<&String> {
+        self.label_names.get(self.plexes[k].subplexes[sp].label as usize).filter(|_| self.hyperplexed())
+    }
+
+    /// The label its conditions take after them (`<condition>_<label>`):
+    /// a lane sharing the plex's annotation; a lane of its own says its
+    /// conditions itself
+    pub fn condition_label(&self, k: usize, sp: usize) -> Option<&String> {
+        self.label_of(k, sp).filter(|_| !self.own_lane[k][self.lane(k, sp)])
     }
 
     /// Is this a hyperplexed design?
@@ -271,13 +296,24 @@ impl Runner {
         let ts = &self.parameters.quant.tmt_settings;
         let channels = label.channels();
         let (names, run_plex) = sage_core::ms1quant::proteins::plexes(filenames, &self.parameters.quant.experiments);
-        let mut annotation = Vec::with_capacity(names.len());
-        for name in &names {
-            let given = ts.plexes.iter().find(|p| p.plex == *name).or(if names.len() == 1 && ts.plexes.len() == 1 {
-                ts.plexes.first()
-            } else {
-                None
-            });
+        // hyperplexing: each SILAC label gets the plex's sub-plexes, and a
+        // lane of channel annotations (its own, or the plex's)
+        // its messages once per search (the design is built for each report)
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let say = !SAID.swap(true, std::sync::atomic::Ordering::Relaxed);
+        macro_rules! say {
+            ($level:ident, $($arg:tt)*) => {
+                if say {
+                    log::$level!($($arg)*);
+                }
+            };
+        }
+        let label_names: Vec<String> = self.database.silac.as_ref().map(|l| l.names.clone()).unwrap_or_default();
+        let n_labels = label_names.len().max(1);
+        let lanes = if label_names.len() > 1 { label_names.len() } else { 1 };
+        // a plex's channels as annotated (listed, or in an annotation file),
+        // the others `<plex>_<channel>`
+        let read = |name: &str, given: Option<&crate::tmt_input::PlexAnnotation>| -> anyhow::Result<Vec<ChannelAnnotation>> {
             let mut listed: Vec<ChannelAnnotation> = match given {
                 Some(p) => match &p.annotation {
                     Some(path) if !path.trim().is_empty() => {
@@ -291,85 +327,133 @@ impl Runner {
             };
             for a in &listed {
                 if !channels.contains(&a.channel) {
-                    log::warn!("plex {name}: channel {} is not one of {}'s ({})", a.channel, label.name(), channels.join(", "));
+                    say!(warn, "plex {name}: channel {} is not one of {}'s ({})", a.channel, label.name(), channels.join(", "));
                 }
             }
-            let row: Vec<ChannelAnnotation> = channels
+            Ok(channels
                 .iter()
                 .map(|c| match listed.iter().position(|a| a.channel == *c) {
                     Some(at) => listed.swap_remove(at),
                     None => ChannelAnnotation { channel: c.clone(), sample: format!("{name}_{c}"), ..Default::default() },
                 })
-                .collect();
-            annotation.push(row);
+                .collect())
+        };
+        let shared_plexes: Vec<&crate::tmt_input::PlexAnnotation> = ts.plexes.iter().filter(|p| p.label.is_none()).collect();
+        let mut annotation = Vec::with_capacity(names.len());
+        let mut own_lane = Vec::with_capacity(names.len());
+        for name in &names {
+            let given = shared_plexes.iter().copied().find(|p| p.plex == *name).or(if names.len() == 1 && shared_plexes.len() == 1 {
+                shared_plexes.first().copied()
+            } else {
+                None
+            });
+            let shared = read(name, given)?;
+            let mut rows = Vec::with_capacity(lanes);
+            let mut own = Vec::with_capacity(lanes);
+            for l in 0..lanes {
+                // the label's entry for this plex (one plex: its one entry,
+                // whatever plex it names, as for the plex's own)
+                let given = label_names.get(l).filter(|_| lanes > 1).and_then(|ln| {
+                    let of_label: Vec<&crate::tmt_input::PlexAnnotation> =
+                        ts.plexes.iter().filter(|p| p.label.as_deref() == Some(ln.as_str())).collect();
+                    of_label.iter().copied().find(|p| p.plex == *name).or(if names.len() == 1 && of_label.len() == 1 {
+                        of_label.first().copied()
+                    } else {
+                        None
+                    })
+                });
+                match given {
+                    Some(g) => {
+                        rows.push(read(name, Some(g))?);
+                        own.push(true);
+                    }
+                    None => {
+                        rows.push(shared.clone());
+                        own.push(false);
+                    }
+                }
+            }
+            annotation.push(rows);
+            own_lane.push(own);
         }
-        // hyperplexing: each SILAC label gets the plex's sub-plexes
-        let label_names: Vec<String> = self.database.silac.as_ref().map(|l| l.names.clone()).unwrap_or_default();
-        let n_labels = label_names.len().max(1);
-        // sub-plexes, their channels (NA left out) and reference samples
+        if names.len() > 1 {
+            for p in ts.plexes.iter().filter(|p| !names.contains(&p.plex)) {
+                say!(warn, 
+                    "tmt_settings.plexes: no run is in plex {}: its channels are not used (the runs' plexes: {})",
+                    p.plex,
+                    names.join(", ")
+                );
+            }
+        }
+        for p in ts.plexes.iter().filter(|p| p.label.is_some()) {
+            let l = p.label.as_deref().unwrap_or("");
+            if lanes == 1 || !label_names.iter().any(|n| n == l) {
+                say!(warn, 
+                    "tmt_settings.plexes: plex {}'s channels for the SILAC label {l} are not used: the search's labels are {}",
+                    p.plex,
+                    if lanes == 1 { "none (no hyperplexing)".to_string() } else { label_names.join(", ") }
+                );
+            }
+        }
+        // sub-plexes, their channels (NA left out) and reference samples, per
+        // lane
         let counts = label.subplexes();
         let tags = [ts.ref_tag.trim().to_string(), ts.ref_d_tag.trim().to_string()];
         let mut plexes = Vec::with_capacity(names.len());
         for (k, name) in names.iter().enumerate() {
-            let mut subplexes = Vec::with_capacity(counts.len());
+            let mut subplexes = Vec::with_capacity(counts.len() * n_labels);
             let mut offset = 0;
             for (sp, &count) in counts.iter().enumerate() {
-                let used: Vec<usize> = (offset..offset + count).filter(|&c| !annotation[k][c].left_out()).collect();
-                let reference = if ts.reference == Reference::Sample {
-                    // the channel the design calls the bridge, else the one
-                    // whose sample holds the reference tag
-                    let bridges: Vec<usize> = used.iter().copied().filter(|&c| annotation[k][c].role == ChannelRole::Bridge).collect();
-                    let tag = &tags[sp.min(1)];
-                    let hits: Vec<usize> = match bridges.is_empty() {
-                        false => bridges,
-                        true => used.iter().copied().filter(|&c| !tag.is_empty() && annotation[k][c].sample.contains(tag.as_str())).collect(),
-                    };
-                    match hits.as_slice() {
-                        [one] => Some(*one),
-                        [] => anyhow::bail!(
-                            "plex {name}: no bridge channel: no channel is marked as the bridge, and no channel's sample holds \
-                             the reference tag \"{tag}\" ({}); mark the bridge on the Design tab, name the reference sample so, \
-                             or take a virtual reference",
-                            if sp == 0 { "ref_tag" } else { "ref_d_tag, the deuterated sub-plex" }
-                        ),
-                        _ => anyhow::bail!(
-                            "plex {name}: {} bridge channels ({}); a plex needs exactly one",
-                            hits.len(),
-                            hits.iter().map(|&c| annotation[k][c].channel.as_str()).collect::<Vec<_>>().join(", ")
-                        ),
-                    }
-                } else {
-                    None
-                };
                 for l in 0..n_labels {
-                    subplexes.push(Subplex { channels: used.clone(), reference, label: l as u8 });
+                    let row = &annotation[k][l.min(lanes - 1)];
+                    let which = match own_lane[k][l.min(lanes - 1)] {
+                        true => format!(" ({} label)", label_names[l]),
+                        false => String::new(),
+                    };
+                    let used: Vec<usize> = (offset..offset + count).filter(|&c| !row[c].left_out()).collect();
+                    let reference = if ts.reference == Reference::Sample {
+                        // the channel the design calls the bridge, else the one
+                        // whose sample holds the reference tag
+                        let bridges: Vec<usize> = used.iter().copied().filter(|&c| row[c].role == ChannelRole::Bridge).collect();
+                        let tag = &tags[sp.min(1)];
+                        let hits: Vec<usize> = match bridges.is_empty() {
+                            false => bridges,
+                            true => used.iter().copied().filter(|&c| !tag.is_empty() && row[c].sample.contains(tag.as_str())).collect(),
+                        };
+                        match hits.as_slice() {
+                            [one] => Some(*one),
+                            [] => anyhow::bail!(
+                                "plex {name}{which}: no bridge channel: no channel is marked as the bridge, and no channel's sample \
+                                 holds the reference tag \"{tag}\" ({}); mark the bridge on the Design tab, name the reference \
+                                 sample so, or take a virtual reference",
+                                if sp == 0 { "ref_tag" } else { "ref_d_tag, the deuterated sub-plex" }
+                            ),
+                            _ => anyhow::bail!(
+                                "plex {name}{which}: {} bridge channels ({}); a plex needs exactly one",
+                                hits.len(),
+                                hits.iter().map(|&c| row[c].channel.as_str()).collect::<Vec<_>>().join(", ")
+                            ),
+                        }
+                    } else {
+                        None
+                    };
+                    subplexes.push(Subplex { channels: used, reference, label: l as u8 });
                 }
                 offset += count;
             }
             plexes.push(Plex { name: name.clone(), subplexes });
         }
-        // unique column names
-        let mut seen: HashMap<String, usize> = HashMap::new();
-        for row in &annotation {
-            for a in row {
-                *seen.entry(a.sample.clone()).or_default() += 1;
-            }
-        }
-        let columns = annotation
-            .iter()
-            .zip(&names)
-            .map(|(row, plex)| {
-                row.iter().map(|a| if seen[&a.sample] > 1 { format!("{}_{plex}", a.sample) } else { a.sample.clone() }).collect()
-            })
-            .collect();
+        let columns = report_columns(&annotation, &own_lane, &names, &label_names);
         if label_names.len() > 1 {
-            log::info!(
-                "hyperplexing: the {} channels of each plex for each SILAC label ({}): each PSM fills its own label's",
+            let own: usize = own_lane.iter().flatten().filter(|&&x| x).count();
+            say!(info, 
+                "hyperplexing: the {} channels of each plex for each SILAC label ({}): each PSM fills its own label's{}",
                 label.name(),
-                label_names.join(", ")
+                label_names.join(", "),
+                if own > 0 { format!("; {own} plex label(s) with samples of their own") } else { String::new() }
             );
         }
-        Ok(TmtDesign { label, channels, plexes, run_plex, annotation, columns, label_names })
+        Ok(TmtDesign { label, channels, plexes, run_plex, annotation, own_lane, columns, label_names })
     }
 
     /// The reporters as TMT-Integrator takes them: S/N with `sn` (a Thermo
@@ -558,12 +642,14 @@ impl Runner {
             log::info!("- {no_reporters} PSMs without reporter ions ({} scans)", ts.quant_level.name());
         }
 
+        self.log_layout(&design);
         let (fates, thresholds) = tmti::filter(&psms, &design.plexes, &s);
         let rows = tmti::ratios(&psms, &fates, &design.plexes, &s);
         self.log_fates(&fates, &thresholds, &design);
         self.log_ms1_coverage(&psms, &fates, &design);
 
         let mut written = Vec::new();
+        written.push(self.write_channel_qc(&design, &psms, "channel_qc.tsv")?);
         written.push(self.write_tmt_psms(&design, &psms, &meta, &fates, filenames)?);
         written.push(self.write_tmt_annotation(&design)?);
         if ts.msstats {
@@ -1038,6 +1124,99 @@ impl Runner {
         Ok(path)
     }
 
+    /// The layout's warnings (the Design tab's checks), once per search
+    fn log_layout(&self, design: &TmtDesign) {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        for (warn, line) in layout_warnings(design, &self.parameters.quant.tmt_settings) {
+            match warn {
+                true => log::warn!("{line}"),
+                false => log::info!("{line}"),
+            }
+        }
+    }
+
+    /// `tmt-report/<name>` (`channel_qc.tsv`, the crosslinks'
+    /// `channel_qc_crosslinks.tsv`): each channel's reporters over its plex's
+    /// PSMs, against the plex's sample channels; the channels that look
+    /// mis-annotated said in the log
+    fn write_channel_qc(&self, design: &TmtDesign, psms: &[QuantPsm], name: &str) -> anyhow::Result<Url> {
+        let qc = channel_qc(design, psms);
+        let mut w = csv::WriterBuilder::new().delimiter(b'\t').from_writer(Vec::new());
+        w.write_record([
+            "plex",
+            "label",
+            "channel",
+            "role",
+            "sample",
+            "psms",
+            "with_reporter",
+            "median_reporter",
+            "summed_reporter",
+            "relative_to_plex",
+            "flag",
+        ])?;
+        // a channel's sample: its column in the reports
+        for q in &qc {
+            let a = design.channel(q.plex, q.subplex, q.channel);
+            let subplex = &design.plexes[q.plex].subplexes[q.subplex];
+            let role = if !subplex.channels.contains(&q.channel) {
+                "empty"
+            } else if subplex.reference == Some(q.channel) || a.role == ChannelRole::Bridge {
+                "bridge"
+            } else {
+                "sample"
+            };
+            w.write_record([
+                design.plexes[q.plex].name.as_str(),
+                design.label_of(q.plex, q.subplex).map_or("", String::as_str),
+                a.channel.as_str(),
+                role,
+                if role == "empty" { String::new() } else { design.column(q.plex, q.subplex, q.channel) }.as_str(),
+                &q.psms.to_string(),
+                &format!("{:.3}", q.with_reporter),
+                &format!("{:.1}", q.median),
+                &format!("{:.4e}", q.sum),
+                &format!("{:.3}", q.relative),
+                q.flag.unwrap_or(""),
+            ])?;
+        }
+        let flagged: Vec<&ChannelQc> = qc.iter().filter(|q| q.flag.is_some()).collect();
+        if qc.is_empty() {
+            log::info!("- channel check ({REPORT_DIR}/{name}): too few PSMs with reporters (20 per plex), or none in the samples' channels");
+        } else if flagged.is_empty() {
+            log::info!("- channel check ({REPORT_DIR}/{name}): every channel's reporters fit its annotation");
+        } else {
+            log::warn!("- channel check ({REPORT_DIR}/{name}): {} channel(s) look mis-annotated", flagged.len());
+            for q in flagged.iter().take(8) {
+                let a = design.channel(q.plex, q.subplex, q.channel);
+                let lane = design.label_of(q.plex, q.subplex).map_or(String::new(), |l| format!(" ({l})"));
+                let what = match q.flag {
+                    Some(EMPTY_LOOKING) => "is annotated as a sample but its reporters look empty: mark it empty, or check its sample",
+                    Some(CARRIER_LOOKING) => "carries several times the plex's reporters: a carrier (boost) channel? mark it empty to leave it out",
+                    _ => "is left out but holds reporters like a sample's: a sample marked empty?",
+                };
+                log::warn!(
+                    "  plex {}{lane}, channel {} ({}): reporters {:.0}% of the plex's sample channels' (median reporter {:.0}, in {:.0}% of the PSMs); it {what}",
+                    design.plexes[q.plex].name,
+                    a.channel,
+                    if a.left_out() { "empty".to_string() } else { design.column(q.plex, q.subplex, q.channel) },
+                    q.relative * 100.0,
+                    q.median,
+                    q.with_reporter * 100.0
+                );
+            }
+            if flagged.len() > 8 {
+                log::warn!("  and {} more", flagged.len() - 8);
+            }
+        }
+        let path = self.make_path(format!("{REPORT_DIR}/{name}"));
+        sage_cloudpath::write_bytes_sync(&path, w.into_inner()?)?;
+        Ok(path)
+    }
+
     /// `tmt-report/experiment_annotation.tsv`: FragPipe-Analyst's TMT
     /// annotation (plex, channel, sample, sample_name, condition, replicate)
     fn write_tmt_annotation(&self, design: &TmtDesign) -> anyhow::Result<Url> {
@@ -1046,11 +1225,12 @@ impl Runner {
         for (k, plex) in design.plexes.iter().enumerate() {
             for (sp, subplex) in plex.subplexes.iter().enumerate() {
                 for &c in &subplex.channels {
-                    let a = &design.annotation[k][c];
+                    let a = design.channel(k, sp, c);
                     let (mut condition, replicate) = condition_and_replicate(a, &plex.name);
                     let mut sample_name = a.sample.clone();
-                    // hyperplexing: each label's channels are samples of their own
-                    if let Some(label) = design.label_names.get(subplex.label as usize).filter(|_| design.hyperplexed()) {
+                    // hyperplexing with samples the labels share: each label's
+                    // channels are samples of their own
+                    if let Some(label) = design.condition_label(k, sp) {
                         condition = format!("{condition}_{label}");
                         sample_name = format!("{sample_name}_{label}");
                     }
@@ -1097,10 +1277,13 @@ impl Runner {
             let modified = peptide.display(&db.modifications).to_string();
             let plex = &design.plexes[p.plex];
             let run = filenames.get(p.run).cloned().unwrap_or_default();
-            for subplex in plex.subplexes.iter().filter(|sp| sp.label == p.label) {
-                let label = design.label_names.get(subplex.label as usize).filter(|_| design.hyperplexed());
+            for (sp, subplex) in plex.subplexes.iter().enumerate().filter(|(_, x)| x.label == p.label) {
+                // hyperplexing: the channel `<channel>_<label>`; the condition
+                // too when the labels share the plex's samples
+                let label = design.label_of(p.plex, sp);
+                let condition_label = design.condition_label(p.plex, sp);
                 for &c in &subplex.channels {
-                    let a = &design.annotation[p.plex][c];
+                    let a = design.channel(p.plex, sp, c);
                     let reference = (s.reference == Reference::Sample && subplex.reference == Some(c)) || a.role == ChannelRole::Bridge;
                     let (condition, replicate) = condition_and_replicate(a, &plex.name);
                     let (condition, replicate) = if reference { ("Norm".to_string(), "Norm".to_string()) } else { (condition, replicate) };
@@ -1115,7 +1298,7 @@ impl Runner {
                         run.as_str(),
                         &fraction[p.run].to_string(),
                         &label.map_or(a.channel.clone(), |l| format!("{}_{l}", a.channel)),
-                        &label.map_or(condition.clone(), |l| format!("{condition}_{l}")),
+                        &condition_label.map_or(condition.clone(), |l| format!("{condition}_{l}")),
                         replicate.as_str(),
                         &if v > 0.0 { format!("{v:.2}") } else { "NA".into() },
                     ])?;
@@ -1291,13 +1474,14 @@ impl Runner {
                 label: db.silac_channel(m.alpha).unwrap_or(0),
             });
         }
+        self.log_layout(&design);
         let (fates, thresholds) = tmti::filter(&psms, &design.plexes, &s);
         let rows = tmti::ratios(&psms, &fates, &design.plexes, &s);
         let used = fates.iter().filter(|f| **f == Fate::Used).count();
         log::info!("isobaric quantification of the crosslinks: {used} of {} crosslink-spectrum matches at 1% FDR used", csms.len());
         self.log_fates(&fates, &thresholds, &design);
         self.log_ms1_coverage(&psms, &fates, &design);
-        let mut written = Vec::new();
+        let mut written = vec![self.write_channel_qc(&design, &psms, "channel_qc_crosslinks.tsv")?];
         let rows_of: Vec<CsmRow> = csms
             .iter()
             .zip(&keys_of)
@@ -1440,10 +1624,13 @@ impl Runner {
                 continue;
             }
             let plex = &design.plexes[p.plex];
-            for subplex in plex.subplexes.iter().filter(|sp| sp.label == p.label) {
-                let label = design.label_names.get(subplex.label as usize).filter(|_| design.hyperplexed());
+            for (sp, subplex) in plex.subplexes.iter().enumerate().filter(|(_, x)| x.label == p.label) {
+                // hyperplexing: the channel `<channel>_<label>`; the condition
+                // too when the labels share the plex's samples
+                let label = design.label_of(p.plex, sp);
+                let condition_label = design.condition_label(p.plex, sp);
                 for &c in &subplex.channels {
-                    let a = &design.annotation[p.plex][c];
+                    let a = design.channel(p.plex, sp, c);
                     let reference = (s.reference == Reference::Sample && subplex.reference == Some(c)) || a.role == ChannelRole::Bridge;
                     let (condition, replicate) = condition_and_replicate(a, &plex.name);
                     let (condition, replicate) = if reference { ("Norm".to_string(), "Norm".to_string()) } else { (condition, replicate) };
@@ -1458,7 +1645,7 @@ impl Runner {
                         r.file.as_str(),
                         &fraction[p.run].to_string(),
                         &label.map_or(a.channel.clone(), |l| format!("{}_{l}", a.channel)),
-                        &label.map_or(condition.clone(), |l| format!("{condition}_{l}")),
+                        &condition_label.map_or(condition.clone(), |l| format!("{condition}_{l}")),
                         replicate.as_str(),
                         &if v > 0.0 { format!("{v:.2}") } else { "NA".into() },
                     ])?;
@@ -1469,6 +1656,271 @@ impl Runner {
         sage_cloudpath::write_bytes_sync(&path, w.into_inner()?)?;
         Ok(path)
     }
+}
+
+/// The reports' column of each plex's, lane's and channel's sample: a sample
+/// of the plex's annotation (a sample several plexes name, `_<plex>` after
+/// it; with hyperplexing then `_<label>`), a lane's own as given. A name
+/// still shared by used channels takes what tells them apart: their labels,
+/// then their plexes, then their channels
+fn report_columns(
+    annotation: &[Vec<Vec<ChannelAnnotation>>],
+    own_lane: &[Vec<bool>],
+    names: &[String],
+    label_names: &[String],
+) -> Vec<Vec<Vec<String>>> {
+    let lanes = annotation.first().map_or(1, Vec::len);
+    // the plexes naming each sample in their shared annotation
+    let mut seen: HashMap<String, BTreeSet<usize>> = HashMap::new();
+    for (k, rows) in annotation.iter().enumerate() {
+        if let Some(l) = (0..rows.len()).find(|&l| !own_lane[k][l]) {
+            for a in &rows[l] {
+                seen.entry(a.sample.clone()).or_default().insert(k);
+            }
+        }
+    }
+    let mut columns: Vec<Vec<Vec<String>>> = annotation
+        .iter()
+        .zip(names)
+        .enumerate()
+        .map(|(k, (rows, plex))| {
+            rows.iter()
+                .enumerate()
+                .map(|(l, row)| {
+                    row.iter()
+                        .map(|a| match (own_lane[k][l], lanes > 1) {
+                            (true, _) => a.sample.clone(),
+                            (false, shared_by_labels) => {
+                                let several = seen.get(&a.sample).map_or(0, BTreeSet::len) > 1;
+                                let base = if several { format!("{}_{plex}", a.sample) } else { a.sample.clone() };
+                                if shared_by_labels {
+                                    format!("{base}_{}", label_names[l])
+                                } else {
+                                    base
+                                }
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+    // names still shared by used channels: a lane's own takes its label, then
+    // its plex; then any lane its channel
+    for pass in 0..3 {
+        let mut taken: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        for (k, rows) in columns.iter().enumerate() {
+            for (l, row) in rows.iter().enumerate() {
+                for (c, name) in row.iter().enumerate() {
+                    if !annotation[k][l][c].left_out() {
+                        taken.entry(name.clone()).or_default().push((k, l));
+                    }
+                }
+            }
+        }
+        for (k, rows) in columns.iter_mut().enumerate() {
+            for (l, row) in rows.iter_mut().enumerate() {
+                if pass < 2 && !own_lane[k][l] {
+                    continue;
+                }
+                for (c, name) in row.iter_mut().enumerate() {
+                    if annotation[k][l][c].left_out() {
+                        continue;
+                    }
+                    let Some(at) = taken.get(name.as_str()).filter(|at| at.len() > 1) else {
+                        continue;
+                    };
+                    let add = match pass {
+                        0 if at.iter().any(|&(_, ll)| ll != l) => label_names.get(l).cloned(),
+                        1 if at.iter().any(|&(kk, _)| kk != k) => Some(names[k].clone()),
+                        2 => Some(annotation[k][l][c].channel.clone()),
+                        _ => None,
+                    };
+                    if let Some(add) = add {
+                        *name = format!("{name}_{add}");
+                    }
+                }
+            }
+        }
+    }
+    columns
+}
+
+/// A channel annotated as a sample whose summed reporters are under this
+/// share of its plex's sample channels' (their median) looks empty
+const EMPTY_SHARE: f64 = 0.10;
+/// A channel left out holding more than this share looks like a sample
+const SAMPLE_SHARE: f64 = 0.30;
+/// A sample channel holding more than this many times looks like a carrier
+const CARRIER_TIMES: f64 = 5.0;
+const EMPTY_LOOKING: &str = "probably empty";
+const CARRIER_LOOKING: &str = "a carrier?";
+const SAMPLE_LOOKING: &str = "left out, but holds reporters";
+
+/// One channel's reporters in one sub-plex of a plex
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ChannelQc {
+    pub plex: usize,
+    pub subplex: usize,
+    pub channel: usize,
+    /// The sub-plex's PSMs with reporters, and the share with this channel's
+    pub psms: usize,
+    pub with_reporter: f64,
+    pub median: f64,
+    /// The channel's reporters summed over the PSMs (its loading)
+    pub sum: f64,
+    /// Its sum against the median of the sub-plex's sample channels' sums
+    pub relative: f64,
+    pub flag: Option<&'static str>,
+}
+
+/// Each channel's reporters summed over its plex's PSMs (of its label, with
+/// hyperplexing; PSMs with reporters only: its loading, as sample loading
+/// normalization takes it), against the median of the plex's sample
+/// channels' sums: a sample whose reporters look empty, a carrier among the
+/// samples, a channel left out that holds a sample's. Sums, not medians:
+/// sparse reporters (single-cell channels beside a carrier) have medians of 0
+pub(super) fn channel_qc(design: &TmtDesign, psms: &[QuantPsm]) -> Vec<ChannelQc> {
+    let counts = design.label.subplexes();
+    let mut out = Vec::new();
+    for (k, plex) in design.plexes.iter().enumerate() {
+        let n_labels = (plex.subplexes.len() / counts.len().max(1)).max(1);
+        for (sp, subplex) in plex.subplexes.iter().enumerate() {
+            let which = (sp / n_labels).min(counts.len().saturating_sub(1));
+            let start: usize = counts[..which].iter().sum();
+            let range = start..start + counts.get(which).copied().unwrap_or(0);
+            let mine: Vec<&QuantPsm> =
+                psms.iter().filter(|p| p.plex == k && p.label == subplex.label && p.intensities.iter().any(|&x| x > 0.0)).collect();
+            if mine.len() < 20 {
+                continue;
+            }
+            let stats: Vec<(usize, f64, f64, f64)> = range
+                .map(|c| {
+                    let mut v: Vec<f64> = mine.iter().map(|p| p.intensities.get(c).copied().unwrap_or(0.0) as f64).collect();
+                    let with = v.iter().filter(|&&x| x > 0.0).count() as f64 / v.len() as f64;
+                    let sum: f64 = v.iter().sum();
+                    (c, median_of(&mut v), sum, with)
+                })
+                .collect();
+            let is_sample =
+                |c: usize| subplex.channels.contains(&c) && subplex.reference != Some(c) && design.channel(k, sp, c).role == ChannelRole::Sample;
+            let mut level: Vec<f64> = stats.iter().filter(|s| is_sample(s.0)).map(|s| s.2).collect();
+            let level = median_of(&mut level);
+            if level <= 0.0 {
+                continue;
+            }
+            for (c, m, sum, with) in stats {
+                let relative = sum / level;
+                let used = subplex.channels.contains(&c);
+                let flag = if is_sample(c) && relative < EMPTY_SHARE {
+                    Some(EMPTY_LOOKING)
+                } else if is_sample(c) && relative > CARRIER_TIMES {
+                    Some(CARRIER_LOOKING)
+                } else if !used && relative > SAMPLE_SHARE {
+                    Some(SAMPLE_LOOKING)
+                } else {
+                    None
+                };
+                out.push(ChannelQc { plex: k, subplex: sp, channel: c, psms: mine.len(), with_reporter: with, median: m, sum, relative, flag });
+            }
+        }
+    }
+    out
+}
+
+fn median_of(v: &mut [f64]) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    }
+}
+
+/// What may keep a layout from showing its conditions apart, as the Design
+/// tab checks it, for sage.exe's own users: (a warning, the line)
+pub(super) fn layout_warnings(design: &TmtDesign, ts: &TmtSettings) -> Vec<(bool, String)> {
+    let mut out = Vec::new();
+    let virtual_ref = ts.reference != Reference::Sample;
+    let sl_irs = ts.normalization.contains(&Normalization::SlIrs);
+    // the units normalized apart: each plex, and with samples per SILAC
+    // label each plex's label (shared lanes: the plex's, said once)
+    let lanes = design.own_lane.iter().flatten().any(|&own| own);
+    let mut units: Vec<(usize, usize, String)> = Vec::new();
+    for (k, plex) in design.plexes.iter().enumerate() {
+        for l in 0..design.annotation[k].len() {
+            if lanes {
+                units.push((k, l, format!("{} ({})", plex.name, design.label_names[l])));
+            } else if l == 0 {
+                units.push((k, l, plex.name.clone()));
+            }
+        }
+    }
+    let unset = |a: &ChannelAnnotation, plex: &str| {
+        a.role == ChannelRole::Sample && a.sample == format!("{plex}_{}", a.channel) && a.condition.is_empty() && a.replicate.is_empty()
+    };
+    // channels without a sample in plexes whose other channels have one
+    // named (a bridge or empty channels alone leave the rest samples)
+    for (k, l, unit) in &units {
+        let plex = &design.plexes[*k];
+        let row = &design.annotation[*k][*l];
+        {
+            let missing: Vec<&str> = row.iter().filter(|a| unset(a, &plex.name)).map(|a| a.channel.as_str()).collect();
+            let named = row.iter().any(|a| a.role == ChannelRole::Sample && !a.left_out() && !unset(a, &plex.name));
+            if named && !missing.is_empty() {
+                out.push((
+                    true,
+                    format!(
+                        "plex {unit}: channel(s) {} have no sample annotated: they are reported as samples{}; mark them empty (\"role\": \"empty\", or sample NA) if they are",
+                        missing.join(", "),
+                        if virtual_ref { ", and their noise counts in the virtual reference" } else { "" }
+                    ),
+                ));
+            }
+        }
+    }
+    // conditions confounded with the units
+    if units.len() > 1 {
+        let conditions: Vec<BTreeSet<String>> = units
+            .iter()
+            .map(|(k, l, _)| {
+                let plex = &design.plexes[*k].name;
+                design.annotation[*k][*l]
+                    .iter()
+                    .filter(|a| !a.left_out() && a.role == ChannelRole::Sample && !unset(a, plex))
+                    .map(|a| condition_and_replicate(a, plex).0)
+                    .collect()
+            })
+            .collect();
+        let all: BTreeSet<&String> = conditions.iter().flatten().collect();
+        let alone: Vec<&str> = (0..units.len()).filter(|&u| conditions[u].len() == 1).map(|u| units[u].2.as_str()).collect();
+        if all.len() > 1 && !alone.is_empty() {
+            let which = match (alone.len() == units.len(), lanes) {
+                (true, false) => "each plex holds one condition".to_string(),
+                (true, true) => "each plex's SILAC label holds one condition".to_string(),
+                (false, _) => format!("plex(es) {} hold one condition only", alone.join(", ")),
+            };
+            let (warn, why) = if virtual_ref && sl_irs {
+                (true, "SL+IRS without a bridge scales every plex to the same level, which removes the differences between their conditions; add a bridge to every plex (\"role\": \"bridge\", tmt_settings.reference sample), or spread the conditions over the plexes")
+            } else if virtual_ref {
+                (true, "ratios to each plex's average cannot show the differences between their conditions, and the abundances keep them only through the MS1 reference intensity; spread the conditions over the plexes, or add a bridge")
+            } else {
+                (false, "the bridge links the plexes, but plex and condition effects cannot be told apart")
+            };
+            out.push((warn, format!("isobaric design: {which}: {why}")));
+        }
+    }
+    if virtual_ref && design.annotation.iter().flatten().flatten().any(|a| a.role == ChannelRole::Bridge) {
+        out.push((
+            false,
+            "isobaric design: channels are marked as the bridge, but the reference is virtual (tmt_settings.reference): the bridges are reported as samples".to_string(),
+        ));
+    }
+    out
 }
 
 /// Each run's fraction within its plex: as the design gives it, else 1, 2,
@@ -1629,6 +2081,177 @@ pub(super) fn report_bytes(ctx: &LevelContext, header: &[&str], groups: &[Group]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn annotate(channel: &str, sample: &str, condition: &str, role: ChannelRole) -> ChannelAnnotation {
+        ChannelAnnotation { channel: channel.into(), sample: sample.into(), condition: condition.into(), role, ..Default::default() }
+    }
+
+    /// A TMT10 design of `rows` (per plex, per lane), every channel used
+    /// unless left out, no reference channel
+    fn design_of(rows: Vec<Vec<Vec<ChannelAnnotation>>>, own_lane: Vec<Vec<bool>>, label_names: Vec<String>) -> TmtDesign {
+        let label = Isobaric::Tmt10;
+        let channels = label.channels();
+        let names: Vec<String> = (1..=rows.len()).map(|k| format!("P{k}")).collect();
+        let n_labels = label_names.len().max(1);
+        let plexes = rows
+            .iter()
+            .zip(&names)
+            .map(|(lanes, name)| Plex {
+                name: name.clone(),
+                subplexes: (0..n_labels)
+                    .map(|l| {
+                        let row = &lanes[l.min(lanes.len() - 1)];
+                        Subplex { channels: (0..row.len()).filter(|&c| !row[c].left_out()).collect(), reference: None, label: l as u8 }
+                    })
+                    .collect(),
+            })
+            .collect();
+        let columns = report_columns(&rows, &own_lane, &names, &label_names);
+        TmtDesign { label, channels, plexes, run_plex: Vec::new(), annotation: rows, own_lane, columns, label_names }
+    }
+
+    fn plex_of(name: &str, conditions: &[&str]) -> Vec<ChannelAnnotation> {
+        Isobaric::Tmt10
+            .channels()
+            .iter()
+            .zip(conditions)
+            .enumerate()
+            .map(|(i, (c, cond))| match *cond {
+                "" => annotate(c, &format!("{name}_{c}"), "", ChannelRole::Sample),
+                "NA" => annotate(c, "NA", "", ChannelRole::Empty),
+                "Bridge" => annotate(c, &format!("Bridge_{name}"), "", ChannelRole::Bridge),
+                cond => annotate(c, &format!("{cond}_{name}_{i}"), cond, ChannelRole::Sample),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lanes_name_their_columns() {
+        let labels = vec!["light".to_string(), "heavy".to_string()];
+        let shared = plex_of("P1", &["A"; 10]);
+        // the labels share the plex's samples: `<sample>_<label>`
+        let d = design_of(vec![vec![shared.clone(), shared.clone()]], vec![vec![false, false]], labels.clone());
+        assert_eq!(d.column(0, 0, 0), "A_P1_0_light");
+        assert_eq!(d.column(0, 1, 0), "A_P1_0_heavy");
+        assert_eq!(d.condition_label(0, 1).map(String::as_str), Some("heavy"));
+        // a lane of its own: its samples as given, its conditions its own
+        let mut heavy = plex_of("P1", &["B"; 10]);
+        heavy[3].sample = "A_P1_3".into();
+        let d = design_of(vec![vec![shared.clone(), heavy]], vec![vec![false, true]], labels);
+        assert_eq!(d.column(0, 1, 0), "B_P1_0");
+        assert_eq!(d.channel(0, 1, 0).condition, "B");
+        assert_eq!(d.condition_label(0, 1), None);
+        assert_eq!(d.label_of(0, 1).map(String::as_str), Some("heavy"));
+        // a name the shared samples have, but no column: as given
+        assert_eq!(d.column(0, 1, 3), "A_P1_3");
+        assert_eq!(d.column(0, 0, 3), "A_P1_3_light");
+        // two lanes of their own naming one sample alike: each its label after it
+        let twin = plex_of("P1", &["C"; 10]);
+        let d = design_of(vec![vec![twin.clone(), twin]], vec![vec![true, true]], vec!["light".into(), "heavy".into()]);
+        assert_eq!((d.column(0, 0, 2), d.column(0, 1, 2)), ("C_P1_2_light".to_string(), "C_P1_2_heavy".to_string()));
+        // two plexes' light lanes naming a pool alike: each its plex after it
+        let mut p1 = plex_of("P1", &["C"; 10]);
+        let mut p2 = plex_of("P2", &["D"; 10]);
+        p1[9].sample = "pool_light".into();
+        p2[9].sample = "pool_light".into();
+        let d = design_of(
+            vec![vec![p1.clone(), plex_of("P1", &["E"; 10])], vec![p2, plex_of("P2", &["F"; 10])]],
+            vec![vec![true, true], vec![true, true]],
+            vec!["light".into(), "heavy".into()],
+        );
+        assert_eq!((d.column(0, 0, 9), d.column(1, 0, 9)), ("pool_light_P1".to_string(), "pool_light_P2".to_string()));
+        // two channels of one plex named alike: each its channel after it
+        p1[1].sample = p1[0].sample.clone();
+        let d = design_of(vec![vec![p1]], vec![vec![false]], Vec::new());
+        assert_eq!((d.column(0, 0, 0), d.column(0, 0, 1)), ("C_P1_0_126".to_string(), "C_P1_0_127N".to_string()));
+        // no hyperplexing: one lane, the samples as they are
+        let d = design_of(vec![vec![shared]], vec![vec![false]], Vec::new());
+        assert_eq!(d.column(0, 0, 0), "A_P1_0");
+        assert_eq!(d.label_of(0, 0), None);
+    }
+
+    #[test]
+    fn layouts_that_hide_conditions_are_said() {
+        let p1 = plex_of("P1", &["Ctrl", "Ctrl", "Ctrl", "Ctrl", "Ctrl", "Ctrl", "Ctrl", "Ctrl", "Ctrl", ""]);
+        let p2 = plex_of("P2", &["KO"; 10]);
+        let d = design_of(vec![vec![p1], vec![p2]], vec![vec![false], vec![false]], Vec::new());
+        let mut ts = TmtSettings::default();
+        ts.reference = Reference::Average;
+        ts.normalization = vec![Normalization::SlIrs];
+        let w = layout_warnings(&d, &ts);
+        assert!(w.iter().any(|(warn, t)| *warn && t.starts_with("plex P1: channel(s) 131N have no sample")), "{w:?}");
+        assert!(w.iter().any(|(warn, t)| *warn && t.contains("each plex holds one condition") && t.contains("removes the differences")), "{w:?}");
+        // empty channels alone: the others are samples, nothing to say
+        let mut one_empty = plex_of("P1", &[""; 10]);
+        one_empty[1] = annotate("127N", "NA", "", ChannelRole::Empty);
+        let d1 = design_of(vec![vec![one_empty]], vec![vec![false]], Vec::new());
+        assert!(layout_warnings(&d1, &ts).is_empty(), "{:?}", layout_warnings(&d1, &ts));
+        // with a bridge: said, not warned
+        ts.reference = Reference::Sample;
+        let w = layout_warnings(&d, &ts);
+        assert!(w.iter().any(|(warn, t)| !*warn && t.contains("cannot be told apart")), "{w:?}");
+        // conditions spread over the plexes: nothing to say about them
+        let mixed = plex_of("P1", &["Ctrl", "KO", "Ctrl", "KO", "Ctrl", "KO", "Ctrl", "KO", "Ctrl", "KO"]);
+        let d = design_of(vec![vec![mixed.clone()], vec![mixed]], vec![vec![false], vec![false]], Vec::new());
+        assert!(layout_warnings(&d, &ts).is_empty());
+        // a sample per SILAC label: each label's channels are normalized
+        // apart, so a label holding one condition hides it
+        ts.reference = Reference::Average;
+        let labels = vec!["light".to_string(), "heavy".to_string()];
+        let d = design_of(vec![vec![plex_of("P1", &["WT"; 10]), plex_of("P1", &["KO"; 10])]], vec![vec![true, true]], labels.clone());
+        let w = layout_warnings(&d, &ts);
+        assert!(w.iter().any(|(warn, t)| *warn && t.contains("each plex's SILAC label holds one condition")), "{w:?}");
+        // the labels sharing the plex's: said once, for the plex
+        let half = plex_of("P1", &["WT", "WT", "WT", "WT", "WT", "", "", "", "", ""]);
+        let d = design_of(vec![vec![half.clone(), half]], vec![vec![false, false]], labels);
+        let w = layout_warnings(&d, &ts);
+        assert_eq!(w.iter().filter(|(_, t)| t.contains("have no sample")).count(), 1, "{w:?}");
+        assert!(w[0].1.starts_with("plex P1: channel(s) 129N, 129C, 130N, 130C, 131N have"), "{w:?}");
+    }
+
+    #[test]
+    fn channels_whose_reporters_do_not_fit_their_annotation_are_flagged() {
+        // 127N a sample but empty; 131N left out but full; 126 a carrier
+        let mut row = plex_of("P1", &["A"; 10]);
+        row[9] = annotate("131N", "NA", "", ChannelRole::Empty);
+        let d = design_of(vec![vec![row]], vec![vec![false]], Vec::new());
+        let psms: Vec<QuantPsm> = (0..40)
+            .map(|i| {
+                let base = 1000.0 + 10.0 * i as f32;
+                let mut x = vec![base; 10];
+                x[0] = base * 20.0;
+                x[1] = base * 0.02;
+                x[9] = base * 0.9;
+                QuantPsm {
+                    plex: 0,
+                    run: 0,
+                    ion: i,
+                    probability: 1.0,
+                    purity: None,
+                    labelled: true,
+                    overlabelled: false,
+                    unique: true,
+                    gene_category: 0,
+                    excluded: false,
+                    ntt: 2,
+                    carries_mod: true,
+                    rt: 10.0,
+                    ms1: 0.0,
+                    intensities: x,
+                    label: 0,
+                    resolution: Vec::new(),
+                    snr: Vec::new(),
+                }
+            })
+            .collect();
+        let qc = channel_qc(&d, &psms);
+        let flag = |c: usize| qc.iter().find(|q| q.channel == c).and_then(|q| q.flag);
+        assert_eq!(flag(0), Some(CARRIER_LOOKING));
+        assert_eq!(flag(1), Some(EMPTY_LOOKING));
+        assert_eq!(flag(9), Some(SAMPLE_LOOKING));
+        assert_eq!(flag(4), None);
+        assert_eq!(qc.len(), 10);
+    }
 
     #[test]
     fn peptide_places_and_windows() {

@@ -1037,17 +1037,21 @@ pub fn apply_sheet(
 
 /// The runs `paths` as XNova's design table (sage.exe writes the same
 /// columns to design.tsv): a row per run, or per run and channel with
-/// isobaric labels (the label type's channels and the plexes' annotation)
-pub fn design_tsv(design: &Design, paths: &[String], isobaric: Option<(&[String], &crate::isobaric::IsoSettings)>) -> String {
+/// isobaric labels (the label type's channels, the plexes' annotation and,
+/// hyperplexed, the SILAC labels: a row per channel and label,
+/// `<channel>_<label>`)
+pub fn design_tsv(design: &Design, paths: &[String], isobaric: Option<(&[String], &crate::isobaric::IsoSettings, &[String])>) -> String {
     let mut out = String::from("file\ttype\tplex\tfraction\ttech_rep\tbatch\tchannel\trole\tsample\tcondition\tbio_rep\n");
     let num = |x: Option<u32>| x.map_or(String::new(), |x| x.to_string());
     for p in paths {
         let r = design.get(file_name(p));
         let kind = r.get(Field::Type);
         match isobaric {
-            Some((channels, iso)) if r.run_type.quantified() => {
+            Some((channels, iso, labels)) if r.run_type.quantified() => {
                 let plex = if r.plex.is_empty() { "plex1".to_string() } else { r.plex.clone() };
-                for a in iso.channels_of(&plex, channels) {
+                for (label, rows) in iso.lanes_of(&plex, labels, channels) {
+                for a in rows {
+                    let channel = label.as_ref().map_or(a.channel.clone(), |l| format!("{}_{l}", a.channel));
                     let role = if a.role == ChannelRole::Bridge {
                         "bridge"
                     } else if a.left_out() {
@@ -1064,7 +1068,7 @@ pub fn design_tsv(design: &Design, paths: &[String], isobaric: Option<(&[String]
                         &num(r.fraction),
                         &num(r.tech_rep),
                         &r.batch,
-                        &a.channel,
+                        &channel,
                         role,
                         sample,
                         condition,
@@ -1072,6 +1076,7 @@ pub fn design_tsv(design: &Design, paths: &[String], isobaric: Option<(&[String]
                     ]
                     .join("\t");
                     out.push('\n');
+                }
                 }
             }
             _ => {
@@ -1153,8 +1158,15 @@ pub fn msstats_annotation(design: &Design, paths: &[String]) -> String {
 }
 
 /// MSstatsTMT's annotation: Run, Fraction, TechRepMixture, Channel,
-/// Condition (`Norm`: the bridge, `Empty`), BioReplicate, Mixture
-pub fn msstats_tmt_annotation(design: &Design, paths: &[String], channels: &[String], iso: &crate::isobaric::IsoSettings) -> String {
+/// Condition (`Norm`: the bridge, `Empty`), BioReplicate, Mixture; with
+/// hyperplexing (the SILAC labels) a channel per label, `<channel>_<label>`
+pub fn msstats_tmt_annotation(
+    design: &Design,
+    paths: &[String],
+    channels: &[String],
+    iso: &crate::isobaric::IsoSettings,
+    labels: &[String],
+) -> String {
     let mut out = String::from("Run,Fraction,TechRepMixture,Channel,Condition,BioReplicate,Mixture\n");
     let mut fraction_of: HashMap<String, u32> = HashMap::new();
     for p in paths {
@@ -1166,7 +1178,9 @@ pub fn msstats_tmt_annotation(design: &Design, paths: &[String], channels: &[Str
         let n = fraction_of.entry(plex.clone()).or_insert(0);
         *n += 1;
         let fraction = r.fraction.unwrap_or(*n);
-        for a in iso.channels_of(&plex, channels) {
+        for (label, rows) in iso.lanes_of(&plex, labels, channels) {
+        for a in rows {
+            let channel = label.as_ref().map_or(a.channel.clone(), |l| format!("{}_{l}", a.channel));
             let (condition, bio) = if a.role == ChannelRole::Bridge {
                 ("Norm".to_string(), "Norm".to_string())
             } else if a.left_out() {
@@ -1180,11 +1194,12 @@ pub fn msstats_tmt_annotation(design: &Design, paths: &[String], channels: &[Str
                 csv_field(&r.file),
                 fraction,
                 r.tech_rep.unwrap_or(1),
-                csv_field(&a.channel),
+                csv_field(&channel),
                 csv_field(&condition),
                 csv_field(&bio),
                 csv_field(&plex)
             );
+        }
         }
     }
     out
@@ -1281,7 +1296,7 @@ pub fn plan_layout(input: &PlanInput) -> Result<Vec<PlexAnnotation>, String> {
                 role: ChannelRole::Sample,
             };
         }
-        out.push(PlexAnnotation { plex, channels, annotation: None });
+        out.push(PlexAnnotation { plex, channels, annotation: None, label: None });
     }
     Ok(out)
 }
@@ -1493,10 +1508,23 @@ mod tests {
         assert_eq!((a[1].sample.as_str(), a[1].condition.as_str()), ("Ctrl_1", "Ctrl"));
         assert_eq!(a[2].role, ChannelRole::Empty);
         // and back out
-        let out = msstats_tmt_annotation(&d, &paths, &channels, &iso);
+        let out = msstats_tmt_annotation(&d, &paths, &channels, &iso, &[]);
         assert!(out.contains("p1_f1.raw,1,1,126,Norm,Norm,M1"), "{out}");
         assert!(out.contains("p1_f1.raw,1,1,127N,Ctrl,Ctrl_1,M1"), "{out}");
         assert!(out.contains("127C,Empty,Empty,M1"), "{out}");
+        // hyperplexed: a channel per label; a lane of its own its samples,
+        // the plex's shared ones `<condition>_<label>`
+        let mut iso = iso;
+        let labels = names(&["light", "heavy"]);
+        let mut heavy = iso.lane_of("M1", Some("heavy"), &channels);
+        heavy[1] = ChannelAnnotation { channel: "127N".into(), sample: "KO_1".into(), condition: "KO".into(), replicate: "1".into(), ..Default::default() };
+        iso.set_lane("M1", Some("heavy"), heavy);
+        let out = msstats_tmt_annotation(&d, &paths, &channels, &iso, &labels);
+        assert!(out.contains("p1_f1.raw,1,1,127N_light,Ctrl_light,Ctrl_1_light,M1"), "{out}");
+        assert!(out.contains("p1_f1.raw,1,1,127N_heavy,KO,KO_1,M1"), "{out}");
+        assert!(out.contains("p1_f2.raw,2,1,126_heavy,Norm,Norm,M1"), "{out}");
+        let table = design_tsv(&d, &paths, Some((&channels, &iso, &labels)));
+        assert!(table.lines().any(|l| l.starts_with("p1_f1.raw\t") && l.contains("\t127N_heavy\tsample\tKO_1\tKO\t1")), "{table}");
     }
 
     #[test]

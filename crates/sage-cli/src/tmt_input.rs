@@ -62,6 +62,10 @@ pub struct PlexAnnotation {
     /// The plex: an experiment of `quant.experiments` (all runs are one plex
     /// without them)
     pub plex: String,
+    /// Hyperplexing: the SILAC label (`light`, `heavy`) whose channels this
+    /// annotates, a sample per channel and label; unset, every label's
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<ChannelAnnotation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -356,7 +356,8 @@ fn tab_picture(images: &Path, name: &str, tab: Tab, s: &Settings, sage: &str, sa
 /// library runs identified only and a QC run excluded, the KO-A runs
 /// selected with their condition token picked (tab-design); and three
 /// TMTpro-16 plexes of four fractions each, laid out by the planner with a
-/// bridge in 134N (tab-design-isobaric)
+/// bridge in 134N (tab-design-isobaric); and two TMT10 plexes hyperplexed
+/// with SILAC, a sample per label (tab-design-hyperplex)
 fn design_pictures(images: &Path, s: &Settings, sage: &str) {
     let dir = Path::new(&s.output_directory).parent().map(Path::to_path_buf).unwrap_or_default();
     let mut runs = Vec::new();
@@ -420,6 +421,52 @@ fn design_pictures(images: &Path, s: &Settings, sage: &str) {
     let selected: Vec<String> = tmt.spectra.iter().take(4).map(|p| design::file_name(p).to_string()).collect();
     let cells: Vec<(usize, usize)> = (0..3).map(|k| (k, channels.len() - 1)).collect();
     design_picture(images, "tab-design-isobaric", &tmt, sage, design_ui::DesignUi::demo(&selected, vec![3], "_ ", &cells));
+
+    // hyperplexing: TMT10 on SILAC duplex, a sample per label: the light
+    // channels untreated, the heavy ones treated, each with its bridge
+    let mut hyper = s.clone();
+    hyper.crosslink.enabled = false;
+    hyper.tmt = Tmt::Tmt10;
+    hyper.tmt_level = sage_core::tmt::QuantLevel::Ms2;
+    hyper.iso.reference = sage_core::tmt_integrator::Reference::Sample;
+    hyper.labels.enabled = true;
+    hyper.labels.set(crate::settings::LabelPreset::SilacDuplex);
+    hyper.spectra.clear();
+    for plex in 1..=2 {
+        for fraction in 1..=4 {
+            let name = format!("20261212_QE-HF_TMT10-SILAC_P{plex}_F{fraction:02}.raw");
+            hyper.spectra.push(dir.join("tmt").join(&name).to_string_lossy().into_owned());
+            let r = hyper.design.row_mut(&name);
+            r.plex = format!("P{plex}");
+            r.fraction = Some(fraction);
+        }
+    }
+    let channels = hyper.tmt.channels(&[]);
+    hyper.iso.plexes = design::plan_layout(&design::PlanInput {
+        conditions: vec![("WT".into(), 8), ("KO".into(), 8)],
+        channels: channels.clone(),
+        bridge: Some(channels.len() - 1),
+        reserved: Default::default(),
+        prefix: "P".into(),
+    })
+    .expect("a layout");
+    let plexes = ["P1".to_string(), "P2".to_string()];
+    let labels = ["light".to_string(), "heavy".to_string()];
+    hyper.iso.split_lanes(&plexes, &labels, &channels);
+    for plex in &plexes {
+        for (label, treated) in [("light", ""), ("heavy", "+drug")] {
+            let mut rows = hyper.iso.lane_of(plex, Some(label), &channels);
+            for a in rows.iter_mut().filter(|a| !a.condition.is_empty()) {
+                let condition = format!("{}{treated}", a.condition.trim_end_matches(&format!("_{label}")));
+                a.sample = format!("{condition}_{}", a.replicate);
+                a.condition = condition;
+            }
+            hyper.iso.set_lane(plex, Some(label), rows);
+        }
+    }
+    let selected: Vec<String> = Vec::new();
+    let cells: Vec<(usize, usize)> = (0..4).map(|k| (k, channels.len() - 1)).collect();
+    design_picture(images, "tab-design-hyperplex", &hyper, sage, design_ui::DesignUi::demo(&selected, vec![3], "_ ", &cells));
 }
 
 /// The Design tab drawn with `st` as its state, saved as `images/<name>.png`

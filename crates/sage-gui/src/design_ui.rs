@@ -173,6 +173,8 @@ pub struct DesignUi {
     plan_reserved: String,
     plan_prefix: String,
     plan_reference: bool,
+    /// Hyperplexing: a sample per SILAC label (a lane of each plex per label)
+    lanes: bool,
 }
 
 impl Default for DesignUi {
@@ -225,6 +227,7 @@ impl Default for DesignUi {
             plan_reserved: String::new(),
             plan_prefix: "P".into(),
             plan_reference: true,
+            lanes: false,
         }
     }
 }
@@ -357,6 +360,14 @@ pub(crate) fn summary(s: &Settings) -> String {
             0 => "one plex".to_string(),
             n => format!("{n} plex(es)"),
         });
+        let labels = hyperplex_labels(s);
+        if !labels.is_empty() {
+            parts.push(format!(
+                "hyperplexed: {} SILAC labels{}",
+                labels.len(),
+                if s.iso.has_lanes() { ", a sample per label" } else { "" }
+            ));
+        }
     } else if conditions.is_empty() {
         parts.push("no conditions: each run a sample of its own".into());
     } else {
@@ -526,7 +537,8 @@ fn shortcuts(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[String],
 /// The design as XNova's design table
 fn table_text(s: &Settings, paths: &[String], isobaric: bool) -> String {
     let channels = s.tmt.channels(&s.iso.reporter_mz);
-    design::design_tsv(&s.design, paths, isobaric.then_some((channels.as_slice(), &s.iso)))
+    let labels = hyperplex_labels(s);
+    design::design_tsv(&s.design, paths, isobaric.then_some((channels.as_slice(), &s.iso, labels.as_slice())))
 }
 
 fn read_sheet(st: &mut DesignUi, text: &str, file: Option<String>) {
@@ -621,7 +633,7 @@ fn toolbar(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[String], i
             }
             if isobaric {
                 if ui.button("MSstatsTMT annotation…").clicked() {
-                    save(st, "msstatstmt_annotation.csv", design::msstats_tmt_annotation(&s.design, paths, &channels, &s.iso));
+                    save(st, "msstatstmt_annotation.csv", design::msstats_tmt_annotation(&s.design, paths, &channels, &s.iso, &hyperplex_labels(s)));
                     ui.close_menu();
                 }
             } else if ui.button("MSstats annotation…").clicked() {
@@ -1585,6 +1597,33 @@ fn cell_label(a: &ChannelAnnotation, plex: &str) -> (String, bool) {
     }
 }
 
+/// Hyperplexing (MS1 labels on top of the isobaric ones): the SILAC labels'
+/// names, light first; empty without
+pub(crate) fn hyperplex_labels(s: &Settings) -> Vec<String> {
+    if s.tmt == Tmt::None || !s.labels.enabled {
+        return Vec::new();
+    }
+    s.labels.core().map(|c| c.names()).ok().filter(|n| n.len() > 1).unwrap_or_default()
+}
+
+/// A column of the plex grid: a plex, or one SILAC label's lane of it
+type GridColumn = (String, Option<String>);
+
+fn column_name((plex, label): &GridColumn) -> String {
+    match label {
+        Some(l) => format!("{plex} {l}"),
+        None => plex.clone(),
+    }
+}
+
+/// A bridge channel's sample: `Bridge_<plex>`, and a lane's `_<label>`
+fn bridge_name(plex: &str, label: Option<&str>) -> String {
+    match label {
+        Some(l) => format!("Bridge_{plex}_{l}"),
+        None => format!("Bridge_{plex}"),
+    }
+}
+
 /// The plexes' channels: a grid in rainbow colours, roles, checks, planner
 fn plex_section(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[String]) {
     heading(ui, "Plexes and channels");
@@ -1609,14 +1648,50 @@ fn plex_section(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[Strin
     if plexes.is_empty() {
         plexes.push("plex1".into());
     }
-    st.cells.retain(|&(k, c)| k < plexes.len() && c < channels.len());
+    // hyperplexing: a sample per SILAC label, each label a lane of the plex
+    let labels = hyperplex_labels(s);
+    if !labels.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            let mut on = st.lanes || s.iso.has_lanes();
+            let r = ui.checkbox(&mut on, "A sample per SILAC label").on_hover_text(format!(
+                "Hyperplexing: SILAC labels ({}; Labeling, Quantification tab) on top of the isobaric ones, so each \
+                 channel holds a sample per label.\n\
+                 • off: every label's channels hold the plex's samples, reported as <sample>_<label> with the \
+                 condition <condition>_<label>\n\
+                 • on: a column per plex and label (a lane), each with samples and conditions of its own. Turning it \
+                 on copies each plex's samples to its lanes as they are reported, so nothing changes until you edit \
+                 them; turning it off keeps the {} lane's.\n\
+                 Each label's channels are normalized apart: a lane needs its own bridge with Reference sample.",
+                labels.join(", "),
+                labels[0]
+            ));
+            if r.changed() {
+                st.checkpoint(s);
+                if on {
+                    s.iso.split_lanes(&plexes, &labels, &channels);
+                    st.say("A column per plex and SILAC label: give each label's channels their samples", Level::Ok);
+                } else {
+                    s.iso.merge_lanes(&plexes, &labels, &channels);
+                    st.say(format!("Every label's channels hold the plex's samples again: the {} lane's kept", labels[0]), Level::Info);
+                }
+                st.lanes = on;
+                st.cells.clear();
+            }
+        });
+    } else if s.iso.has_lanes() {
+        note(ui, "Channels are annotated per SILAC label, but the search has no MS1 labels (Labeling, Quantification tab): sage.exe reads each plex's own annotation only.");
+    }
+    let lanes_on = !labels.is_empty() && (st.lanes || s.iso.has_lanes());
+    let lanes: Vec<Option<String>> = if lanes_on { labels.iter().cloned().map(Some).collect() } else { vec![None] };
+    let cols: Vec<GridColumn> = plexes.iter().flat_map(|p| lanes.iter().map(move |l| (p.clone(), l.clone()))).collect();
+    st.cells.retain(|&(k, c)| k < cols.len() && c < channels.len());
     let runs_of = |plex: &str| files.iter().filter(|f| {
         let r = s.design.get(f);
         r.run_type.quantified() && (r.plex == plex || (r.plex.is_empty() && plex == "plex1" && s.design.plexes(&files).is_empty()))
     }).count();
 
     // the grid
-    let ann: Vec<Vec<ChannelAnnotation>> = plexes.iter().map(|p| s.iso.channels_of(p, &channels)).collect();
+    let ann: Vec<Vec<ChannelAnnotation>> = cols.iter().map(|(p, l)| s.iso.lane_of(p, l.as_deref(), &channels)).collect();
     let label_w = 96.0;
     let col_w = 124.0;
     let pointer = ui.input(|i| i.pointer.interact_pos());
@@ -1627,20 +1702,26 @@ fn plex_section(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[Strin
     }
     let mut double: Option<(usize, usize)> = None;
     egui::ScrollArea::horizontal().id_salt("design_plex_grid").show(ui, |ui| {
-        let total = label_w + col_w * plexes.len() as f32;
+        let total = label_w + col_w * cols.len() as f32;
         let (hrect, _) = ui.allocate_exact_size(vec2(total, CELL), Sense::hover());
         ui.painter().text(hrect.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, "Channel", FontId::proportional(13.0), theme::muted(ui));
-        for (k, plex) in plexes.iter().enumerate() {
+        for (k, (plex, label)) in cols.iter().enumerate() {
             let r = Rect::from_min_size(pos2(hrect.left() + label_w + k as f32 * col_w, hrect.top()), vec2(col_w - 4.0, CELL));
             let resp = ui.interact(r, ui.id().with(("plex_head", k)), Sense::click());
-            ui.painter().text(r.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, plex, FontId::proportional(13.5), ui.visuals().strong_text_color());
+            let at = ui.painter().text(r.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, plex, FontId::proportional(13.5), ui.visuals().strong_text_color());
+            if let Some(l) = label {
+                ui.painter().text(pos2(at.right() + 5.0, r.center().y), Align2::LEFT_CENTER, l, FontId::proportional(12.5), theme::muted(ui));
+            }
             if resp.clicked() {
                 if !mods.command {
                     st.cells.clear();
                 }
                 st.cells.extend((0..channels.len()).map(|c| (k, c)));
             }
-            resp.on_hover_text(format!("{} run(s) in {plex}. Click to select its channels.", runs_of(plex)));
+            resp.on_hover_text(match label {
+                Some(l) => format!("{} run(s) in {plex}; the {l} label's channels. Click to select them.", runs_of(plex)),
+                None => format!("{} run(s) in {plex}. Click to select its channels.", runs_of(plex)),
+            });
         }
         for (c, ch) in channels.iter().enumerate() {
             let (rrect, _) = ui.allocate_exact_size(vec2(total, CELL), Sense::hover());
@@ -1655,14 +1736,15 @@ fn plex_section(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[Strin
                 if !mods.command {
                     st.cells.clear();
                 }
-                st.cells.extend((0..plexes.len()).map(|k| (k, c)));
+                st.cells.extend((0..cols.len()).map(|k| (k, c)));
             }
             head.on_hover_text("Click to select this channel in every plex");
-            for (k, plex) in plexes.iter().enumerate() {
+            for (k, (plex, _)) in cols.iter().enumerate() {
+                let name = column_name(&cols[k]);
                 let cell = Rect::from_min_size(pos2(rrect.left() + label_w + k as f32 * col_w, rrect.top() + 1.0), vec2(col_w - 4.0, CELL - 2.0));
                 let resp = ui.interact(cell, ui.id().with(("plex_cell", k, c)), Sense::click_and_drag());
                 let is_selected = st.cells.contains(&(k, c));
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, is_selected, format!("{plex} {ch}")));
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, is_selected, format!("{name} {ch}")));
                 if resp.drag_started() {
                     st.cell_base = if mods.command { st.cells.clone() } else { BTreeSet::new() };
                     st.cell_anchor = Some((k, c));
@@ -1714,9 +1796,9 @@ fn plex_section(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[Strin
                 let painter = ui.painter_at(cell);
                 painter.text(cell.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, &label, FontId::proportional(12.5), text_color);
                 let tip = match a.role {
-                    ChannelRole::Bridge => format!("{plex} {ch}: the bridge (pooled reference)"),
-                    _ if a.left_out() => format!("{plex} {ch}: empty (left out)"),
-                    _ => format!("{plex} {ch}: sample {}{}", a.sample, if a.condition.is_empty() { String::new() } else { format!(", condition {} replicate {}", a.condition, a.replicate) }),
+                    ChannelRole::Bridge => format!("{name} {ch}: the bridge (pooled reference)"),
+                    _ if a.left_out() => format!("{name} {ch}: empty (left out)"),
+                    _ => format!("{name} {ch}: sample {}{}", a.sample, if a.condition.is_empty() { String::new() } else { format!(", condition {} replicate {}", a.condition, a.replicate) }),
                 };
                 resp.on_hover_text(tip);
             }
@@ -1745,7 +1827,7 @@ fn plex_section(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[Strin
                     st.say("Type a condition first", Level::Warn);
                 } else {
                     st.checkpoint(s);
-                    set_cells(s, st, &plexes, &channels, |a, plex, rep| {
+                    set_cells(s, st, &cols, &channels, |a, _, _, rep| {
                         let rep = rep.unwrap_or(1);
                         *a = ChannelAnnotation {
                             channel: a.channel.clone(),
@@ -1754,19 +1836,18 @@ fn plex_section(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[Strin
                             replicate: rep.to_string(),
                             role: ChannelRole::Sample,
                         };
-                        let _ = plex;
                     }, Some(&condition));
                 }
             }
             if ui.add_enabled(any, egui::Button::new("Bridge")).on_hover_text("The pooled reference sample of each plex (Define reference: Reference sample); MSstatsTMT's Norm").clicked() {
                 st.checkpoint(s);
-                set_cells(s, st, &plexes, &channels, |a, plex, _| {
-                    *a = ChannelAnnotation { channel: a.channel.clone(), sample: format!("Bridge_{plex}"), role: ChannelRole::Bridge, ..Default::default() };
+                set_cells(s, st, &cols, &channels, |a, plex, label, _| {
+                    *a = ChannelAnnotation { channel: a.channel.clone(), sample: bridge_name(plex, label), role: ChannelRole::Bridge, ..Default::default() };
                 }, None);
             }
             if ui.add_enabled(any, egui::Button::new("Empty")).on_hover_text("No sample, or a carrier (boost) channel: left out of the normalization and the reports").clicked() {
                 st.checkpoint(s);
-                set_cells(s, st, &plexes, &channels, |a, _, _| {
+                set_cells(s, st, &cols, &channels, |a, _, _, _| {
                     *a = ChannelAnnotation { channel: a.channel.clone(), sample: "NA".into(), role: ChannelRole::Empty, ..Default::default() };
                 }, None);
             }
@@ -1777,7 +1858,7 @@ fn plex_section(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[Strin
                 let name = st.cell_sample.trim().to_string();
                 if !name.is_empty() {
                     st.checkpoint(s);
-                    set_cells(s, st, &plexes, &channels, |a, _, _| {
+                    set_cells(s, st, &cols, &channels, |a, _, _, _| {
                         a.sample = name.clone();
                         if a.role == ChannelRole::Empty {
                             a.role = ChannelRole::Sample;
@@ -1787,7 +1868,7 @@ fn plex_section(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[Strin
             }
             if ui.add_enabled(any, egui::Button::new("Clear")).on_hover_text("Back to <plex>_<channel>").clicked() {
                 st.checkpoint(s);
-                set_cells(s, st, &plexes, &channels, |a, plex, _| {
+                set_cells(s, st, &cols, &channels, |a, plex, _, _| {
                     *a = ChannelAnnotation { channel: a.channel.clone(), sample: format!("{plex}_{}", a.channel), ..Default::default() };
                 }, None);
             }
@@ -1800,13 +1881,13 @@ fn plex_section(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[Strin
                     .clicked()
             {
                 st.checkpoint(s);
-                copy_layout(s, &plexes, &channels);
+                copy_layout(s, &plexes, &lanes, &channels);
             }
             ui.label(RichText::new("FragPipe annotation into").color(theme::muted(ui)));
-            st.annotation_plex = st.annotation_plex.min(plexes.len() - 1);
-            ComboBox::from_id_salt("design_annotation_plex").selected_text(plexes[st.annotation_plex].clone()).show_ui(ui, |ui| {
-                for (k, p) in plexes.iter().enumerate() {
-                    ui.selectable_value(&mut st.annotation_plex, k, p);
+            st.annotation_plex = st.annotation_plex.min(cols.len() - 1);
+            ComboBox::from_id_salt("design_annotation_plex").selected_text(column_name(&cols[st.annotation_plex])).show_ui(ui, |ui| {
+                for (k, col) in cols.iter().enumerate() {
+                    ui.selectable_value(&mut st.annotation_plex, k, column_name(col));
                 }
             });
             if ui.button("Import…").on_hover_text("A FragPipe annotation file (<experiment>_annotation.txt): one line per channel, its name and its sample; NA leaves it out; the sample holding the Ref sample tag is the bridge").clicked() {
@@ -1814,9 +1895,9 @@ fn plex_section(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[Strin
                     match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| crate::isobaric::parse_annotation(&t)) {
                         Ok(found) => {
                             st.checkpoint(s);
-                            let plex = plexes[st.annotation_plex].clone();
+                            let (plex, label) = cols[st.annotation_plex].clone();
                             let tag = s.iso.ref_tag.trim().to_string();
-                            let mut rows = s.iso.channels_of(&plex, &channels);
+                            let mut rows = s.iso.lane_of(&plex, label.as_deref(), &channels);
                             for mut a in found {
                                 if a.sample.eq_ignore_ascii_case("NA") {
                                     a.role = ChannelRole::Empty;
@@ -1827,8 +1908,8 @@ fn plex_section(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[Strin
                                     *r = a;
                                 }
                             }
-                            s.iso.set_channels(&plex, rows);
-                            st.say(format!("{} annotated from {}", plex, path.display()), Level::Ok);
+                            s.iso.set_lane(&plex, label.as_deref(), rows);
+                            st.say(format!("{} annotated from {}", column_name(&cols[st.annotation_plex]), path.display()), Level::Ok);
                         }
                         Err(e) => st.say(format!("{}: {e}", path.display()), Level::Bad),
                     }
@@ -1839,7 +1920,7 @@ fn plex_section(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[Strin
             }
         });
     });
-    for (level, text) in plex_checks(s, &plexes, &channels) {
+    for (level, text) in plex_checks(s, &cols, &channels, &labels) {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(match level {
                 Level::Bad => "✖",
@@ -1858,25 +1939,26 @@ fn plex_section(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[Strin
         });
     }
     if st.planner_open {
-        planner(ui, s, st, &channels);
+        planner(ui, s, st, &channels, lanes_on);
     }
 }
 
-/// Apply `f` to each selected channel (plex by plex, channel by channel),
-/// with the next free replicate of `condition` when one is given
+/// Apply `f` (the channel, its plex and lane) to each selected channel
+/// (column by column, channel by channel), with the next free replicate of
+/// `condition` when one is given
 fn set_cells(
     s: &mut Settings,
     st: &mut DesignUi,
-    plexes: &[String],
+    cols: &[GridColumn],
     channels: &[String],
-    f: impl Fn(&mut ChannelAnnotation, &str, Option<u32>),
+    f: impl Fn(&mut ChannelAnnotation, &str, Option<&str>, Option<u32>),
     condition: Option<&str>,
 ) {
     let cells: Vec<(usize, usize)> = st.cells.iter().copied().collect();
     let mut used: BTreeSet<u32> = BTreeSet::new();
     if let Some(cond) = condition {
-        for (k, plex) in plexes.iter().enumerate() {
-            for (c, a) in s.iso.channels_of(plex, channels).iter().enumerate() {
+        for (k, (plex, label)) in cols.iter().enumerate() {
+            for (c, a) in s.iso.lane_of(plex, label.as_deref(), channels).iter().enumerate() {
                 if a.condition == cond && !st.cells.contains(&(k, c)) {
                     if let Some(r) = design::parse_number(&a.replicate) {
                         used.insert(r);
@@ -1885,12 +1967,12 @@ fn set_cells(
             }
         }
     }
-    for (k, plex) in plexes.iter().enumerate() {
+    for (k, (plex, label)) in cols.iter().enumerate() {
         let mine: Vec<usize> = cells.iter().filter(|(kk, _)| *kk == k).map(|(_, c)| *c).collect();
         if mine.is_empty() {
             continue;
         }
-        let mut rows = s.iso.channels_of(plex, channels);
+        let mut rows = s.iso.lane_of(plex, label.as_deref(), channels);
         for c in mine {
             let rep = condition.map(|_| {
                 let mut n = 1;
@@ -1900,28 +1982,29 @@ fn set_cells(
                 used.insert(n);
                 n
             });
-            f(&mut rows[c], plex, rep);
+            f(&mut rows[c], plex, label.as_deref(), rep);
         }
-        s.iso.set_channels(plex, rows);
+        s.iso.set_lane(plex, label.as_deref(), rows);
     }
 }
 
-/// The first plex's layout in every plex: its conditions in the same
-/// channels, replicates numbered on
-fn copy_layout(s: &mut Settings, plexes: &[String], channels: &[String]) {
-    let first = s.iso.channels_of(&plexes[0], channels);
+/// The first plex's layout in every plex (each lane in the same lane): its
+/// conditions in the same channels, replicates numbered on
+fn copy_layout(s: &mut Settings, plexes: &[String], lanes: &[Option<String>], channels: &[String]) {
+    let firsts: Vec<Vec<ChannelAnnotation>> = lanes.iter().map(|l| s.iso.lane_of(&plexes[0], l.as_deref(), channels)).collect();
     let mut next: BTreeMap<String, u32> = BTreeMap::new();
-    for a in &first {
+    for a in firsts.iter().flatten() {
         if let (false, Some(r)) = (a.condition.is_empty(), design::parse_number(&a.replicate)) {
             let n = next.entry(a.condition.clone()).or_insert(0);
             *n = (*n).max(r);
         }
     }
     for plex in &plexes[1..] {
+        for (label, first) in lanes.iter().zip(&firsts) {
         let rows: Vec<ChannelAnnotation> = first
             .iter()
             .map(|a| match a.role {
-                ChannelRole::Bridge => ChannelAnnotation { channel: a.channel.clone(), sample: format!("Bridge_{plex}"), role: ChannelRole::Bridge, ..Default::default() },
+                ChannelRole::Bridge => ChannelAnnotation { channel: a.channel.clone(), sample: bridge_name(plex, label.as_deref()), role: ChannelRole::Bridge, ..Default::default() },
                 ChannelRole::Empty => a.clone(),
                 ChannelRole::Sample if a.is_unset(&plexes[0]) => ChannelAnnotation { channel: a.channel.clone(), sample: format!("{plex}_{}", a.channel), ..Default::default() },
                 ChannelRole::Sample if !a.condition.is_empty() => {
@@ -1938,13 +2021,16 @@ fn copy_layout(s: &mut Settings, plexes: &[String], channels: &[String]) {
                 ChannelRole::Sample => ChannelAnnotation { channel: a.channel.clone(), sample: format!("{}_{plex}", a.sample), ..Default::default() },
             })
             .collect();
-        s.iso.set_channels(plex, rows);
+        s.iso.set_lane(plex, label.as_deref(), rows);
+        }
     }
 }
 
-/// What would stop the search, or make the normalization hide differences
-fn plex_checks(s: &Settings, plexes: &[String], channels: &[String]) -> Vec<(Level, String)> {
+/// What would stop the search, or make the normalization hide differences:
+/// each column (a plex, or a SILAC label's lane of it) is normalized apart
+fn plex_checks(s: &Settings, cols: &[GridColumn], channels: &[String], labels: &[String]) -> Vec<(Level, String)> {
     let mut out = Vec::new();
+    let lanes = cols.iter().any(|(_, l)| l.is_some());
     let reference = s.iso.reference == Reference::Sample;
     let virtual_ref = !reference;
     let sl_irs = matches!(s.iso.normalization, NormChoice::All | NormChoice::One(Normalization::SlIrs));
@@ -1952,8 +2038,10 @@ fn plex_checks(s: &Settings, plexes: &[String], channels: &[String]) -> Vec<(Lev
     let tags = [s.iso.ref_tag.trim().to_string(), s.iso.ref_d_tag.trim().to_string()];
     let mut by_plex: Vec<BTreeSet<String>> = Vec::new();
     let mut marked = 0;
-    for plex in plexes {
-        let ann = s.iso.channels_of(plex, channels);
+    for col in cols {
+        let plex = &col.0;
+        let name = column_name(col);
+        let ann = s.iso.lane_of(plex, col.1.as_deref(), channels);
         let mut start = 0;
         for (sp, &count) in counts.iter().enumerate() {
             let part = &ann[start..(start + count).min(ann.len())];
@@ -1966,21 +2054,26 @@ fn plex_checks(s: &Settings, plexes: &[String], channels: &[String]) -> Vec<(Lev
                 out.push((
                     Level::Bad,
                     match bridges {
-                        0 => format!("{plex}{what}: no bridge channel. With Define reference: Reference sample the search stops until each plex has exactly one: select its cell and mark it Bridge."),
-                        n => format!("{plex}{what}: {n} bridge channels; a plex needs exactly one."),
+                        0 => format!(
+                            "{name}{what}: no bridge channel. With Define reference: Reference sample the search stops until each {} has exactly one: select its cell and mark it Bridge.",
+                            if lanes { "plex's label" } else { "plex" }
+                        ),
+                        n => format!("{name}{what}: {n} bridge channels; a {} needs exactly one.", if lanes { "plex's label" } else { "plex" }),
                     },
                 ));
             }
             start += count;
         }
-        let set = ann.iter().any(|a| !a.is_unset(plex));
+        // channels without a sample where others have one named (a bridge or
+        // empty channels alone leave the rest samples)
+        let set = ann.iter().any(|a| a.role == ChannelRole::Sample && !a.left_out() && !a.is_unset(plex));
         let unset: Vec<&str> = ann.iter().filter(|a| a.is_unset(plex)).map(|a| a.channel.as_str()).collect();
         if set && !unset.is_empty() {
             let shown = if unset.len() > 6 { format!("{}, ... ({} channels)", unset[..6].join(", "), unset.len()) } else { unset.join(", ") };
             out.push((
                 Level::Warn,
                 format!(
-                    "{plex}: {shown} without a sample. Mark empty channels Empty, or they are reported as samples{}.",
+                    "{name}: {shown} without a sample. Mark empty channels Empty, or they are reported as samples{}.",
                     if virtual_ref { " and their noise counts in the virtual reference" } else { "" }
                 ),
             ));
@@ -1995,12 +2088,16 @@ fn plex_checks(s: &Settings, plexes: &[String], channels: &[String]) -> Vec<(Lev
     if marked > 0 && virtual_ref {
         out.push((Level::Info, "Bridges are marked, but the reference is virtual (each plex's average): the bridge channels are reported as samples.".into()));
     }
-    // one condition per plex: plex and condition cannot be told apart
-    let alone: Vec<usize> = (0..plexes.len()).filter(|&k| by_plex[k].len() == 1).collect();
+    // one condition per plex (lane): plex and condition cannot be told apart
+    let alone: Vec<usize> = (0..cols.len()).filter(|&k| by_plex[k].len() == 1).collect();
     let all_conditions: BTreeSet<&String> = by_plex.iter().flatten().collect();
-    if plexes.len() > 1 && all_conditions.len() > 1 && !alone.is_empty() {
-        let names: Vec<&str> = alone.iter().map(|&k| plexes[k].as_str()).collect();
-        let which = if alone.len() == plexes.len() { "Each plex holds one condition".to_string() } else { format!("{} hold(s) one condition only", names.join(", ")) };
+    if cols.len() > 1 && all_conditions.len() > 1 && !alone.is_empty() {
+        let names: Vec<String> = alone.iter().map(|&k| column_name(&cols[k])).collect();
+        let which = match (alone.len() == cols.len(), lanes) {
+            (true, false) => "Each plex holds one condition".to_string(),
+            (true, true) => "Each plex's SILAC label holds one condition".to_string(),
+            (false, _) => format!("{} hold(s) one condition only", names.join(", ")),
+        };
         let (level, why) = if virtual_ref && sl_irs {
             (Level::Bad, "SL+IRS without a bridge scales every plex to the same level, which removes the differences between their conditions. Add a bridge to every plex, or spread each condition over the plexes.")
         } else if virtual_ref {
@@ -2010,7 +2107,20 @@ fn plex_checks(s: &Settings, plexes: &[String], channels: &[String]) -> Vec<(Lev
         };
         out.push((level, format!("{which}: {why}")));
     }
-    if out.is_empty() && plexes.iter().any(|p| s.iso.channels_of(p, channels).iter().any(|a| !a.is_unset(p))) {
+    // lanes of labels the search does not have
+    let stray: BTreeSet<&str> =
+        s.iso.plexes.iter().filter_map(|p| p.label.as_deref()).filter(|l| !labels.iter().any(|x| x == l)).collect();
+    if !stray.is_empty() && !labels.is_empty() {
+        out.push((
+            Level::Warn,
+            format!(
+                "Channels are annotated for SILAC label(s) {}, which the search does not have ({}): they are not used.",
+                stray.into_iter().collect::<Vec<_>>().join(", "),
+                labels.join(", ")
+            ),
+        ));
+    }
+    if out.is_empty() && cols.iter().any(|(p, l)| s.iso.lane_of(p, l.as_deref(), channels).iter().any(|a| !a.is_unset(p))) {
         out.push((Level::Ok, "The layout holds. Conditions are labels only: no normalization step reads them.".into()));
     }
     out
@@ -2018,7 +2128,7 @@ fn plex_checks(s: &Settings, plexes: &[String], channels: &[String]) -> Vec<(Lev
 
 /// The plex layout planner: conditions and their numbers of samples in, a
 /// balanced layout with bridges out
-fn planner(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, channels: &[String]) {
+fn planner(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, channels: &[String], lanes: bool) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.label(theme::bold("Plan a layout"));
         note(
@@ -2026,6 +2136,9 @@ fn planner(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, channels: &[String]
             "As few plexes as the samples need; each condition spread over the plexes as evenly as can be and moved to \
              other channels from plex to plex; the bridge in the same channel of every plex; channels left over are empty.",
         );
+        if lanes {
+            note(ui, "A sample per SILAC label: the plan is each plex's, and each label's lane takes it as <sample>_<label> (the plexes' own lanes are replaced).");
+        }
         let mut remove = None;
         egui::Grid::new("design_plan_rows").spacing([10.0, 4.0]).show(ui, |ui| {
             for (i, (name, n)) in st.plan_rows.iter_mut().enumerate() {
@@ -2358,17 +2471,17 @@ mod tests {
             a.condition = "KO".into();
         }
         s.iso.set_channels("P2", p2);
-        let plexes = vec!["P1".to_string(), "P2".to_string()];
-        let checks = plex_checks(&s, &plexes, &channels);
+        let plexes: Vec<GridColumn> = vec![("P1".to_string(), None), ("P2".to_string(), None)];
+        let checks = plex_checks(&s, &plexes, &channels, &[]);
         assert!(checks.iter().any(|(l, t)| *l == Level::Bad && t.starts_with("P2: no bridge")), "{checks:?}");
         // a virtual reference with SL+IRS: one condition per plex hides them
         s.iso.reference = Reference::Average;
         s.iso.normalization = NormChoice::One(Normalization::SlIrs);
-        let checks = plex_checks(&s, &plexes, &channels);
+        let checks = plex_checks(&s, &plexes, &channels, &[]);
         assert!(checks.iter().any(|(l, t)| *l == Level::Bad && t.contains("removes the differences")), "{checks:?}");
         // MD: a warning, not an error
         s.iso.normalization = NormChoice::One(Normalization::Md);
-        let checks = plex_checks(&s, &plexes, &channels);
+        let checks = plex_checks(&s, &plexes, &channels, &[]);
         assert!(checks.iter().any(|(l, t)| *l == Level::Warn && t.contains("Each plex holds one condition")), "{checks:?}");
     }
 
@@ -2385,10 +2498,58 @@ mod tests {
         p1[9].role = ChannelRole::Bridge;
         s.iso.set_channels("P1", p1);
         let plexes = vec!["P1".to_string(), "P2".to_string(), "P3".to_string()];
-        copy_layout(&mut s, &plexes, &channels);
+        copy_layout(&mut s, &plexes, &[None], &channels);
         let p3 = s.iso.channels_of("P3", &channels);
         assert_eq!((p3[0].sample.as_str(), p3[1].sample.as_str()), ("A_5", "B_5"));
         assert_eq!(p3[9].role, ChannelRole::Bridge);
         assert_eq!(p3[9].sample, "Bridge_P3");
+    }
+
+    #[test]
+    fn a_sample_per_silac_label_gives_each_label_a_lane() {
+        let mut s = tmt(2);
+        s.labels.enabled = true;
+        s.labels.set(crate::settings::LabelPreset::SilacDuplex);
+        let labels = hyperplex_labels(&s);
+        assert_eq!(labels, vec!["light".to_string(), "heavy".to_string()]);
+        let channels = s.tmt.channels(&[]);
+        let mut p1 = s.iso.channels_of("P1", &channels);
+        p1[0] = ChannelAnnotation { channel: "126".into(), sample: "WT_1".into(), condition: "WT".into(), replicate: "1".into(), ..Default::default() };
+        s.iso.set_channels("P1", p1);
+        assert!(summary(&s).contains("hyperplexed: 2 SILAC labels"), "{}", summary(&s));
+        let mut h = harness(s);
+        h.get_by_label("A sample per SILAC label").click();
+        h.run_steps(2);
+        assert!(h.state().1.lanes && h.state().0.iso.has_lanes());
+        // each label's lane: the plex's samples as reported for the label
+        assert_eq!(h.state().0.iso.lane_of("P1", Some("heavy"), &channels)[0].sample, "WT_1_heavy");
+        // heavy 127N of both plexes: KO, numbered over them
+        h.get_by_label("P1 heavy 127N").click();
+        h.run_steps(2);
+        let p = center(&h, "P2 heavy 127N");
+        click_at(&mut h, p, Modifiers::COMMAND);
+        h.state_mut().1.cell_condition = "KO".into();
+        h.get_all_by_label("Set").last().expect("the channels' Set").click();
+        h.run_steps(2);
+        let iso = &h.state().0.iso;
+        assert_eq!(iso.lane_of("P2", Some("heavy"), &channels)[1].sample, "KO_2");
+        assert!(iso.lane_of("P2", Some("light"), &channels)[1].is_unset("P2"));
+        // each lane needs its own bridge
+        let mut s = h.state().0.clone();
+        s.iso.reference = Reference::Sample;
+        let mut light = s.iso.lane_of("P1", Some("light"), &channels);
+        light[9].role = ChannelRole::Bridge;
+        s.iso.set_lane("P1", Some("light"), light);
+        let cols: Vec<GridColumn> =
+            ["P1", "P2"].iter().flat_map(|p| labels.iter().map(move |l| (p.to_string(), Some(l.clone())))).collect();
+        let checks = plex_checks(&s, &cols, &channels, &labels);
+        assert!(checks.iter().any(|(l, t)| *l == Level::Bad && t.starts_with("P1 heavy: no bridge")), "{checks:?}");
+        assert!(!checks.iter().any(|(_, t)| t.starts_with("P1 light: no bridge")), "{checks:?}");
+        // off again: the light lanes' samples, the plexes' own
+        h.get_by_label("A sample per SILAC label").click();
+        h.run_steps(2);
+        let iso = &h.state().0.iso;
+        assert!(!iso.has_lanes() && !h.state().1.lanes);
+        assert_eq!(iso.channels_of("P1", &channels)[0].sample, "WT_1");
     }
 }
