@@ -617,7 +617,15 @@ impl Runner {
             sage_core::ms1quant::linear::inputs(&self.database, features, &lfq, &formulas, |run, scan, rt| source.faims_cv(run, scan, rt));
         // retention times as they are: no alignment needed without transfers
         let alignments: Vec<sage_core::ml::retention_alignment::Alignment> = Vec::new();
-        let quantified = sage_core::ms1quant::quantify(&inputs.analytes, &inputs.identifications, &source, n_files, &alignments, &lfq);
+        let quantified = sage_core::ms1quant::quantify(
+            &inputs.analytes,
+            &inputs.identifications,
+            &source,
+            n_files,
+            &alignments,
+            &lfq,
+            &sage_core::ms1quant::RunGroups::none(n_files),
+        );
         log::info!(
             "- precursor intensities: {} of {} identified ions in their runs have an MS1 peak",
             quantified.summary.ms2_peaks,
@@ -1168,7 +1176,18 @@ impl Runner {
             let voltages = self.recorded_voltages();
             let source = self.ms1_source(ms1, &voltages);
             let formulas = self.mod_formulas();
-            let result = sage_core::crosslink_quant::quantify_features(matches, settings, &lfq, db, ms1, &source, n_files, None, &formulas);
+            let result = sage_core::crosslink_quant::quantify_features(
+                matches,
+                settings,
+                &lfq,
+                db,
+                ms1,
+                &source,
+                n_files,
+                None,
+                &formulas,
+                &sage_core::ms1quant::RunGroups::none(n_files),
+            );
             for entry in &result.lfq {
                 let key = sage_core::crosslink_quant::species_key(&matches[entry.csm]);
                 for (run, &a) in entry.areas.iter().enumerate() {

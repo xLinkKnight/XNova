@@ -24,6 +24,27 @@ The experiment design: which runs are which samples, their conditions and replic
 
 The tab adapts to the search: with isobaric labels the runs have plexes rather than conditions (the channels hold the samples, below), and the line under the title names the quantification (label-free, MS1 labels, isobaric, crosslinking, isotope-labelled linker).
 
+## Fractionated samples
+
+A sample separated off-line (SEC, SCX, high-pH reversed phase, ...) into fractions, each run on its own, is one sample: give its runs the same condition, biological replicate and technical replicate, and its fractions their numbers. Select a sample's runs and press **Fractions of one sample**: they take the condition typed in the box (else the first run's), the first run's replicate (else the condition's next one), and fractions 1, 2, ... in the order shown (unless they have numbers already); the **Conditions** list then says, for example, "2 sample(s) of up to 6 fractions". Setting a condition on runs whose names hold fractions (`F01`, `Fr2`) but have no fraction numbers makes each run a sample of its own, and the tab says so.
+
+What XNova does with them:
+
+- **Identifications**: every run is searched; the FDR is computed once over all of them, so a sample's peptides, proteins and crosslinks are the union over its fractions.
+- **Intensities**: each ion's peak is traced in each run on its own; the sample's intensity is the sum over its fractions (a peptide that spills into the next fraction is counted in both), as are its spectral counts. SILAC, TMT and crosslink tables combine them the same way.
+- **Normalization**: a sample's fractions are never normalized against each other (their contents differ by design). With several samples, each run gets the factor that makes the ions' intensities summed over each sample's fractions change least from sample to sample: MaxLFQ's delayed normalization ([Cox et al. 2014](https://doi.org/10.1074/mcp.M113.031591)), fitted with robust weights (Huber's, then Tukey's biweight) so that the ions that really change do not count; each sample's level is then the median of its ions' log ratios to the sample with the most ions, within one MAD of it, as the run-to-run normalization takes it. A weak injection is scaled up: the log names the runs with the lowest and the highest factor. A single fractionated sample keeps its fractions as they are. Designs without fractions keep the run-to-run normalization.
+- **Match-between-runs**: when the runs have fraction numbers, a run takes transfers only from runs of the same or adjacent fractions, as MaxQuant does, so a peptide of fraction 3 is not looked for in fraction 10.
+
+Checked on PRIDE PXD016470 (Millikin et al., J Proteome Res 2020, [doi:10.1021/acs.jproteome.9b00796](https://doi.org/10.1021/acs.jproteome.9b00796)): a K562 digest with E. coli spiked in at 1x and 2x, each mix in 6 fractions, each fraction injected 3 times on a Q Exactive (36 runs; condition 1x or 2x, the injection as the technical replicate, the fraction its number), E. coli expected at log2 2x/1x +1 and human at 0. Proteins quantified in all six samples (MaxLFQ):
+
+| Normalization | E. coli median (IQR) | within 0.5 of +1 | human median (IQR) | within 0.5 of 0 |
+|---|---|---|---|---|
+| run against run (XNova 2.6 and the Design tab's first build) | +0.958 (0.643) | 69% | -0.219 (0.517) | 69% |
+| fractions: delayed normalization | +1.005 (0.214) | 94.5% | -0.018 (0.183) | 96.3% |
+| none | +1.012 (0.270) | 91.5% | -0.005 (0.209) | 94.9% |
+
+The fractions gave 95,259 peptides at 1% FDR, 471 E. coli and 4,892 human proteins in all six samples; the single shot of each mix 33,502 peptides, 218 and 2,840 proteins. The injections varied (one fraction run at a third of its siblings' intensities, factor 3.9), which the delayed normalization takes out; run against run, each fraction was scaled to another fraction's spill-over.
+
 ## Many runs at once
 
 - **Select** runs: click; **drag** over runs (the table scrolls when the pointer leaves it); **Shift+click** to extend from the last click; **Ctrl+click** to add or remove one; **Ctrl+A** or **Select all** for every run shown, **Invert**, **None** or **Esc**. The filter shows the runs whose name, condition, batch, plex or type holds its text; **only runs not assigned yet** shows the rest.

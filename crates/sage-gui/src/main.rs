@@ -3615,7 +3615,8 @@ fn features_sections(ui: &mut Ui, s: &mut Settings) {
             times, intensities and 1/K0 of the ions both detect); a donor's ion is looked for at its time shifted \
             by the median shift of the ions around it; every transfer has an m/z-shifted decoy; an LDA score, \
             trained on the run's own identifications, and a mixture model give each transfer a probability and \
-            an FDR. Off: only the runs that identified an ion get its intensity.",
+            an FDR. Runs given fraction numbers (Design tab) take donors of the same or adjacent fractions only, \
+            as MaxQuant does. Off: only the runs that identified an ion get its intensity.",
             |ui| ui.checkbox(&mut m.mbr, "match between runs (MBR)"));
         if m.mbr {
             row(ui, "MBR ion FDR", "Transfers are accepted up to this ion-level FDR. Default 0.01 (1%).",
@@ -3701,8 +3702,11 @@ fn features_sections(ui: &mut Ui, s: &mut Settings) {
     grid(ui, "quant_proteins", |ui| {
         row(ui, "Normalize across runs", "IonQuant's normalization: the run with the most ions is the reference; \
             every other run is shifted by the median log-ratio of the ions it shares with it, in ten bins by \
-            intensity (the ions' mean intensity in the two runs). The peptide and protein tables are normalized; \
-            lfq.tsv keeps the extracted intensities.",
+            intensity (the ions' mean intensity in the two runs). Fractionated samples (several runs of one sample, \
+            Design tab): a sample's fractions are not compared with each other; each run's factor is fitted so that \
+            the ions' intensities summed over each sample's fractions change least from sample to sample (MaxLFQ's \
+            delayed normalization, robust to the ions that really change). The peptide and protein tables are \
+            normalized; lfq.tsv keeps the extracted intensities.",
             |ui| ui.checkbox(&mut m.normalize, "normalize intensities across runs"));
         row(ui, "MaxLFQ", "MaxLFQ intensities (Cox et al. 2014) for peptides and proteins: the ratios of every \
             pair of samples from the ions they share, combined by least squares.",

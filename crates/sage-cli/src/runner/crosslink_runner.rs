@@ -1066,6 +1066,7 @@ impl Runner {
                     self.parameters.mzml_paths.len(),
                     self.linear_lfq_factors.as_deref(),
                     &formulas,
+                    &self.run_groups(true),
                 )
             };
             let s = &result.summary;
@@ -1091,6 +1092,12 @@ impl Runner {
             }
             if let Some(line) = Self::faims_line(s) {
                 info!("{line}");
+            }
+            // the linear quantification's factors, when given, say it already
+            if self.linear_lfq_factors.is_none() {
+                for line in Self::normalization_lines(s, &self.run_groups(true), &filenames) {
+                    info!("{line}");
+                }
             }
             let path = self.write_crosslink_lfq(&matches, &result.lfq, &filenames)?;
             self.parameters.output_paths.push(path);

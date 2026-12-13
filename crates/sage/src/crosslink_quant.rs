@@ -77,6 +77,7 @@ pub fn quantify_features(
     n_files: usize,
     run_factors: Option<&[f64]>,
     formulas: &crate::formula::ModFormulas,
+    groups: &crate::ms1quant::RunGroups,
 ) -> FeatureLfq {
     use crate::ms1quant::{Analyte, Identification};
     let empty = FeatureLfq { lfq: Vec::new(), normalized: Vec::new(), ions: Vec::new(), summary: Default::default() };
@@ -152,7 +153,7 @@ pub fn quantify_features(
     if run_factors.is_some() {
         engine.normalize = false;
     }
-    let quantified = crate::ms1quant::quantify(&analytes, &ids, source, n_files, &alignments, &engine);
+    let quantified = crate::ms1quant::quantify(&analytes, &ids, source, n_files, &alignments, &engine, groups);
     let factor = |run: usize| run_factors.and_then(|f| f.get(run).copied()).unwrap_or(1.0);
 
     // entries: per species, or per species and charge

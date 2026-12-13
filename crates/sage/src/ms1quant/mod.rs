@@ -9,7 +9,10 @@
 //!   transferred ion, an m/z-shifted decoy for every transfer, an LDA score
 //!   trained on the acceptor's own identifications and a mixture model that
 //!   gives each transfer a probability;
-//! * normalization across runs ([`normalize`]).
+//! * normalization across runs ([`normalize`]): run against run, or for
+//!   fractionated samples (several runs of one sample, [`RunGroups`]) each
+//!   fraction's factor fitted so that the samples' summed intensities change
+//!   least (MaxLFQ's delayed normalization).
 //!
 //! Inputs are generic: an [`Analyte`] is anything with a mass and an isotope
 //! envelope (a peptide, or a crosslinked species), and [`Identification`]s
@@ -270,6 +273,45 @@ pub struct Ion {
     pub identified: Vec<bool>,
 }
 
+/// Which runs are fractions of one sample, and each run's fraction (the
+/// experiment design, [`proteins::run_groups`])
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunGroups {
+    /// Each run's sample (none: a run no sample has, e.g. identified only)
+    pub sample: Vec<Option<usize>>,
+    /// Each run's fraction number (none: not given)
+    pub fraction: Vec<Option<u32>>,
+}
+
+impl RunGroups {
+    /// Every run a sample of its own, no fractions: quantification as
+    /// before fractions were known
+    pub fn none(n_files: usize) -> Self {
+        Self { sample: (0..n_files).map(Some).collect(), fraction: vec![None; n_files] }
+    }
+
+    /// Does some sample have several runs (fractions)?
+    pub fn fractionated(&self) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        self.sample.iter().flatten().any(|s| !seen.insert(*s))
+    }
+
+    /// Fraction numbers given for some runs
+    pub fn has_fractions(&self) -> bool {
+        self.fraction.iter().any(Option::is_some)
+    }
+
+    /// May run `donor` give match-between-runs transfers to run `acceptor`?
+    /// Runs of fractions further apart than one may not (MaxQuant's rule);
+    /// without fraction numbers, any may
+    pub fn may_donate(&self, acceptor: usize, donor: usize) -> bool {
+        match (self.fraction.get(acceptor).copied().flatten(), self.fraction.get(donor).copied().flatten()) {
+            (Some(a), Some(d)) => a.abs_diff(d) <= 1,
+            _ => true,
+        }
+    }
+}
+
 /// What [`quantify`] found
 #[derive(Clone, Debug, Default)]
 pub struct Summary {
@@ -284,6 +326,8 @@ pub struct Summary {
     pub mbr: Option<mbr::MbrSummary>,
     /// The run the others were normalized to
     pub reference_run: Option<usize>,
+    /// Fractionated samples: their fractions' factors (delayed normalization)
+    pub delayed: Option<normalize::DelayedSummary>,
     /// FAIMS runs: what was traced per compensation voltage
     pub faims: Option<FaimsSummary>,
 }
@@ -305,7 +349,9 @@ pub struct Quantified {
 }
 
 /// Quantify every identified ion in every run: its own peak where it was
-/// identified, a transfer where it was not (with MBR), then normalize
+/// identified, a transfer where it was not (with MBR; between the same or
+/// adjacent fractions of `groups`), then normalize (fractionated samples:
+/// the fractions' factors from the samples' sums)
 pub fn quantify(
     analytes: &[Analyte],
     ids: &[Identification],
@@ -313,6 +359,7 @@ pub fn quantify(
     n_files: usize,
     alignments: &[Alignment],
     settings: &LfqSettings,
+    groups: &RunGroups,
 ) -> Quantified {
 
     // ions, one per analyte, charge and FAIMS voltage (a single voltage,
@@ -358,7 +405,7 @@ pub fn quantify(
     }
 
     let mbr = (settings.mbr.enabled && n_files > 1)
-        .then(|| mbr::transfer(source, analytes, &mut ions, &voltages, n_files, alignments, settings, area));
+        .then(|| mbr::transfer(source, analytes, &mut ions, &voltages, n_files, alignments, settings, area, groups));
 
     // FAIMS: each ion's voltages merged into one ion per analyte and charge
     let faims = voltages.iter().any(Option::is_some).then(|| {
@@ -369,7 +416,13 @@ pub fn quantify(
     });
     let mut ions = merge_voltages(ions, &voltages, n_files);
 
-    let reference_run = if settings.normalize { normalize::normalize(&mut ions, n_files) } else { None };
+    // a sample's fractions are not runs to compare with each other: with
+    // fractionated samples, the factors that keep the samples' sums steady
+    let (reference_run, delayed) = match (settings.normalize, groups.fractionated()) {
+        (false, _) => (None, None),
+        (true, false) => (normalize::normalize(&mut ions, n_files), None),
+        (true, true) => (None, Some(normalize::delayed(&mut ions, groups))),
+    };
 
     let identified = |ion: &Ion| ion.identified.iter().filter(|&&x| x).count();
     let with_peak = |ion: &Ion| ion.runs.iter().filter(|f| f.as_ref().is_some_and(|f| f.origin == Origin::Ms2)).count();
@@ -380,6 +433,7 @@ pub fn quantify(
         area,
         mbr,
         reference_run,
+        delayed,
         faims,
     };
     Quantified { ions, summary }
@@ -515,6 +569,19 @@ mod tests {
     }
 
     #[test]
+    fn run_groups_say_what_is_fractionated_and_who_may_donate() {
+        let none = RunGroups::none(3);
+        assert!(!none.fractionated() && !none.has_fractions());
+        assert!(none.may_donate(0, 2));
+        let g = RunGroups { sample: vec![Some(0), Some(0), Some(1), Some(1), None], fraction: vec![Some(1), Some(2), Some(1), Some(4), None] };
+        assert!(g.fractionated() && g.has_fractions());
+        // the same or adjacent fractions only; a run without one, any
+        assert!(g.may_donate(0, 2) && g.may_donate(1, 2));
+        assert!(!g.may_donate(0, 3) && !g.may_donate(3, 1));
+        assert!(g.may_donate(4, 3));
+    }
+
+    #[test]
     fn identifications_sit_at_their_psms_medians() {
         // the best PSM's 1/K0 (1.27) is another ion's
         assert_eq!(median_place(&[(10.0, 1.27), (10.2, 1.04), (10.1, 1.05)]), (10.1, 1.05));
@@ -555,7 +622,7 @@ mod tests {
         // a Gaussian's area per unit of height (the isotopes summed)
         let unit = 1.85e6 * 0.05 * (2.0 * std::f64::consts::PI).sqrt();
 
-        let q = quantify(&analytes, &[id(-40.0), id(-60.0)], &source, 1, &alignments, &s);
+        let q = quantify(&analytes, &[id(-40.0), id(-60.0)], &source, 1, &alignments, &s, &RunGroups::none(1));
         assert_eq!(q.ions.len(), 1);
         let f = q.ions[0].runs[0].as_ref().unwrap();
         assert_eq!(f.origin, Origin::Ms2);
@@ -565,7 +632,7 @@ mod tests {
         let faims = q.summary.faims.as_ref().unwrap();
         assert_eq!((faims.voltages.clone(), faims.identifications, faims.peaks), (vec![-60.0, -40.0], 2, 2));
 
-        let q = quantify(&analytes, &[id(-60.0)], &source, 1, &alignments, &s);
+        let q = quantify(&analytes, &[id(-60.0)], &source, 1, &alignments, &s, &RunGroups::none(1));
         let f = q.ions[0].runs[0].as_ref().unwrap();
         assert!((f.intensity / (2.0 * unit) - 1.0).abs() < 0.05, "{} vs {}", f.intensity, 2.0 * unit);
     }
@@ -609,7 +676,7 @@ mod tests {
         let id = |rt: f32| Identification { analyte: 0, charge: 2, file_id: 0, rt, mobility: 0.0, faims_cv: Some(-40.0) };
 
         let ids: Vec<Identification> = places(&psms, true).into_iter().map(|(rt, _)| id(rt)).collect();
-        let q = quantify(&analytes, &ids, &source, 1, &alignments, &s);
+        let q = quantify(&analytes, &ids, &source, 1, &alignments, &s, &RunGroups::none(1));
         let f = q.ions[0].runs[0].as_ref().unwrap();
         assert!((f.peak.apex_rt - 4.0).abs() < 0.015 && (f.intensity / unit - 1.0).abs() < 0.05, "{f:?}");
         // one identification, with a peak, though traced at three places
@@ -617,7 +684,7 @@ mod tests {
         let faims = q.summary.faims.as_ref().unwrap();
         assert_eq!((faims.identifications, faims.peaks), (1, 1));
 
-        let q = quantify(&analytes, &[id(median[0].0)], &source, 1, &alignments, &s);
+        let q = quantify(&analytes, &[id(median[0].0)], &source, 1, &alignments, &s, &RunGroups::none(1));
         let f = q.ions[0].runs[0].as_ref().unwrap();
         assert!((f.peak.apex_rt - 4.95).abs() < 0.02 && f.intensity < unit / 10.0, "{f:?}");
     }
@@ -634,7 +701,7 @@ mod tests {
         let alignments = [Alignment::identity(0, 10.0), Alignment::identity(1, 10.0)];
         let mut s = settings();
         s.normalize = false;
-        let q = quantify(&analytes, &ids, &Ms1Source::new(&spectra, 2), 2, &alignments, &s);
+        let q = quantify(&analytes, &ids, &Ms1Source::new(&spectra, 2), 2, &alignments, &s, &RunGroups::none(2));
         assert_eq!(q.ions.len(), 1);
         let runs = &q.ions[0].runs;
         let (a, b) = (runs[0].as_ref().unwrap(), runs[1].as_ref().unwrap());

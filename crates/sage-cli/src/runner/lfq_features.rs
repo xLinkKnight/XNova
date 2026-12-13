@@ -52,6 +52,60 @@ impl Runner {
         source
     }
 
+    /// Each run's sample and fraction, as the experiment design gives them:
+    /// a sample's fractions are normalized together, and match-between-runs
+    /// keeps to the same or adjacent fractions (the crosslinks: the
+    /// crosslinked runs' samples)
+    pub(super) fn run_groups(&self, crosslinks: bool) -> sage_core::ms1quant::RunGroups {
+        use sage_core::ms1quant::proteins::{run_groups, RunType};
+        let filenames: Vec<String> = self
+            .parameters
+            .mzml_paths
+            .iter()
+            .map(|url| sage_cloudpath::filename(url).unwrap_or_else(|| url.as_str()).to_string())
+            .collect();
+        let experiments = &self.parameters.quant.experiments;
+        match crosslinks {
+            true => run_groups(&filenames, experiments, |t| t == RunType::Sample),
+            false => run_groups(&filenames, experiments, RunType::quantified),
+        }
+    }
+
+    /// What the normalization did, and how match-between-runs kept to the
+    /// fractions
+    pub(super) fn normalization_lines(s: &sage_core::ms1quant::Summary, groups: &sage_core::ms1quant::RunGroups, filenames: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(r) = s.reference_run {
+            out.push(format!("- normalized to {}", filenames.get(r).map_or("?", String::as_str)));
+        }
+        if let Some(d) = &s.delayed {
+            out.push(match d.pairs {
+                0 => format!(
+                    "- fractionated samples ({} runs of {} sample(s)): no ion in two samples, so their fractions are left as they are",
+                    d.runs, d.samples
+                ),
+                _ => {
+                    let run = |r: Option<usize>| r.and_then(|r| filenames.get(r)).map_or("?", String::as_str);
+                    format!(
+                        "- fractionated samples: each of {} runs (fractions of {} samples) normalized so that the samples' summed intensities change least \
+                         (delayed normalization, from {} ions in two samples or more); factors {:.2} ({}) to {:.2} ({})",
+                        d.runs,
+                        d.samples,
+                        d.ions,
+                        d.min_factor,
+                        run(d.min_run),
+                        d.max_factor,
+                        run(d.max_run)
+                    )
+                }
+            });
+        }
+        if s.mbr.is_some() && groups.has_fractions() {
+            out.push("- match-between-runs between the same or adjacent fractions only (the runs' fraction numbers)".to_string());
+        }
+        out
+    }
+
     /// Each modification's formula for isotope envelopes
     /// (`sage_core::formula`): the given ones, sage-gui's Unimod ones,
     /// XNova's common ones, else averagine
@@ -125,8 +179,9 @@ impl Runner {
         let source = self.ms1_source(ms1, &voltages);
         let inputs =
             sage_core::ms1quant::linear::inputs(&self.database, features, lfq, &formulas, |run, scan, rt| source.faims_cv(run, scan, rt));
+        let groups = self.run_groups(false);
         let quantified =
-            sage_core::ms1quant::quantify(&inputs.analytes, &inputs.identifications, &source, n_files, alignments, lfq);
+            sage_core::ms1quant::quantify(&inputs.analytes, &inputs.identifications, &source, n_files, alignments, lfq, &groups);
         let s = &quantified.summary;
         log::info!(
             "label-free quantification (each run's own peaks): {} ions, {} of {} identifications with a peak (intensity as {})",
@@ -153,8 +208,8 @@ impl Runner {
                 m.right_share * 100.0
             );
         }
-        if let Some(r) = s.reference_run {
-            log::info!("- normalized to {}", filenames.get(r).map_or("?", String::as_str));
+        for line in Self::normalization_lines(s, &groups, filenames) {
+            log::info!("{line}");
         }
         let tables = self.write_lfq_tables(&quantified, &inputs, features, filenames)?;
         let areas = sage_core::ms1quant::linear::areas(&quantified, &inputs, alignments, n_files, lfq.combine_charge_states);

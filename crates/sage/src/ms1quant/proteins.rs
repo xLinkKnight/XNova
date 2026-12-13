@@ -135,6 +135,18 @@ pub fn crosslink_design(filenames: &[String], experiments: &[RunDesign]) -> Desi
     design_of(filenames, experiments, |t| t == RunType::Sample)
 }
 
+/// Each run's sample and fraction for label-free quantification: the
+/// fractions of one sample are normalized together and match-between-runs
+/// keeps to the same or adjacent fractions ([`super::RunGroups`]); the runs
+/// whose type `include` leaves out are no sample's
+pub fn run_groups(filenames: &[String], experiments: &[RunDesign], include: impl Fn(RunType) -> bool) -> super::RunGroups {
+    let d = design_of(filenames, experiments, include);
+    super::RunGroups {
+        sample: d.run_sample,
+        fraction: filenames.iter().map(|f| find_run(experiments, f).and_then(|r| r.fraction)).collect(),
+    }
+}
+
 /// The isobaric plexes of the runs and each run's plex: a run's `plex`, or
 /// (no run has one) its experiment, as XNova 2.6 and earlier had it; a run
 /// with neither is a plex of its own, named by its file. With neither in
@@ -415,7 +427,7 @@ fn median(x: &mut [f64]) -> f64 {
 }
 
 /// Solve `a x = b` (Gaussian elimination, partial pivoting)
-fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+pub(crate) fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     let n = b.len();
     for col in 0..n {
         let pivot = (col..n).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;

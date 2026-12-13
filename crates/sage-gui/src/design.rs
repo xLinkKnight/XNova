@@ -418,6 +418,61 @@ impl Design {
         }
     }
 
+    /// The runs `files` (in this order) are the fractions of one sample: the
+    /// condition `condition` (else the first run's), the first run's
+    /// biological and technical replicate when it has that condition (else
+    /// the condition's next free replicate), and fractions 1, 2, ... in this
+    /// order unless every run has a fraction already. Returns the condition
+    /// and replicate; `Err` when there is no run or no condition.
+    pub fn fractions(&mut self, files: &[String], condition: &str) -> Result<(String, u32), String> {
+        let Some(first) = files.first() else { return Err("Select the sample's runs first".into()) };
+        let first_row = self.get(first);
+        let condition = if condition.trim().is_empty() { first_row.condition.clone() } else { condition.trim().to_string() };
+        if condition.is_empty() {
+            return Err("Type the sample's condition first".into());
+        }
+        let changing: BTreeSet<&str> = files.iter().map(String::as_str).collect();
+        let bio_rep = match (first_row.condition == condition, first_row.bio_rep) {
+            (true, Some(r)) => r,
+            _ => {
+                let used: BTreeSet<u32> = self
+                    .runs
+                    .iter()
+                    .filter(|r| r.condition == condition && !changing.contains(r.file.as_str()))
+                    .filter_map(|r| r.bio_rep)
+                    .collect();
+                let mut n = 1;
+                while used.contains(&n) {
+                    n += 1;
+                }
+                n
+            }
+        };
+        let numbered = files.iter().all(|f| self.get(f).fraction.is_some());
+        for (i, f) in files.iter().enumerate() {
+            let r = self.row_mut(f);
+            r.condition = condition.clone();
+            r.bio_rep = Some(bio_rep);
+            r.tech_rep = first_row.tech_rep;
+            if !numbered {
+                r.fraction = Some(i as u32 + 1);
+            }
+        }
+        Ok((condition, bio_rep))
+    }
+
+    /// A condition's samples (biological and technical replicate) and the
+    /// most runs (fractions) one of them has
+    pub fn samples_of(&self, files: &[String], condition: &str) -> (usize, usize) {
+        let mut runs: BTreeMap<(Option<u32>, Option<u32>), usize> = BTreeMap::new();
+        for f in files {
+            if let Some(r) = self.row(f).filter(|r| r.condition == condition && r.run_type.quantified()) {
+                *runs.entry((r.bio_rep, r.tech_rep)).or_default() += 1;
+            }
+        }
+        (runs.len(), runs.values().copied().max().unwrap_or(0))
+    }
+
     /// Forget all but the files of the runs `files`
     pub fn clear(&mut self, files: &[String]) {
         let gone: BTreeSet<&str> = files.iter().map(String::as_str).collect();
@@ -1325,6 +1380,40 @@ mod tests {
         t.set_condition(&names(&["k1"]), "C");
         t.rename_condition("C", "B");
         assert_eq!((t.get("k1").condition.as_str(), t.get("k1").bio_rep), ("B", Some(2)));
+    }
+
+    #[test]
+    fn fractions_make_one_sample() {
+        let mut d = Design::default();
+        let a = names(&["A_F01", "A_F02", "A_F03"]);
+        let b = names(&["B_F01", "B_F02", "B_F03"]);
+        // a condition set first numbers each run as a sample of its own
+        d.set_condition(&a, "Ctrl");
+        assert_eq!(d.samples_of(&a, "Ctrl"), (3, 1));
+        assert_eq!(d.fractions(&a, ""), Ok(("Ctrl".to_string(), 1)));
+        let rows: Vec<(Option<u32>, Option<u32>)> = a.iter().map(|f| (d.get(f).bio_rep, d.get(f).fraction)).collect();
+        assert_eq!(rows, [(Some(1), Some(1)), (Some(1), Some(2)), (Some(1), Some(3))]);
+        assert_eq!(d.samples_of(&a, "Ctrl"), (1, 3));
+        // the next sample of the condition: its next replicate
+        assert_eq!(d.fractions(&b, "Ctrl"), Ok(("Ctrl".to_string(), 2)));
+        assert_eq!(d.samples_of(&[a.clone(), b.clone()].concat(), "Ctrl"), (2, 3));
+        // fractions given already are kept
+        let mut e = Design::default();
+        let c = names(&["C_F07", "C_F09"]);
+        e.row_mut(&c[0]).fraction = Some(7);
+        e.row_mut(&c[1]).fraction = Some(9);
+        e.fractions(&c, "KO").unwrap();
+        assert_eq!((e.get(&c[0]).fraction, e.get(&c[1]).fraction), (Some(7), Some(9)));
+        // no condition: nothing done
+        assert!(Design::default().fractions(&c, "").is_err());
+        // sage.exe sums them as one sample
+        let files: Vec<String> = a.iter().map(|f| format!("{f}.raw")).collect();
+        let mut g = Design::default();
+        g.fractions(&files, "Ctrl").unwrap();
+        let rows: Vec<RunDesign> = serde_json::from_value(Value::Array(g.to_json(&files, false))).unwrap();
+        let samples = sage_core::ms1quant::proteins::design(&files, &rows);
+        assert_eq!(samples.samples.len(), 1);
+        assert_eq!(samples.samples[0].runs, [0, 1, 2]);
     }
 
     #[test]

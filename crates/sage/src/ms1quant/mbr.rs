@@ -102,6 +102,7 @@ pub fn transfer(
     alignments: &[Alignment],
     settings: &LfqSettings,
     area: bool,
+    groups: &super::RunGroups,
 ) -> MbrSummary {
     let mbr = &settings.mbr;
     let mut summary = MbrSummary::default();
@@ -128,8 +129,9 @@ pub fn transfer(
     let score = |a: usize, d: usize| scores.get(&(a.min(d), a.max(d))).copied().unwrap_or(0.0);
     let donors: Vec<Vec<usize>> = (0..n_files)
         .map(|a| {
+            // fractions: only the same or adjacent ones (MaxQuant's rule)
             let mut ds: Vec<usize> = (0..n_files)
-                .filter(|&d| d != a && score(a, d) > 0.0 && score(a, d) >= mbr.min_correlation as f64)
+                .filter(|&d| d != a && groups.may_donate(a, d) && score(a, d) > 0.0 && score(a, d) >= mbr.min_correlation as f64)
                 .collect();
             ds.sort_by(|&x, &y| score(a, y).total_cmp(&score(a, x)).then(x.cmp(&y)));
             ds.truncate(mbr.top_runs);
@@ -776,7 +778,7 @@ mod tests {
         }
         let alignments = [Alignment::identity(0, 10.0), Alignment::identity(1, 10.0)];
         let settings = LfqSettings { ppm_tolerance: 10.0, normalize: false, ..Default::default() };
-        let q = quantify(&analytes, &ids, &super::super::Ms1Source::new(&spectra, 2), 2, &alignments, &settings);
+        let q = quantify(&analytes, &ids, &super::super::Ms1Source::new(&spectra, 2), 2, &alignments, &settings, &super::super::RunGroups::none(2));
         let mbr = q.summary.mbr.as_ref().unwrap();
         assert_eq!(mbr.acceptors, 2);
         assert!(mbr.decoys >= 30 && mbr.training >= 30, "{mbr:?}");
@@ -849,7 +851,7 @@ mod tests {
         }
         let alignments = [Alignment::identity(0, 10.0), Alignment::identity(1, 10.0)];
         let settings = LfqSettings { ppm_tolerance: 10.0, normalize: false, ..Default::default() };
-        let q = quantify(&analytes, &ids, &super::super::Ms1Source::new(&spectra, 2), 2, &alignments, &settings);
+        let q = quantify(&analytes, &ids, &super::super::Ms1Source::new(&spectra, 2), 2, &alignments, &settings, &super::super::RunGroups::none(2));
         let mbr = q.summary.mbr.as_ref().unwrap();
         assert!(mbr.decoys >= 30 && mbr.training >= 30, "{mbr:?}");
         let by_analyte = |a: usize| q.ions.iter().find(|ion| ion.analyte == a).unwrap();

@@ -833,6 +833,11 @@ fn edit_bar(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[String], 
                     let text = st.condition.clone();
                     s.design.set_condition(&targets, &text);
                     st.say(format!("{n} run(s) given condition {}", text.trim()), Level::Ok);
+                    // runs named as fractions, without fraction numbers: each
+                    // became a sample of its own
+                    if let Some(hint) = fraction_hint(s, st, paths, &targets) {
+                        st.say(hint, Level::Warn);
+                    }
                 }
                 if ui
                     .add_enabled(any, egui::Button::new("Renumber replicates"))
@@ -858,6 +863,25 @@ fn edit_bar(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[String], 
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Replicates").color(theme::muted(ui)));
+            if !isobaric
+                && ui
+                    .add_enabled(any, egui::Button::new("Fractions of one sample"))
+                    .on_hover_text(
+                        "The selected runs are the fractions (SEC, SCX, high-pH ...) of one sample: one column in the tables, \
+                         their intensities summed. Condition: the one typed in the box, else the first run's; the first run's \
+                         replicate (else the condition's next one); fractions 1, 2, ... in the order shown, unless they have \
+                         fraction numbers already.",
+                    )
+                    .on_disabled_hover_text(none_tip)
+                    .clicked()
+            {
+                st.checkpoint(s);
+                let text = st.condition.clone();
+                match s.design.fractions(&targets, &text) {
+                    Ok((condition, rep)) => st.say(format!("{n} run(s): the fractions of sample {condition}_{rep}"), Level::Ok),
+                    Err(e) => st.say(e, Level::Warn),
+                }
+            }
             if ui
                 .add_enabled(any, egui::Button::new("Injections of one sample"))
                 .on_hover_text("The selected runs are technical replicates of one sample: the first run's condition and replicate, tech reps 1, 2, ... in the order shown")
@@ -1166,6 +1190,26 @@ fn parse_panel(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[String
     });
 }
 
+/// When runs given a condition have fraction tokens in their names but no
+/// fraction numbers, each became a sample of its own: what to do instead
+fn fraction_hint(s: &Settings, st: &DesignUi, paths: &[String], targets: &[String]) -> Option<String> {
+    if targets.len() < 2 || targets.iter().any(|f| s.design.get(f).fraction.is_some()) {
+        return None;
+    }
+    let target_paths: Vec<String> =
+        targets.iter().map(|n| paths.iter().find(|p| file_name(p) == n).cloned().unwrap_or_else(|| n.clone())).collect();
+    let found = design::suggest(&st.splitter, &target_paths)
+        .or_else(|_| design::suggest(&Splitter { from_end: true, ..st.splitter.clone() }, &target_paths))
+        .ok()?;
+    let g = found.iter().find(|g| g.guess == design::Guess::Fraction)?;
+    let shown: Vec<&str> = g.values.iter().take(3).map(String::as_str).collect();
+    Some(format!(
+        "These runs' names hold fractions ({}, ...), so each run became a sample of its own. For fractionated samples, \
+         select each sample's runs and use Fractions of one sample, or pick that token as Fraction before setting the condition.",
+        shown.join(", ")
+    ))
+}
+
 /// Fields of runs from a regular expression: a condition with a replicate
 /// group is set as found; without one, its runs are numbered as they join
 fn apply_fields(design: &mut Design, rows: &[(String, Vec<(Field, String)>)]) -> usize {
@@ -1445,6 +1489,15 @@ fn row_menu(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[String], 
             }
         }
     });
+    if s.tmt == Tmt::None && ui.button("Fractions of one sample").clicked() {
+        st.checkpoint(s);
+        let text = st.condition.clone();
+        match s.design.fractions(&targets, &text) {
+            Ok((condition, rep)) => st.say(format!("{} run(s): the fractions of sample {condition}_{rep}", targets.len()), Level::Ok),
+            Err(e) => st.say(e, Level::Warn),
+        }
+        ui.close_menu();
+    }
     if ui.button("Injections of one sample").clicked() {
         st.checkpoint(s);
         s.design.injections(&targets);
@@ -1497,8 +1550,12 @@ fn conditions_panel(ui: &mut Ui, s: &mut Settings, st: &mut DesignUi, paths: &[S
                     }
                     st.renames.clear();
                 }
-                let reps: BTreeSet<u32> = files.iter().filter_map(|f| s.design.row(f)).filter(|r| r.condition == *c).filter_map(|r| r.bio_rep).collect();
-                ui.label(RichText::new(format!("{n} run(s), {} replicate(s)", reps.len())).color(theme::muted(ui)));
+                let (samples, most) = s.design.samples_of(&files, c);
+                let text = match most {
+                    0 | 1 => format!("{n} run(s), {samples} sample(s)"),
+                    m => format!("{n} run(s): {samples} sample(s) of up to {m} fractions"),
+                };
+                ui.label(RichText::new(text).color(theme::muted(ui)));
                 if ui.small_button("Select").clicked() {
                     st.selected = files.iter().filter(|f| s.design.get(f).condition == *c).cloned().collect();
                 }
@@ -2198,6 +2255,37 @@ mod tests {
         assert_eq!([d.get(&name(2)).bio_rep, d.get(&name(4)).bio_rep, d.get(&name(6)).bio_rep], [Some(1), Some(2), Some(3)]);
         assert_eq!(d.get(&name(6)).condition, "KO");
         assert!(d.get(&name(1)).condition.is_empty());
+    }
+
+    fn fractionated_runs() -> Settings {
+        let mut s = Settings::default();
+        s.lfq = true;
+        for sample in ["A", "B"] {
+            for f in 1..=3 {
+                s.spectra.push(format!("C:/data/2026_{sample}_F0{f}.raw"));
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn fractions_of_one_sample_and_the_hint_for_runs_named_as_fractions() {
+        let mut h = harness(fractionated_runs());
+        let a: Vec<String> = (1..=3).map(|f| format!("2026_A_F0{f}.raw")).collect();
+        // a condition set on runs named as fractions: a sample each, and a hint
+        h.state_mut().1.selected = a.iter().cloned().collect();
+        h.state_mut().1.condition = "Ctrl".into();
+        h.get_all_by_label("Set").next().expect("the condition's Set").click();
+        h.run_steps(2);
+        assert_eq!(h.state().0.design.samples_of(&a, "Ctrl"), (3, 1));
+        let (message, level) = h.state().1.message.clone().expect("a message");
+        assert_eq!(level, Level::Warn);
+        assert!(message.contains("Fractions of one sample"), "{message}");
+        // Fractions of one sample: one sample of three fractions
+        h.get_by_label("Fractions of one sample").click();
+        h.run_steps(2);
+        assert_eq!(h.state().0.design.samples_of(&a, "Ctrl"), (1, 3));
+        assert_eq!(h.state().0.design.get(&a[2]).fraction, Some(3));
     }
 
     #[test]
