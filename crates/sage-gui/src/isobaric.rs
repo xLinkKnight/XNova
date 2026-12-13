@@ -99,7 +99,26 @@ impl NormChoice {
     }
 }
 
-/// One channel's sample (`NA`: not used), condition and replicate
+/// What a channel holds (sage.exe's `role`)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelRole {
+    /// A sample
+    #[default]
+    Sample,
+    /// The bridge (pooled reference) of `Reference sample`
+    Bridge,
+    /// Left out: empty, or a carrier (boost) channel
+    Empty,
+}
+
+impl ChannelRole {
+    pub fn is_sample(&self) -> bool {
+        *self == ChannelRole::Sample
+    }
+}
+
+/// One channel's sample (`NA`: not used), condition, replicate and role
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChannelAnnotation {
     pub channel: String,
@@ -108,6 +127,27 @@ pub struct ChannelAnnotation {
     pub condition: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub replicate: String,
+    #[serde(default, skip_serializing_if = "ChannelRole::is_sample")]
+    pub role: ChannelRole,
+}
+
+impl ChannelAnnotation {
+    /// Left out of the plex: empty, or sample `NA` or none
+    pub fn left_out(&self) -> bool {
+        match self.role {
+            ChannelRole::Empty => true,
+            ChannelRole::Bridge => false,
+            ChannelRole::Sample => self.sample.trim().eq_ignore_ascii_case("NA") || self.sample.trim().is_empty(),
+        }
+    }
+
+    /// Still `<plex>_<channel>`, nothing else said
+    pub fn is_unset(&self, plex: &str) -> bool {
+        self.role == ChannelRole::Sample
+            && self.sample == format!("{plex}_{}", self.channel)
+            && self.condition.is_empty()
+            && self.replicate.is_empty()
+    }
 }
 
 /// A plex's channels (as sage.exe's `tmt_settings.plexes`)
@@ -385,12 +425,17 @@ impl IsoSettings {
             .collect()
     }
 
-    /// Set `plex`'s channels (the GUI's table, or an imported file)
+    /// Set `plex`'s channels (the GUI's table, or an imported file); a plex
+    /// left as it comes is not kept
     pub fn set_channels(&mut self, plex: &str, channels: Vec<ChannelAnnotation>) {
-        let defaults = channels.iter().all(|a| a.sample == format!("{plex}_{}", a.channel) && a.condition.is_empty() && a.replicate.is_empty());
-        self.plexes.retain(|p| p.plex != plex);
-        if !defaults {
-            self.plexes.push(PlexAnnotation { plex: plex.to_string(), channels, annotation: None });
+        let defaults = channels.iter().all(|a| a.is_unset(plex));
+        match self.plexes.iter().position(|p| p.plex == plex) {
+            Some(at) if defaults => {
+                self.plexes.remove(at);
+            }
+            Some(at) => self.plexes[at].channels = channels,
+            None if !defaults => self.plexes.push(PlexAnnotation { plex: plex.to_string(), channels, annotation: None }),
+            None => {}
         }
     }
 }
@@ -409,7 +454,7 @@ pub fn parse_annotation(text: &str) -> Result<Vec<ChannelAnnotation>, String> {
         if !(2..=4).contains(&parts.len()) {
             return Err(format!("line {} is not `channel sample`: {line}", n + 1));
         }
-        out.push(ChannelAnnotation { channel: a(0), sample: a(1), condition: a(2), replicate: a(3) });
+        out.push(ChannelAnnotation { channel: a(0), sample: a(1), condition: a(2), replicate: a(3), ..Default::default() });
     }
     Ok(out)
 }

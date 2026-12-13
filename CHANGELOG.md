@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Design tab** (after Quantification): the experiment design of the Files tab's runs in a table made for hundreds of them. Select runs by click, drag, Shift+click, Ctrl+click or Ctrl+A (with a filter and "only runs not assigned yet"), then set their condition, biological replicate (numbered on as runs join a condition; fractions that follow each other stay one sample), technical replicate, fraction, batch, plex or type; double-click a cell to type; right-click for a run's menu. Undo (Ctrl+Z), redo (Ctrl+Y) and reset cover every change. **Parse file names**: click a token of a run's name to pick that position in every selected run (delimiters `_`, `-`, space, `.` and others; letters and digits apart; counted from the end; the folder's name), with suggestions of what each position holds (a date, a condition, replicates, fractions, plexes, run numbers) and regular expressions with named groups. Conditions can be renamed and merged. Sample sheets come in from CSV or TSV files, the clipboard, FragPipe manifests and MSstats or MSstatsTMT annotations (each column's meaning chosen before it is applied), and go out as `design.tsv`, a FragPipe manifest or an MSstats or MSstatsTMT annotation. The guide has a page for it (`docs/design.md`).
+- **Isobaric plexes on the Design tab**: each plex's channels in a grid in rainbow colours (red to violet, as the kits' vial labels); select cells by click, rectangle drag, Ctrl or Shift, a channel or a plex, then give them a condition (replicates numbered on over the plexes), mark the **bridge** or an **empty** (or carrier) channel, name them, or copy the first plex's layout to every plex. Checks say when a plex lacks its bridge, when channels without a sample would be reported (and counted in a virtual reference), and when conditions confounded with plexes would be hidden by a virtual reference or removed by SL+IRS without a bridge. A **planner** lays out conditions and their numbers of samples over as few plexes as they need, each condition spread evenly and moved between channels from plex to plex, the bridge in one channel of every plex.
+- **Run types** (`quant.experiments[].type`): `linear` (a crosslink search's linear control: searched for linear peptides only, the linear search switched on for it, left out of the crosslink tables), `identify` (searched, no quantification's sample: a library or QC run) and `exclude` (not searched).
+- **Technical replicates** (`tech_rep`): a column of their own in the tables (`<condition>_<rep>_TR<n>`), one biological replicate in `MSstats.csv`; `msstats_tmt.csv` takes them as TechRepMixture.
+- `quant.experiments` also takes each run's `fraction` (isobaric reports and MSstatsTMT number a plex's fractions with it), `batch` and `plex` (the isobaric plex; a run's experiment still is its plex when no run has one).
+- Channel roles in `quant.tmt_settings.plexes` (`"role": "bridge"` or `"empty"`): the bridge is the reference sample whatever its name holds; an empty channel is left out, as sample `NA`. MSstatsTMT's input calls a bridge `Norm`.
+- `design.tsv` in the results: the design the search used, one row per run (an isobaric search: per run and channel) with its type, plex, fraction, technical replicate, batch, channel, role, sample, condition and biological replicate, for statistics after the search.
+
+### Changed
+- The experiment design and the plexes' channels moved from the Quantification tab to the Design tab; the Quantification tab says what the design holds, with a button to open it.
+- FragPipe-Analyst's `experiment_annotation.tsv` needs one replicate number per column: with technical replicates the columns of a condition are numbered 1, 2, ... there (`MSstats.csv` and `design.tsv` keep them technical replicates).
+
 ## [v2.6.6] - 2026-12-12
 
 ### Added

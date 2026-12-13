@@ -7,6 +7,26 @@ use sage_core::tmt::{Isobaric, QuantLevel};
 use sage_core::tmt_integrator::{Aggregation, Analysis, IntegratorSettings, Normalization, Reference};
 use serde::{Deserialize, Serialize};
 
+/// What a channel of a plex holds
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelRole {
+    /// A sample: its name is the reports' column
+    #[default]
+    Sample,
+    /// The bridge (pooled reference) of `Reference sample`, whatever its
+    /// name holds; MSstatsTMT's `Norm`
+    Bridge,
+    /// Left out, as sample `NA`: an empty channel, or a carrier (boost)
+    Empty,
+}
+
+impl ChannelRole {
+    pub fn is_sample(&self) -> bool {
+        *self == ChannelRole::Sample
+    }
+}
+
 /// One channel of a plex: the sample in it (`NA`: left out), and for
 /// MSstatsTMT its condition and biological replicate
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -18,6 +38,21 @@ pub struct ChannelAnnotation {
     pub condition: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub replicate: String,
+    /// Bridge or empty: the design says so (unset: a sample, the bridge
+    /// found by the reference tag in its name, `NA` left out)
+    #[serde(default, skip_serializing_if = "ChannelRole::is_sample")]
+    pub role: ChannelRole,
+}
+
+impl ChannelAnnotation {
+    /// Left out of the plex: an empty channel, or sample `NA` or none
+    pub fn left_out(&self) -> bool {
+        match self.role {
+            ChannelRole::Empty => true,
+            ChannelRole::Bridge => false,
+            ChannelRole::Sample => self.sample.trim().eq_ignore_ascii_case("NA") || self.sample.trim().is_empty(),
+        }
+    }
 }
 
 /// A plex's channels: listed, or in a FragPipe annotation file
@@ -430,6 +465,7 @@ pub fn parse_annotation(text: &str) -> anyhow::Result<Vec<ChannelAnnotation>> {
                 sample: sample.to_string(),
                 condition: condition.to_string(),
                 replicate: replicate.to_string(),
+                ..Default::default()
             }),
             _ => anyhow::bail!("line {} of the annotation file is not `channel sample`: {line}", n + 1),
         }

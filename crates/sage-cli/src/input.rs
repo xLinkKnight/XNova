@@ -307,6 +307,27 @@ impl From<QuantOptions> for QuantSettings {
     }
 }
 
+/// The runs the experiment design does not exclude (`"type": "exclude"`)
+pub fn without_excluded(paths: Vec<Url>, design: &[sage_core::ms1quant::proteins::RunDesign]) -> anyhow::Result<Vec<Url>> {
+    use sage_core::ms1quant::proteins::{run_type, RunType};
+    let total = paths.len();
+    let (kept, excluded): (Vec<Url>, Vec<Url>) = paths.into_iter().partition(|url| {
+        let name = sage_cloudpath::filename(url).unwrap_or_else(|| url.as_str()).to_string();
+        run_type(design, &name) != RunType::Exclude
+    });
+    if !excluded.is_empty() {
+        let names: Vec<String> =
+            excluded.iter().map(|u| sage_cloudpath::filename(u).unwrap_or_else(|| u.as_str()).to_string()).collect();
+        log::info!(
+            "experiment design: {} of {total} runs excluded, not searched ({})",
+            excluded.len(),
+            if names.len() > 5 { format!("{}, ...", names[..5].join(", ")) } else { names.join(", ") }
+        );
+    }
+    anyhow::ensure!(!kept.is_empty(), "the experiment design excludes every run: nothing to search");
+    Ok(kept)
+}
+
 impl Input {
     pub fn from_arguments(matches: ArgMatches) -> anyhow::Result<Self> {
         let path = matches
@@ -600,6 +621,11 @@ impl Input {
             .iter()
             .map(|s| sage_cloudpath::to_url(s))
             .collect::<Result<Vec<_>, _>>()?;
+        // the experiment design's excluded runs are not searched
+        let mzml_paths = match self.quant.as_ref().and_then(|q| q.experiments.as_ref()) {
+            Some(design) => without_excluded(mzml_paths, design)?,
+            None => mzml_paths,
+        };
 
         // TMT signal-to-noise: an mzML's noise arrays divide its intensities as
         // they are read; a Thermo .raw file's noise comes with its centroids.

@@ -32,6 +32,7 @@ mod crosslink_files;
 mod crosslink_mzid;
 mod crosslink_report;
 mod crosslink_runner;
+mod design_table;
 mod entrapment;
 mod crosslink_lfq_tables;
 mod lfq_features;
@@ -395,6 +396,19 @@ impl Runner {
     pub fn new(parameters: Search, parallel: usize) -> anyhow::Result<Self> {
         let mut parameters = parameters.clone();
         let start = Instant::now();
+        // the experiment design's linear controls need the linear search
+        let linear_runs = Self::linear_runs_of(&parameters).iter().filter(|&&x| x).count();
+        if let Some(xl) = parameters.crosslink.as_mut() {
+            if linear_runs > 0 {
+                info!(
+                    "experiment design: {linear_runs} linear control run(s), searched for linear peptides only (no crosslink search)"
+                );
+                if !xl.linear_search {
+                    info!("- the linear peptide search is switched on for them (crosslink.linear_search)");
+                    xl.linear_search = true;
+                }
+            }
+        }
         // read first: a list that cannot be read stops the search before the FASTA is digested
         let precursor_lists = match &parameters.crosslink {
             Some(xl) if xl.precursors == sage_core::crosslink::PrecursorSource::File => {
@@ -792,6 +806,21 @@ impl Runner {
         self.spectra_searched.fetch_add(prev, Ordering::Relaxed);
         self.warn_no_precursor(msn_spectra);
         features
+    }
+
+    /// Which runs the experiment design calls linear controls (`"type":
+    /// "linear"`): a crosslink search searches them for linear peptides only
+    pub(crate) fn linear_runs_of(parameters: &Search) -> Vec<bool> {
+        use sage_core::ms1quant::proteins::{run_type, RunType};
+        let design = &parameters.quant.experiments;
+        parameters
+            .mzml_paths
+            .iter()
+            .map(|url| {
+                let name = sage_cloudpath::filename(url).unwrap_or_else(|| url.as_str());
+                !design.is_empty() && run_type(design, name) == RunType::Linear
+            })
+            .collect()
     }
 
     /// The ids and names of the files `files`
@@ -1270,6 +1299,7 @@ impl Runner {
             return self.run_crosslink(parallel, parquet);
         }
         self.run_linear(parallel, parquet)?;
+        self.write_design_table()?;
 
         let path = self.make_path("results.json");
         let bytes = serde_json::to_vec_pretty(&self.parameters)?;

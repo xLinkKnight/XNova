@@ -1,5 +1,5 @@
 <!-- nav -->
-**Guide** · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · [What XNova does](features.md) · [Benchmarks](benchmark.md)
+**Guide** · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Design](design.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · [What XNova does](features.md) · [Benchmarks](benchmark.md)
 <!-- /nav -->
 
 # XNova user guide
@@ -21,6 +21,7 @@ A tour of `sage-gui`, XNova's desktop app, page by page: what each tab is for, a
 | [Scoring & output](scoring.md) | scoring, rescoring and FDR, the files written, spectral libraries and quality control |
 | [Crosslinking](crosslinking.md) | the crosslinker, its linked residues, stubs and diagnostic ions, and the crosslink search and its FDR |
 | [Quantification](quantification.md) | label-free, SILAC and dimethyl, and TMT quantification, and how MS1 peaks are traced |
+| [Design](design.md) | the experiment design: conditions, replicates and run types for hundreds of runs at once, and the plexes' channels |
 | [Progress](progress.md) | a search as it runs: its steps, its log and its report |
 | [Annotated spectra](annotated-spectra.md) | every match's annotated spectrum, the crosslink plot, the protein network, the FDR figures and xiVIEW |
 | [Raw-data viewer](raw-data-viewer.md) | timsTOF and Thermo runs in your web browser, with every match on its raw data |

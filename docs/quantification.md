@@ -1,5 +1,5 @@
 <!-- nav -->
-[Guide](README.md) · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · **Quantification** · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · [What XNova does](features.md) · [Benchmarks](benchmark.md)
+[Guide](README.md) · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · **Quantification** · [Design](design.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · [What XNova does](features.md) · [Benchmarks](benchmark.md)
 <!-- /nav -->
 
 # Quantification
@@ -28,7 +28,7 @@ The default **Peak detection** follows IonQuant (Yu et al., Mol Cell Proteomics 
 
 1. **Each run's own peak** of every ion (a peptide or crosslinked pair at one charge) the run identified, placed at the median time and 1/K0 of its PSMs there (on FAIMS runs at each PSM's time, below): the peak that holds that time (or ends just before it: an MS2 scan is often on a peak's tail), its apex within **RT tolerance**, at least **Min scans** MS1 scans and **Min isotopes** isotopes, the intensity as apex or area.
 2. **Match-between-runs** for the runs that did not identify it: each run takes as donors the runs that agree with it best; a donor's ion is looked for at its time shifted by the ions around it; every transfer has an m/z-shifted decoy; an LDA score trained on the run's own identifications, and a mixture model, give each transfer a probability and an FDR (**MBR ion FDR**).
-3. **Normalization** across runs, then peptide and protein intensities (**MaxLFQ**, or the sum of the top ions), per sample of the **Experiment design**.
+3. **Normalization** across runs, then peptide and protein intensities (**MaxLFQ**, or the sum of the top ions), per sample of the experiment design ([Design](design.md) tab).
 
 **timsTOF runs** are read for quantification straight from their raw MS1 frames (**timsTOF MS1**: raw ion events, the default), as IonQuant reads them: every ion event of the frames (the search keeps at most 10,000 merged MS1 peaks per frame, of the 200,000 to 300,000 events a timsTOF Pro frame holds), within **timsTOF m/z tolerance** (10 ppm, as IonQuant's; single events scatter more than merged peaks: on a 2025 timsTOF SCP run 87% of an ion's events lie within 10 ppm and 98% within 15), and within the ion's own peak along 1/K0, traced inside the **IM tolerance** around it: summing the whole window would add the other ions at the same m/z and another mobility.
 
@@ -56,7 +56,7 @@ In the picture: the example crosslink search with **Mode** labeling and SILAC tr
 
 **Tracing.** Each identified peptide (and crosslinked species) is traced in MS1 in every channel at once, around the aligned time of its best identification, in every run, and all channels are integrated over one shared peak (MS1 peak tracing, below); a run's channels, which co-elute, share one time warp. A run's most intense channel keeps its area; each other channel takes that area times its ratio to it, the median of the ratios of their matching isotope peaks in each scan of the peak, weighted by intensity (as MaxQuant takes a SILAC ratio): interference on one isotope or in a few scans moves it much less than a sum. A channel is quantified in a run only where its own peak is one (**Min scans**, **Min isotopes**, **Min spectral angle**, below) and where its trace follows the most intense channel's: their Pearson correlation over the peak at least **Min channel correlation** (default 0; -1 turns the check off), since labels co-elute and a trace that does not follow is another ion or noise. A channel whose monoisotopic peak lies one to five isotope spacings above another channel's, within twice the MS1 tolerance (Lys4 over light, a d4-labelled linker), sits on that channel's isotope peak: its monoisotopic peak is left out of the ratio. On FAIMS runs a species is traced at the compensation voltages it was identified at (above). **Re-quantify** (on by default, as IonQuant's) quantifies every channel, also those without an identification of their own; off, a channel keeps its intensity only in the runs that identified it.
 
-**FragPipe's label tables** (**FragPipe tables**, on by default), one set per sample of the **Experiment design** (one sample: in the results folder; several: a folder each, as FragPipe writes one per experiment), with the columns FragPipe's documentation gives them:
+**FragPipe's label tables** (**FragPipe tables**, on by default), one set per sample of the experiment design ([Design](design.md) tab; one sample: in the results folder; several: a folder each, as FragPipe writes one per experiment), with the columns FragPipe's documentation gives them:
 
 * `ion_label_quant.tsv`: one row per peptide ion (light form and charge) the sample identified in any channel: its label count (labelled sites), each channel's modified peptide (blank where that channel was not identified), intensity, traced MS1 scans, isotopes, apex retention time (seconds, as FragPipe's), log10 Kullback-Leibler divergence of its isotope envelope from the theoretical one, and best PSM probability (1 - PEP); the log2 ratios ML, HL and HM; the Pearson correlations LM, LH and MH of the channels' traces over the peak;
 * `peptide_label_quant.tsv`: per modified peptide, the log2 ratios of its ions' summed intensities, over the ions that have both channels of the ratio (one charge state's light is not paired with another's heavy), the best correlations and probabilities;
@@ -102,7 +102,7 @@ In the picture: a linear search with TMT-16, MS2 reporters and TMT-Integrator's 
 6. **Normalization**: MD (each sample's median ratio taken off), GN (MD, then scaled to the median MAD), SL+IRS (sample loading and internal reference scaling, Plubell et al. 2017, on abundances; TMT-Integrator's own SL+IRS differs), or none; **All** writes None, MD and GN.
 7. **Abundance** = ratio + log2 of the entry's reference intensity: the mean over plexes (as TMT-Integrator's code; its paper says median) of the summed intensity of its 3 most intense PSMs, each its precursor's MS1 peak (its ion's own peak in its run, as IonQuant gives it) weighted by the reference's share of the reporter intensity, or with **MS2** the reference's reporter intensity; a plex without the entry counts at the smallest found. A report lists an entry whose best PSM reaches **Min best peptide probability**.
 
-**Plexes and channels.** The runs of one plex share a name (the experiment design's experiment, as FragPipe's experiments); without one, all runs are one plex, `plex1`. Each plex's channels have a sample name (default `<plex>_<channel>`; `NA` leaves a channel out), a condition and a replicate, typed in or imported from a FragPipe annotation file (`<experiment>_annotation.txt`); sage.exe takes them as `quant.tmt_settings.plexes` (a list of `{"plex", "channels": [{"channel", "sample", "condition", "replicate"}]}` or `{"plex", "annotation": "<file>"}`). The sample names are the reports' columns.
+**Plexes and channels** are on the [Design](design.md) tab: each run's plex (the runs, fractions, of one plex share it; without one, all runs are one plex, `plex1`), and each plex's channels, in rainbow colours: their sample names (default `<plex>_<channel>`), conditions and replicates, the bridge (the reference sample, marked as such or found by the reference tag in its name) and the empty or carrier channels (left out, as `NA`), typed in, imported from a FragPipe annotation file (`<experiment>_annotation.txt`), or laid out by its planner. sage.exe takes them as `quant.tmt_settings.plexes` (a list of `{"plex", "channels": [{"channel", "sample", "condition", "replicate", "role"}]}` or `{"plex", "annotation": "<file>"}`). The sample names are the reports' columns.
 
 **Hyperplexing** (SILAC on top of the isobaric labels: Mode labeling and a label type both set): each MS1 label gets the plex's channels as sub-plexes of its own, which only its PSMs fill, as TMT-Integrator's `light_subplex` and `heavy_subplex` do: a light PSM's reporters are the light samples', a heavy one's the heavy samples'. The reports get a column per channel and label (`<sample>_light`, `<sample>_heavy`), `tmt_psms.tsv` a `label` column, and a peptide's light and heavy forms are one entry. With Normalization None and the MS1 reference intensities, a channel's light and heavy abundances share its sample, so their split follows the labelling, as in dynamic SILAC. Checked on PRIDE PXD004725 (Welle et al., Mol Cell Proteomics 2016, doi:10.1074/mcp.M116.063230: human fibroblasts pulsed with 13C6 Lys and Arg, ten time points in TMT10, eight Q Exactive Plus fractions; and five of the time points run alone): the proteins' median heavy fraction rose through the channels from 0.21 (0 h) to 0.72 (8 days), against 0.04 to 0.79 in the single runs, the compression MS2 reporters show (the paper also took SPS-MS3); for the 418 to 431 proteins with 20 PSMs or more, the hyperplexed heavy fractions followed the single runs' with Pearson r 0.54, 0.71 and 0.65 at 12 h, 36 h and 3 days (0.28 at 8 days, when most proteins are nearly all heavy).
 
@@ -209,7 +209,7 @@ The crosslink levels ran on the guide's DSSO ribosome example with immonium ions
 
 | Option | What it does |
 |---|---|
-| **Samples** | Each run's experiment (condition) and replicate. Runs with the same experiment and replicate are fractions of one sample, summed; a run left empty is a sample of its own, named by its file. The peptide and protein tables have one column per sample; experiment_annotation.tsv lists them for FragPipe-Analyst. Labeling: FragPipe's label tables are written per sample (several samples: a folder each), and the crosslinks' residue-pair and protein-pair tables have columns per sample. |
+| **Experiment design** | Each run's condition, biological and technical replicate, fraction, batch, plex and type: on the Design tab. Runs with the same condition, replicate and technical replicate are one sample's fractions, summed; technical replicates are columns of their own; runs only identified, or excluded, are no sample's. Without a design, each run is a sample of its own. experiment_annotation.tsv and design.tsv list them. |
 
 #### MS1 peak tracing
 
@@ -247,7 +247,7 @@ The crosslink levels ran on the guide's DSSO ribosome example with immonium ions
 
 | Option | What it does |
 |---|---|
-| **Runs** | Each run's plex: the runs (fractions) of one plex share its name, as FragPipe's experiments. With no plex set, all runs are one plex, plex1; once one is set, a run left empty is a plex of its own, named by its file. This is the experiment design of label-free quantification. |
+| **Plexes** | Each run's plex (the runs, fractions, of one plex share it) and each plex's channels: their samples, conditions and replicates, the bridge (the pooled reference of Define reference: Reference sample) and the empty or carrier channels. All on the Design tab, with FragPipe annotation files importable and a planner for a balanced layout. With no plex given, all runs are one plex, plex1. |
 
 #### PTM reports
 
@@ -294,5 +294,5 @@ The crosslink levels ran on the guide's DSSO ribosome example with immonium ions
 <!-- /options:quantification -->
 
 <!-- pager -->
-← [Crosslinking](crosslinking.md) · [Guide](README.md) · [Progress](progress.md) →
+← [Crosslinking](crosslinking.md) · [Guide](README.md) · [Design](design.md) →
 <!-- /pager -->

@@ -159,6 +159,27 @@ fn place(sequence: &str, protein: &str) -> (String, String, String, String) {
     }
 }
 
+/// Each sample's replicate in FragPipe-Analyst's annotation: its
+/// biological replicate (1 without one). FragPipe-Analyst needs one
+/// replicate number per column, so with technical replicates (a column
+/// each) the samples of a condition are numbered 1, 2, ... in order:
+/// MSstats.csv and design.tsv keep them technical replicates.
+pub(super) fn analyst_replicates(design: &Design) -> Vec<u32> {
+    if design.samples.iter().all(|s| s.name == s.bio_name) {
+        return design.samples.iter().map(|s| s.replicate.unwrap_or(1)).collect();
+    }
+    let mut next: HashMap<&str, u32> = HashMap::new();
+    design
+        .samples
+        .iter()
+        .map(|s| {
+            let n = next.entry(s.experiment.as_str()).or_insert(0);
+            *n += 1;
+            *n
+        })
+        .collect()
+}
+
 fn float(x: f64) -> String {
     if x == 0.0 {
         "0".to_string()
@@ -200,8 +221,9 @@ impl Runner {
             .map(|ion| {
                 let mut row = vec![0.0; n_samples];
                 for (run, f) in ion.runs.iter().enumerate() {
-                    if let Some(f) = f {
-                        row[design.run_sample[run]] += f.normalized;
+                    // a run only identified is no sample's
+                    if let (Some(f), Some(sample)) = (f, design.run_sample[run]) {
+                        row[sample] += f.normalized;
                     }
                 }
                 row
@@ -218,9 +240,14 @@ impl Runner {
         let mut probability: HashMap<PeptideIx, f32> = HashMap::new();
         let mut group_q: HashMap<String, f32> = HashMap::new();
         for f in features.iter().filter(|f| f.label == 1 && f.rank == 1 && f.spectrum_q <= cutoff && f.peptide_q <= cutoff) {
-            let sample = design.run_sample[f.file_id];
-            counts.entry((f.peptide_idx, f.charge)).or_insert_with(|| vec![0; n_samples])[sample] += 1;
-            peptide_counts.entry(f.peptide_idx).or_insert_with(|| vec![0; n_samples])[sample] += 1;
+            let ion_counts = counts.entry((f.peptide_idx, f.charge)).or_insert_with(|| vec![0; n_samples]);
+            if let Some(sample) = design.run_sample[f.file_id] {
+                ion_counts[sample] += 1;
+            }
+            let pep_counts = peptide_counts.entry(f.peptide_idx).or_insert_with(|| vec![0; n_samples]);
+            if let Some(sample) = design.run_sample[f.file_id] {
+                pep_counts[sample] += 1;
+            }
             let groups = groups_of.entry(f.peptide_idx).or_insert_with(|| {
                 f.protein_groups
                     .clone()
@@ -667,10 +694,12 @@ impl Runner {
             // the file as a path, as FragPipe writes it
             let mut w = tsv();
             w.write_record(["file", "sample", "sample_name", "condition", "replicate"])?;
+            let replicates = analyst_replicates(&design);
             for (run, url) in self.parameters.mzml_paths.iter().enumerate() {
-                let s = &design.samples[design.run_sample[run]];
+                let Some(sample) = design.run_sample[run] else { continue };
+                let s = &design.samples[sample];
                 let file = url.to_file_path().map_or_else(|_| url.to_string(), |p| p.display().to_string());
-                w.write_record([file.as_str(), &s.name, &s.name, &s.experiment, &s.replicate.unwrap_or(1).to_string()])?;
+                w.write_record([file.as_str(), &s.name, &s.name, &s.experiment, &replicates[sample].to_string()])?;
             }
             let path = self.make_path("experiment_annotation.tsv");
             sage_cloudpath::write_bytes_sync(&path, w.into_inner()?)?;
@@ -691,7 +720,8 @@ impl Runner {
                 let group = razor_group[sequences[&sequence_of[ion.analyte]]].clone().unwrap_or_default();
                 let modified = db[pep].display(&db.modifications).to_string();
                 for (run, file) in filenames.iter().enumerate() {
-                    let s = &design.samples[design.run_sample[run]];
+                    let Some(sample) = design.run_sample[run] else { continue };
+                    let s = &design.samples[sample];
                     let intensity = ion.runs[run].as_ref().map_or("NA".to_string(), |f| float(f.intensity));
                     w.write_record([
                         group.as_str(),
@@ -701,7 +731,8 @@ impl Runner {
                         "NA",
                         "L",
                         &s.experiment,
-                        &s.name,
+                        // technical replicates: one biological replicate
+                        &s.bio_name,
                         file,
                         &intensity,
                     ])?;

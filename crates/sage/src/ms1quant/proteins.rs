@@ -1,6 +1,8 @@
 //! Samples, and the intensities of peptides and proteins from their ions:
-//! the experiment design (runs of one experiment and replicate are
-//! fractions of one sample, summed), unique / razor / all peptides of a
+//! the experiment design (runs of one experiment, replicate and technical
+//! replicate are fractions of one sample, summed; technical replicates are
+//! samples of their own; runs only identified or excluded are no sample's),
+//! unique / razor / all peptides of a
 //! protein group, IonQuant's protein intensity (the top N ions found often
 //! enough) and MaxLFQ (Cox et al., Mol Cell Proteomics 2014;
 //! reimplemented from the paper).
@@ -8,33 +10,113 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 
+/// What a run is for (`quant.experiments[].type`)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunType {
+    /// Searched and quantified; a crosslink search searches it for
+    /// crosslinks (and linear peptides, when it runs the linear search)
+    #[default]
+    Sample,
+    /// A crosslink search's linear control (no crosslinker, e.g. the same
+    /// samples' proteome): the linear search only
+    Linear,
+    /// Searched, but no quantification's sample (a library or QC run)
+    Identify,
+    /// Not searched
+    Exclude,
+}
+
+impl RunType {
+    pub const ALL: [RunType; 4] = [RunType::Sample, RunType::Linear, RunType::Identify, RunType::Exclude];
+
+    pub fn is_sample(&self) -> bool {
+        *self == RunType::Sample
+    }
+
+    /// Quantified (a sample's run)
+    pub fn quantified(self) -> bool {
+        matches!(self, RunType::Sample | RunType::Linear)
+    }
+}
+
 /// One run's place in the experiment (`quant.experiments`)
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunDesign {
     /// The run's file name, as results name it (`a1.raw`, `b.d`)
     pub file: String,
-    /// The condition or sample group
+    /// The condition or sample group (empty: a sample of its own, named by
+    /// its file)
+    #[serde(default)]
     pub experiment: String,
     /// The biological replicate (none: the experiment is one sample)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicate: Option<u32>,
+    /// The technical replicate (injection): a sample of its own, its column
+    /// `<experiment>_<replicate>_TR<n>` when the replicate has several
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tech_rep: Option<u32>,
+    /// The fraction (runs of one sample and technical replicate are summed
+    /// whatever their fraction; isobaric reports number a plex's fractions)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction: Option<u32>,
+    /// The batch (acquisition day, column, ...): for the statistics
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub batch: String,
+    /// The isobaric plex (TMT); unset, a run's experiment is its plex
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plex: String,
+    #[serde(default, rename = "type", skip_serializing_if = "RunType::is_sample")]
+    pub run_type: RunType,
 }
 
-/// The runs of one experiment and replicate
+/// A file name without its folders and its spectrum file extension
+pub fn file_stem(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let lower = base.to_ascii_lowercase();
+    for ext in [".mzml.gz", ".mzml", ".mgf.gz", ".mgf", ".raw", ".d", ".mzxml"] {
+        if lower.ends_with(ext) {
+            return base[..base.len() - ext.len()].to_string();
+        }
+    }
+    base.to_string()
+}
+
+/// The design's entry of the run `file` (a path, URL or file name): by file
+/// name, else by file name without its extension
+pub fn find_run<'a>(experiments: &'a [RunDesign], file: &str) -> Option<&'a RunDesign> {
+    let base = file.rsplit(['/', '\\']).next().unwrap_or(file);
+    experiments
+        .iter()
+        .find(|d| d.file == *file || d.file == base)
+        .or_else(|| experiments.iter().find(|d| file_stem(&d.file) == file_stem(file)))
+}
+
+/// The type of the run `file` (not listed: a sample)
+pub fn run_type(experiments: &[RunDesign], file: &str) -> RunType {
+    find_run(experiments, file).map_or(RunType::Sample, |d| d.run_type)
+}
+
+/// The runs of one experiment, replicate and technical replicate
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sample {
-    /// `experiment_replicate`, or the experiment without replicates
+    /// `experiment_replicate`, or the experiment without replicates; with
+    /// several technical replicates, `_TR<n>` after it
     pub name: String,
     pub experiment: String,
     pub replicate: Option<u32>,
+    pub tech_rep: Option<u32>,
+    /// The biological sample: `name` without its technical replicate
+    pub bio_name: String,
     pub runs: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Design {
     pub samples: Vec<Sample>,
-    /// Each run's sample
-    pub run_sample: Vec<usize>,
+    /// Each run's sample (none: a run only identified, excluded, or left
+    /// out of this level)
+    pub run_sample: Vec<Option<usize>>,
     /// Each sample's experiment, as an index into `experiments`
     pub experiments: Vec<String>,
     pub sample_experiment: Vec<usize>,
@@ -42,43 +124,105 @@ pub struct Design {
 
 /// The samples of the runs `filenames`: as `experiments` lists them (by
 /// file name, or by file name without its extension); a run not listed is
-/// an experiment of its own, named by its file
+/// an experiment of its own, named by its file. Runs only identified or
+/// excluded are no sample's.
 pub fn design(filenames: &[String], experiments: &[RunDesign]) -> Design {
-    let stem = |name: &str| {
-        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-        let lower = base.to_ascii_lowercase();
-        for ext in [".mzml.gz", ".mzml", ".mgf.gz", ".mgf", ".raw", ".d", ".mzxml"] {
-            if lower.ends_with(ext) {
-                return base[..base.len() - ext.len()].to_string();
-            }
+    design_of(filenames, experiments, RunType::quantified)
+}
+
+/// The samples of the crosslinked runs (linear controls left out)
+pub fn crosslink_design(filenames: &[String], experiments: &[RunDesign]) -> Design {
+    design_of(filenames, experiments, |t| t == RunType::Sample)
+}
+
+/// The isobaric plexes of the runs and each run's plex: a run's `plex`, or
+/// (no run has one) its experiment, as XNova 2.6 and earlier had it; a run
+/// with neither is a plex of its own, named by its file. With neither in
+/// the whole design, every run is one plex, `plex1`. Runs only identified
+/// or excluded are no plex's.
+pub fn plexes(filenames: &[String], experiments: &[RunDesign]) -> (Vec<String>, Vec<Option<usize>>) {
+    let by_plex = experiments.iter().any(|d| !d.plex.trim().is_empty());
+    let named = by_plex || experiments.iter().any(|d| !d.experiment.trim().is_empty());
+    let mut names: Vec<String> = Vec::new();
+    let mut run_plex = Vec::with_capacity(filenames.len());
+    for file in filenames {
+        let entry = find_run(experiments, file);
+        if !entry.map_or(RunType::Sample, |d| d.run_type).quantified() {
+            run_plex.push(None);
+            continue;
         }
-        base.to_string()
-    };
-    let mut samples: Vec<Sample> = Vec::new();
+        let name = if !named {
+            "plex1".to_string()
+        } else {
+            entry
+                .map(|d| if by_plex { d.plex.trim() } else { d.experiment.trim() })
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| file_stem(file), str::to_string)
+        };
+        let at = match names.iter().position(|n| *n == name) {
+            Some(at) => at,
+            None => {
+                names.push(name);
+                names.len() - 1
+            }
+        };
+        run_plex.push(Some(at));
+    }
+    if names.is_empty() {
+        names.push("plex1".to_string());
+    }
+    (names, run_plex)
+}
+
+/// The samples of the runs whose type `include` takes
+pub fn design_of(filenames: &[String], experiments: &[RunDesign], include: impl Fn(RunType) -> bool) -> Design {
+    // (experiment, replicate, technical replicate) of each sample, in order
+    // of their first run
+    let mut keys: Vec<(String, Option<u32>, u32)> = Vec::new();
+    let mut runs_of: Vec<Vec<usize>> = Vec::new();
+    let mut tech_given: Vec<bool> = Vec::new();
     let mut run_sample = Vec::with_capacity(filenames.len());
     for (run, file) in filenames.iter().enumerate() {
-        let base = file.rsplit(['/', '\\']).next().unwrap_or(file);
-        let entry = experiments
-            .iter()
-            .find(|d| d.file == *file || d.file == base)
-            .or_else(|| experiments.iter().find(|d| stem(&d.file) == stem(file)));
-        let (experiment, replicate) = match entry {
-            Some(d) if !d.experiment.trim().is_empty() => (d.experiment.trim().to_string(), d.replicate),
-            _ => (stem(file), None),
+        let entry = find_run(experiments, file);
+        if !include(entry.map_or(RunType::Sample, |d| d.run_type)) {
+            run_sample.push(None);
+            continue;
+        }
+        let (experiment, replicate, tech_rep) = match entry {
+            Some(d) if !d.experiment.trim().is_empty() => (d.experiment.trim().to_string(), d.replicate, d.tech_rep),
+            _ => (file_stem(file), None, None),
         };
-        let name = match replicate {
+        let key = (experiment, replicate, tech_rep.unwrap_or(1));
+        let at = match keys.iter().position(|k| *k == key) {
+            Some(at) => at,
+            None => {
+                keys.push(key);
+                runs_of.push(Vec::new());
+                tech_given.push(false);
+                keys.len() - 1
+            }
+        };
+        tech_given[at] |= tech_rep.is_some();
+        runs_of[at].push(run);
+        run_sample.push(Some(at));
+    }
+    let mut samples: Vec<Sample> = Vec::with_capacity(keys.len());
+    for (k, (experiment, replicate, tech)) in keys.iter().enumerate() {
+        let bio_name = match replicate {
             Some(r) => format!("{experiment}_{r}"),
             None => experiment.clone(),
         };
-        let at = match samples.iter().position(|s| s.name == name) {
-            Some(at) => at,
-            None => {
-                samples.push(Sample { name, experiment, replicate, runs: Vec::new() });
-                samples.len() - 1
-            }
-        };
-        samples[at].runs.push(run);
-        run_sample.push(at);
+        // a column per technical replicate when the biological sample has several
+        let several = keys.iter().filter(|(e, r, _)| e == experiment && r == replicate).count() > 1;
+        let name = if several { format!("{bio_name}_TR{tech}") } else { bio_name.clone() };
+        samples.push(Sample {
+            name,
+            experiment: experiment.clone(),
+            replicate: *replicate,
+            tech_rep: (several || tech_given[k]).then_some(*tech),
+            bio_name,
+            runs: runs_of[k].clone(),
+        });
     }
     let mut experiments: Vec<String> = Vec::new();
     let mut sample_experiment = Vec::new();
@@ -306,16 +450,89 @@ mod tests {
         let d = design(
             &files,
             &[
-                RunDesign { file: "a1.raw".into(), experiment: "A".into(), replicate: Some(1) },
-                RunDesign { file: "a2".into(), experiment: "A".into(), replicate: Some(1) },
-                RunDesign { file: "b1.raw".into(), experiment: "B".into(), replicate: Some(1) },
+                RunDesign { file: "a1.raw".into(), experiment: "A".into(), replicate: Some(1), ..Default::default() },
+                RunDesign { file: "a2".into(), experiment: "A".into(), replicate: Some(1), ..Default::default() },
+                RunDesign { file: "b1.raw".into(), experiment: "B".into(), replicate: Some(1), ..Default::default() },
             ],
         );
         let names: Vec<&str> = d.samples.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["A_1", "B_1", "c"]);
-        assert_eq!(d.run_sample, [0, 0, 1, 2]);
+        assert_eq!(d.run_sample, [Some(0), Some(0), Some(1), Some(2)]);
         assert_eq!(d.samples[0].runs, [0, 1]);
         assert_eq!(d.experiments, ["A", "B", "c"]);
+    }
+
+    #[test]
+    fn technical_replicates_are_samples_of_their_own() {
+        let files: Vec<String> = ["a1.raw", "a1b.raw", "a2.raw", "b1.raw"].iter().map(|s| s.to_string()).collect();
+        let run = |file: &str, e: &str, r: u32, t: Option<u32>| RunDesign {
+            file: file.into(),
+            experiment: e.into(),
+            replicate: Some(r),
+            tech_rep: t,
+            ..Default::default()
+        };
+        let d = design(&files, &[run("a1.raw", "A", 1, Some(1)), run("a1b.raw", "A", 1, Some(2)), run("a2.raw", "A", 2, None), run("b1.raw", "B", 1, Some(1))]);
+        let names: Vec<&str> = d.samples.iter().map(|s| s.name.as_str()).collect();
+        // A_1 has two injections: a column each; A_2 and B_1 one
+        assert_eq!(names, ["A_1_TR1", "A_1_TR2", "A_2", "B_1"]);
+        let bio: Vec<&str> = d.samples.iter().map(|s| s.bio_name.as_str()).collect();
+        assert_eq!(bio, ["A_1", "A_1", "A_2", "B_1"]);
+        assert_eq!(d.samples[1].tech_rep, Some(2));
+        assert_eq!(d.samples[2].tech_rep, None);
+        assert_eq!(d.samples[3].tech_rep, Some(1));
+        assert_eq!(d.experiments, ["A", "B"]);
+        assert_eq!(d.sample_experiment, [0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn identified_and_excluded_runs_are_no_sample() {
+        let files: Vec<String> = ["lib.raw", "a.raw", "skip.raw", "ctl.raw"].iter().map(|s| s.to_string()).collect();
+        let typed = |file: &str, t: RunType| RunDesign { file: file.into(), run_type: t, ..Default::default() };
+        let rows = [typed("lib.raw", RunType::Identify), typed("skip", RunType::Exclude), typed("ctl.raw", RunType::Linear)];
+        let d = design(&files, &rows);
+        assert_eq!(d.run_sample, [None, Some(0), None, Some(1)]);
+        let names: Vec<&str> = d.samples.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["a", "ctl"]);
+        // crosslink tables: the linear control left out too
+        let x = crosslink_design(&files, &rows);
+        assert_eq!(x.run_sample, [None, Some(0), None, None]);
+        assert_eq!(run_type(&rows, "C:/data/skip.raw"), RunType::Exclude);
+        assert_eq!(run_type(&rows, "a.raw"), RunType::Sample);
+    }
+
+    #[test]
+    fn plexes_come_from_the_plex_else_the_experiment() {
+        let files: Vec<String> = ["f1.raw", "f2.raw", "g1.raw", "lib.raw"].iter().map(|s| s.to_string()).collect();
+        // no design: one plex
+        assert_eq!(plexes(&files, &[]), (vec!["plex1".to_string()], vec![Some(0); 4]));
+        // XNova 2.6: the experiment is the plex
+        let old = |f: &str, e: &str| RunDesign { file: f.into(), experiment: e.into(), ..Default::default() };
+        let (names, runs) = plexes(&files, &[old("f1.raw", "P1"), old("f2.raw", "P1"), old("g1.raw", "P2")]);
+        assert_eq!(names, ["P1", "P2", "lib"]);
+        assert_eq!(runs, [Some(0), Some(0), Some(1), Some(2)]);
+        // the plex field wins; an identify-only run is no plex's
+        let new = |f: &str, p: &str, t: RunType| RunDesign { file: f.into(), plex: p.into(), run_type: t, ..Default::default() };
+        let (names, runs) = plexes(
+            &files,
+            &[new("f1.raw", "A", RunType::Sample), new("f2.raw", "A", RunType::Sample), new("g1.raw", "B", RunType::Sample), new("lib.raw", "", RunType::Identify)],
+        );
+        assert_eq!(names, ["A", "B"]);
+        assert_eq!(runs, [Some(0), Some(0), Some(1), None]);
+        // only run types: still one plex
+        let (names, runs) = plexes(&files, &[new("lib.raw", "", RunType::Identify)]);
+        assert_eq!(names, ["plex1"]);
+        assert_eq!(runs, [Some(0), Some(0), Some(0), None]);
+    }
+
+    #[test]
+    fn old_designs_still_read() {
+        let rows: Vec<RunDesign> =
+            serde_json::from_str(r#"[{"file": "a.raw", "experiment": "A", "replicate": 2}, {"file": "b.raw", "type": "identify"}]"#).unwrap();
+        assert_eq!(rows[0], RunDesign { file: "a.raw".into(), experiment: "A".into(), replicate: Some(2), ..Default::default() });
+        assert_eq!(rows[1].run_type, RunType::Identify);
+        // defaults are not written
+        assert_eq!(serde_json::to_string(&rows[0]).unwrap(), r#"{"file":"a.raw","experiment":"A","replicate":2}"#);
     }
 
     #[test]

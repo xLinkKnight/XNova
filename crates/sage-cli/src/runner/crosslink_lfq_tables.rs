@@ -15,7 +15,7 @@ use super::Runner;
 use sage_cloudpath::Url;
 use sage_core::crosslink::{CrosslinkMatch, LinkKind};
 use sage_core::crosslink_quant::FeatureLfq;
-use sage_core::ms1quant::proteins::{design, maxlfq, summed};
+use sage_core::ms1quant::proteins::{crosslink_design, maxlfq, summed};
 use std::collections::BTreeMap;
 
 /// The rows of one pair: its species' ions (per sample), how many species,
@@ -37,13 +37,16 @@ impl Runner {
         filenames: &[String],
     ) -> anyhow::Result<Vec<Url>> {
         let db = &self.database;
-        let design = design(filenames, &self.parameters.quant.experiments);
+        // the crosslinked runs' samples (linear controls have no crosslinks)
+        let design = crosslink_design(filenames, &self.parameters.quant.experiments);
         let n_samples = design.samples.len();
         let settings = self.parameters.quant.lfq_settings.proteins;
         let to_samples = |row: &Vec<f64>| -> Vec<f64> {
             let mut out = vec![0.0; n_samples];
             for (run, x) in row.iter().enumerate() {
-                out[design.run_sample[run]] += x;
+                if let Some(sample) = design.run_sample[run] {
+                    out[sample] += x;
+                }
             }
             out
         };

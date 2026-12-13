@@ -134,7 +134,7 @@ fn fill_between(page: &Path, start: &str, end: &str, content: &str) {
 
 /// The guide's pages in order, with their titles in the navigation line at
 /// the top of each page
-const PAGES: [(&str, &str); 13] = [
+const PAGES: [(&str, &str); 14] = [
     ("README.md", "Guide"),
     ("files.md", "Files"),
     ("database.md", "Database & enzyme"),
@@ -143,6 +143,7 @@ const PAGES: [(&str, &str); 13] = [
     ("scoring.md", "Scoring & output"),
     ("crosslinking.md", "Crosslinking"),
     ("quantification.md", "Quantification"),
+    ("design.md", "Design"),
     ("progress.md", "Progress"),
     ("annotated-spectra.md", "Annotated spectra"),
     ("raw-data-viewer.md", "Raw-data viewer"),
@@ -323,7 +324,10 @@ fn tab_picture(images: &Path, name: &str, tab: Tab, s: &Settings, sage: &str, sa
                 Tab::Spectra => spectra_tab(ui, &mut app.s),
                 Tab::Scoring => scoring_tab(ui, &mut app.s),
                 Tab::Crosslink => crosslink_tab(ui, &mut app.s, &mut app.library, &mut app.library_ed),
-                Tab::Quant => quant_tab(ui, &mut app.s),
+                Tab::Quant => {
+                    quant_tab(ui, &mut app.s);
+                }
+                Tab::Design => design_ui::design_tab(ui, &mut app.s, &mut app.design_ui),
                 _ => unreachable!("settings tabs only"),
             }
             shot.items = stop_noting();
@@ -346,6 +350,115 @@ fn tab_picture(images: &Path, name: &str, tab: Tab, s: &Settings, sage: &str, sa
         println!("{}", path.display());
     }
     harness.state().items.clone()
+}
+
+/// The Design tab's pictures: 16 runs of three conditions on two days, two
+/// library runs identified only and a QC run excluded, the KO-A runs
+/// selected with their condition token picked (tab-design); and three
+/// TMTpro-16 plexes of four fractions each, laid out by the planner with a
+/// bridge in 134N (tab-design-isobaric)
+fn design_pictures(images: &Path, s: &Settings, sage: &str) {
+    let dir = Path::new(&s.output_directory).parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut runs = Vec::new();
+    let mut id = 4584409;
+    for day in ["20261212", "20261213"] {
+        for condition in ["Control", "KO-A", "WT"] {
+            for _ in 0..(if day == "20261212" { 3 } else { 2 }) {
+                runs.push((format!("{day}_timsTOF_{condition}_{id}.d"), condition));
+                id += 1;
+            }
+        }
+    }
+    let mut lfq = s.clone();
+    lfq.crosslink.enabled = false;
+    lfq.lfq = true;
+    lfq.spectra = runs.iter().map(|(r, _)| dir.join("timsTOF").join(r).to_string_lossy().into_owned()).collect();
+    for extra in ["20261212_timsTOF_Library-GPF1_4584399.d", "20261212_timsTOF_Library-GPF2_4584400.d", "20261213_timsTOF_QC-HeLa_4584425.d"] {
+        lfq.spectra.push(dir.join("timsTOF").join(extra).to_string_lossy().into_owned());
+    }
+    for condition in ["Control", "KO-A", "WT"] {
+        let files: Vec<String> = runs.iter().filter(|(_, c)| *c == condition).map(|(r, _)| r.clone()).collect();
+        lfq.design.set_condition(&files, condition);
+    }
+    for (r, _) in &runs {
+        lfq.design.row_mut(r).batch = r[..8].to_string();
+    }
+    // the last WT sample injected twice
+    let last_wt: Vec<String> = runs.iter().filter(|(_, c)| *c == "WT").map(|(r, _)| r.clone()).rev().take(2).collect();
+    lfq.design.injections(&[last_wt[1].clone(), last_wt[0].clone()]);
+    lfq.design.row_mut("20261212_timsTOF_Library-GPF1_4584399.d").run_type = design::RunType::Identify;
+    lfq.design.row_mut("20261212_timsTOF_Library-GPF2_4584400.d").run_type = design::RunType::Identify;
+    lfq.design.row_mut("20261213_timsTOF_QC-HeLa_4584425.d").run_type = design::RunType::Exclude;
+    let ko: Vec<String> = runs.iter().filter(|(_, c)| *c == "KO-A").map(|(r, _)| r.clone()).collect();
+    design_picture(images, "tab-design", &lfq, sage, design_ui::DesignUi::demo(&ko, vec![2], "_ ", &[]));
+
+    let mut tmt = s.clone();
+    tmt.crosslink.enabled = false;
+    tmt.tmt = Tmt::Tmt16;
+    tmt.tmt_level = sage_core::tmt::QuantLevel::Ms2;
+    tmt.iso.reference = sage_core::tmt_integrator::Reference::Sample;
+    tmt.spectra.clear();
+    for plex in 1..=3 {
+        for fraction in 1..=4 {
+            let name = format!("20261212_Exploris_TMTpro_P{plex}_F{fraction:02}.raw");
+            tmt.spectra.push(dir.join("tmt").join(&name).to_string_lossy().into_owned());
+            let r = tmt.design.row_mut(&name);
+            r.plex = format!("P{plex}");
+            r.fraction = Some(fraction);
+        }
+    }
+    let channels = tmt.tmt.channels(&[]);
+    let plan = design::plan_layout(&design::PlanInput {
+        conditions: vec![("Ctrl".into(), 15), ("KO".into(), 15), ("Drug".into(), 12)],
+        channels: channels.clone(),
+        bridge: Some(channels.len() - 1),
+        reserved: Default::default(),
+        prefix: "P".into(),
+    })
+    .expect("a layout");
+    tmt.iso.plexes = plan;
+    let selected: Vec<String> = tmt.spectra.iter().take(4).map(|p| design::file_name(p).to_string()).collect();
+    let cells: Vec<(usize, usize)> = (0..3).map(|k| (k, channels.len() - 1)).collect();
+    design_picture(images, "tab-design-isobaric", &tmt, sage, design_ui::DesignUi::demo(&selected, vec![3], "_ ", &cells));
+}
+
+/// The Design tab drawn with `st` as its state, saved as `images/<name>.png`
+fn design_picture(images: &Path, name: &str, s: &Settings, sage: &str, st: design_ui::DesignUi) {
+    let (settings, sage) = (s.clone(), sage.to_string());
+    let mut state = Some(st);
+    let mut harness = Harness::builder().with_size(egui::vec2(1100.0, 900.0)).with_pixels_per_point(1.25).build_ui_state(
+        move |ui, shot: &mut Shot| {
+            let Some(app) = shot.app.as_mut() else {
+                let mut app = example_app(ui.ctx(), &settings, &sage);
+                if let Some(st) = state.take() {
+                    app.design_ui = st;
+                }
+                shot.app = Some(app);
+                return;
+            };
+            ui.add_space(4.0);
+            design_ui::design_tab(ui, &mut app.s, &mut app.design_ui);
+            shot.ready = true;
+        },
+        Shot::default(),
+    );
+    harness.run_steps(4);
+    harness.fit_contents();
+    harness.run_steps(2);
+    let path = images.join(format!("{name}.png"));
+    harness.render().expect("render").save(&path).unwrap();
+    println!("{}", path.display());
+}
+
+/// The Design tab's pictures alone (`SAGE_GUI_GUIDE`, `SAGE_GUI_EXAMPLE`)
+#[test]
+#[ignore]
+fn guide_design_pictures() {
+    let docs = PathBuf::from(std::env::var("SAGE_GUI_GUIDE").expect("set SAGE_GUI_GUIDE"));
+    let images = docs.join("images");
+    std::fs::create_dir_all(&images).unwrap();
+    let dir = example_dir();
+    design_pictures(&images, &example_settings(&dir), &example_sage(&dir));
 }
 
 /// The whole window (dark) on `tab`, `size` points, saved as `images/<name>.png`
@@ -499,6 +612,9 @@ fn guide_pictures() {
         }
         fill(&docs.join(format!("{key}.md")), key, &tables(&sections));
     }
+
+    // the Design tab: runs named as a timsTOF lab names them, and TMTpro plexes
+    design_pictures(&images, &s, &sage);
 
     // the whole window, and the example's results on the Annotated spectra tab
     window_picture(&images, "window", Tab::Files, egui::vec2(1100.0, 760.0), &s, &sage);

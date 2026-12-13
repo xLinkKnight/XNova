@@ -401,7 +401,11 @@ impl Runner {
         let explained = |spec: &ProcessedSpectrum| {
             self.linear_spectra.as_ref().is_some_and(|e| e.get(&spec.file_id).is_some_and(|ids| ids.contains(spec.id.as_str())))
         };
-        let wanted = |spec: &&ProcessedSpectrum| spec.level == 2 && spec.masses.len() >= self.parameters.min_peaks;
+        // the experiment design's linear controls: no crosslink search
+        let linear_runs = Self::linear_runs_of(&self.parameters);
+        let wanted = |spec: &&ProcessedSpectrum| {
+            spec.level == 2 && spec.masses.len() >= self.parameters.min_peaks && !linear_runs.get(spec.file_id).copied().unwrap_or(false)
+        };
         let left_out = match self.linear_spectra {
             Some(_) => msn.par_iter().filter(wanted).filter(|spec| explained(spec)).count(),
             None => 0,
@@ -414,12 +418,15 @@ impl Runner {
         // all at once: a GPU kernel takes the spectra in batches; in order, so
         // that each file is done before the next
         let spectra: Vec<&ProcessedSpectrum> = msn.par_iter().filter(wanted).filter(|spec| !explained(spec)).collect();
+        // the linear controls are no crosslink search's files
+        let crosslinked: Vec<(usize, String)> =
+            self.file_names(files).into_iter().filter(|(id, _)| !linear_runs.get(*id).copied().unwrap_or(false)).collect();
         let files_searched = crate::progress::FilesSearched::new(
             "crosslinks",
-            self.file_names(files),
+            crosslinked,
             spectra.iter().map(|spec| spec.file_id),
             &self.crosslink_files_done,
-            self.parameters.mzml_paths.len(),
+            linear_runs.iter().filter(|&&linear| !linear).count(),
         );
         let light = xl.score_many(&spectra, &|spec| {
             searching.add(1);
@@ -631,9 +638,14 @@ impl Runner {
                 info!("crosslink chain scoring backend: {}", kernel.name());
             }
             let mut found = CrosslinkChunks::default();
+            let linear_runs = Self::linear_runs_of(&self.parameters);
             for (chunk_idx, chunk) in self.parameters.mzml_paths.chunks(batch_size).enumerate() {
-                let (_, msn) = self.read_search_spectra(chunk, chunk_idx, batch_size);
                 let files = batch_size * chunk_idx..batch_size * chunk_idx + chunk.len();
+                // linear controls only: nothing to search for crosslinks
+                if files.clone().all(|f| linear_runs.get(f).copied().unwrap_or(false)) {
+                    continue;
+                }
+                let (_, msn) = self.read_search_spectra(chunk, chunk_idx, batch_size);
                 self.search_crosslink_chunk(&xl, xl_heavy.as_ref(), &settings, &msn, files, &mut found);
             }
             found
@@ -1197,6 +1209,7 @@ impl Runner {
             }
         }
 
+        self.write_design_table()?;
         let path = self.make_path("results.json");
         let bytes = serde_json::to_vec_pretty(&self.parameters)?;
         sage_cloudpath::write_bytes_sync(&path, bytes)?;

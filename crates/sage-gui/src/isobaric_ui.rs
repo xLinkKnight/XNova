@@ -5,8 +5,10 @@
 
 use super::*;
 
-/// The isobaric sections of the Quantification tab
-pub(crate) fn isobaric_sections(ui: &mut Ui, s: &mut Settings) {
+/// The isobaric sections of the Quantification tab; true when the Design
+/// tab should open
+pub(crate) fn isobaric_sections(ui: &mut Ui, s: &mut Settings) -> bool {
+    let mut open_design = false;
     use crate::isobaric::{GroupBy, NormChoice, Preset};
     use sage_core::tmt::QuantLevel;
     use sage_core::tmt_integrator::{Aggregation, Analysis, Reference};
@@ -94,7 +96,7 @@ pub(crate) fn isobaric_sections(ui: &mut Ui, s: &mut Settings) {
             |ui| ui.checkbox(&mut s.iso.integrator, "reports in tmt-report/"));
     });
     if s.tmt == Tmt::None || !s.iso.integrator {
-        return;
+        return false;
     }
     grid(ui, "quant_tmt_basic", |ui| {
         row(ui, "Presets", "FragPipe 24's TMT workflows: label type, quant level and TMT-Integrator's settings \
@@ -195,7 +197,7 @@ pub(crate) fn isobaric_sections(ui: &mut Ui, s: &mut Settings) {
     });
 
     heading(ui, "Plexes and channels");
-    tmt_plexes(ui, s);
+    open_design |= plex_summary(ui, s);
     let iso = &mut s.iso;
 
     heading(ui, "PTM reports");
@@ -324,6 +326,44 @@ pub(crate) fn isobaric_sections(ui: &mut Ui, s: &mut Settings) {
                 |ui| ui.checkbox(&mut iso.crosslink_linear_normalization, "normalize with the linear proteins"));
         });
     }
+    open_design
+}
+
+/// The plexes and their channels, now on the Design tab: a line about them
+/// and its button
+fn plex_summary(ui: &mut Ui, s: &Settings) -> bool {
+    let files: Vec<String> = s.spectra.iter().map(|p| crate::design::file_name(p).to_string()).collect();
+    let channels = s.tmt.channels(&s.iso.reporter_mz);
+    let plexes = s.design.plexes(&files);
+    let annotated = s.iso.plexes.len();
+    let bridges: usize = s
+        .iso
+        .plexes
+        .iter()
+        .map(|p| p.channels.iter().filter(|a| a.role == crate::isobaric::ChannelRole::Bridge).count())
+        .sum();
+    let mut open = false;
+    grid(ui, "quant_tmt_plex_summary", |ui| {
+        row(
+            ui,
+            "Plexes",
+            "Each run's plex (the runs, fractions, of one plex share it) and each plex's channels: their samples, \
+             conditions and replicates, the bridge (the pooled reference of Define reference: Reference sample) and the \
+             empty or carrier channels. All on the Design tab, with FragPipe annotation files importable and a planner \
+             for a balanced layout. With no plex given, all runs are one plex, plex1.",
+            |ui| {
+                ui.label(format!(
+                    "{} plex(es), {annotated} annotated, {bridges} bridge channel(s); {} channels each",
+                    plexes.len().max(1),
+                    channels.len()
+                ));
+                let r = ui.button("Open the Design tab");
+                open = r.clicked();
+                r
+            },
+        );
+    });
+    open
 }
 
 fn reference_label(r: sage_core::tmt_integrator::Reference) -> &'static str {
@@ -337,115 +377,4 @@ fn reference_label(r: sage_core::tmt_integrator::Reference) -> &'static str {
     }
 }
 
-/// The plexes: each run's plex (the experiment design's experiment) and each
-/// plex's channels, with FragPipe's annotation files importable
-fn tmt_plexes(ui: &mut Ui, s: &mut Settings) {
-    let files: Vec<String> = s.spectra.iter().map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string()).collect();
-    let channels = s.tmt.channels(&s.iso.reporter_mz);
-    // the plexes in order of their first run; without a design, one
-    let mut plexes: Vec<String> = Vec::new();
-    for f in &files {
-        if let Some((_, e, _)) = s.ms1.experiments.iter().find(|(file, e, _)| file == f && !e.trim().is_empty()) {
-            if !plexes.contains(&e.trim().to_string()) {
-                plexes.push(e.trim().to_string());
-            }
-        }
-    }
-    let unassigned = files.iter().any(|f| !s.ms1.experiments.iter().any(|(file, e, _)| file == f && !e.trim().is_empty()));
-    if plexes.is_empty() {
-        plexes.push("plex1".into());
-    }
-    grid(ui, "quant_tmt_plexes", |ui| {
-        row(ui, "Runs", "Each run's plex: the runs (fractions) of one plex share its name, as FragPipe's experiments. \
-            With no plex set, all runs are one plex, plex1; once one is set, a run left empty is a plex of its own, \
-            named by its file. This is the experiment design of label-free quantification.",
-            |ui| {
-                ui.vertical(|ui| {
-                    if files.is_empty() {
-                        ui.label("Add spectrum files on the Files tab.");
-                    }
-                    egui::Grid::new("tmt_design_rows").striped(true).show(ui, |ui| {
-                        for name in &files {
-                            let at = s.ms1.experiments.iter().position(|(f, _, _)| f == name);
-                            let mut plex = at.map_or(String::new(), |i| s.ms1.experiments[i].1.clone());
-                            ui.label(name);
-                            let e = ui.add(egui::TextEdit::singleline(&mut plex).hint_text("plex1").desired_width(140.0));
-                            if e.changed() {
-                                let replicate = at.and_then(|i| s.ms1.experiments[i].2);
-                                match at {
-                                    Some(i) => s.ms1.experiments[i] = (name.clone(), plex.clone(), replicate),
-                                    None => s.ms1.experiments.push((name.clone(), plex.clone(), None)),
-                                }
-                            }
-                            ui.end_row();
-                        }
-                    });
-                })
-                .response
-            });
-    });
-    if unassigned && plexes.len() > 1 {
-        note(ui, "Some runs have no plex: each is a plex of its own, named by its file.");
-    }
-    for plex in plexes {
-        let mut rows = s.iso.channels_of(&plex, &channels);
-        let mut changed = false;
-        egui::CollapsingHeader::new(format!("Channels of {plex}"))
-            .id_salt(("tmt_channels", plex.as_str()))
-            .default_open(false)
-            .show(ui, |ui| {
-                note(ui, "Each channel's sample (NA: the channel is not used), and for MSstatsTMT and FragPipe-Analyst its \
-                    condition and replicate (empty: from a sample name like HEK_3). Sample names are the reports' columns.");
-                ui.horizontal(|ui| {
-                    if ui.button("Import FragPipe annotation…").on_hover_text("A FragPipe annotation file \
-                        (<experiment>_annotation.txt): one line per channel, its name and its sample").clicked()
-                    {
-                        if let Some(path) = rfd::FileDialog::new().add_filter("Annotation", &["txt", "tsv"]).pick_file() {
-                            match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| crate::isobaric::parse_annotation(&t)) {
-                                Ok(found) => {
-                                    for a in found {
-                                        if let Some(r) = rows.iter_mut().find(|r| r.channel == a.channel) {
-                                            *r = a;
-                                        }
-                                    }
-                                    changed = true;
-                                }
-                                Err(e) => {
-                                    rfd::MessageDialog::new()
-                                        .set_title("Annotation file")
-                                        .set_description(format!("{}: {e}", path.display()))
-                                        .set_level(rfd::MessageLevel::Warning)
-                                        .show();
-                                }
-                            }
-                        }
-                    }
-                    if ui.button("Defaults").on_hover_text("Samples <plex>_<channel>").clicked() {
-                        rows = channels
-                            .iter()
-                            .map(|c| crate::isobaric::ChannelAnnotation { channel: c.clone(), sample: format!("{plex}_{c}"), ..Default::default() })
-                            .collect();
-                        changed = true;
-                    }
-                });
-                egui::Grid::new(("tmt_channel_rows", plex.as_str())).striped(true).show(ui, |ui| {
-                    ui.label(theme::bold("Channel"));
-                    ui.label(theme::bold("Sample"));
-                    ui.label(theme::bold("Condition"));
-                    ui.label(theme::bold("Replicate"));
-                    ui.end_row();
-                    for r in rows.iter_mut() {
-                        ui.label(&r.channel);
-                        changed |= ui.add(egui::TextEdit::singleline(&mut r.sample).desired_width(160.0)).changed();
-                        changed |= ui.add(egui::TextEdit::singleline(&mut r.condition).desired_width(110.0)).changed();
-                        changed |= ui.add(egui::TextEdit::singleline(&mut r.replicate).desired_width(70.0)).changed();
-                        ui.end_row();
-                    }
-                });
-            });
-        if changed {
-            s.iso.set_channels(&plex, rows);
-        }
-    }
-}
 

@@ -24,10 +24,10 @@
 use super::lfq_sites::sequence_window;
 use super::lfq_tables::{fasta_info, ProteinInfo};
 use super::Runner;
-use crate::tmt_input::{parse_annotation, ChannelAnnotation, Level, TmtSettings};
+use crate::tmt_input::{parse_annotation, ChannelAnnotation, ChannelRole, Level, TmtSettings};
 use sage_cloudpath::{FileFormat, Url};
 use sage_core::database::{IndexedDatabase, PeptideIx};
-use sage_core::ms1quant::proteins::protein_sets;
+use sage_core::ms1quant::proteins::{find_run, protein_sets, RunDesign};
 use sage_core::peptide::Peptide;
 use sage_core::scoring::Feature;
 use sage_core::spectrum::{ProcessedSpectrum, RawSpectrum};
@@ -50,7 +50,8 @@ pub(super) struct TmtDesign {
     /// The label type's channel names
     pub channels: Vec<String>,
     pub plexes: Vec<Plex>,
-    pub run_plex: Vec<usize>,
+    /// Each run's plex (none: a run only identified, or excluded)
+    pub run_plex: Vec<Option<usize>>,
     /// Per plex, per channel of the label type: its annotation (sample `NA`:
     /// not used)
     pub annotation: Vec<Vec<ChannelAnnotation>>,
@@ -261,20 +262,15 @@ impl Runner {
         }
     }
 
-    /// The plexes and their channels: an experiment of `quant.experiments` is
-    /// a plex (all runs one plex without them); each plex's channels as
-    /// `tmt_settings.plexes` annotates them (else sample `<plex>_<channel>`)
+    /// The plexes and their channels: each run's plex in `quant.experiments`
+    /// (its `plex`, else its experiment; all runs one plex without them);
+    /// each plex's channels as `tmt_settings.plexes` annotates them (else
+    /// sample `<plex>_<channel>`)
     pub(super) fn tmt_design(&self, filenames: &[String]) -> anyhow::Result<TmtDesign> {
         let label = self.parameters.quant.tmt.clone().ok_or_else(|| anyhow::anyhow!("no isobaric label"))?;
         let ts = &self.parameters.quant.tmt_settings;
         let channels = label.channels();
-        let (names, run_plex): (Vec<String>, Vec<usize>) = if self.parameters.quant.experiments.is_empty() {
-            (vec!["plex1".to_string()], vec![0; filenames.len()])
-        } else {
-            let d = sage_core::ms1quant::proteins::design(filenames, &self.parameters.quant.experiments);
-            let run_plex = d.run_sample.iter().map(|&s| d.sample_experiment[s]).collect();
-            (d.experiments, run_plex)
-        };
+        let (names, run_plex) = sage_core::ms1quant::proteins::plexes(filenames, &self.parameters.quant.experiments);
         let mut annotation = Vec::with_capacity(names.len());
         for name in &names {
             let given = ts.plexes.iter().find(|p| p.plex == *name).or(if names.len() == 1 && ts.plexes.len() == 1 {
@@ -318,22 +314,28 @@ impl Runner {
             let mut subplexes = Vec::with_capacity(counts.len());
             let mut offset = 0;
             for (sp, &count) in counts.iter().enumerate() {
-                let used: Vec<usize> = (offset..offset + count)
-                    .filter(|&c| !annotation[k][c].sample.trim().eq_ignore_ascii_case("NA") && !annotation[k][c].sample.trim().is_empty())
-                    .collect();
+                let used: Vec<usize> = (offset..offset + count).filter(|&c| !annotation[k][c].left_out()).collect();
                 let reference = if ts.reference == Reference::Sample {
+                    // the channel the design calls the bridge, else the one
+                    // whose sample holds the reference tag
+                    let bridges: Vec<usize> = used.iter().copied().filter(|&c| annotation[k][c].role == ChannelRole::Bridge).collect();
                     let tag = &tags[sp.min(1)];
-                    let hits: Vec<usize> = used.iter().copied().filter(|&c| !tag.is_empty() && annotation[k][c].sample.contains(tag.as_str())).collect();
+                    let hits: Vec<usize> = match bridges.is_empty() {
+                        false => bridges,
+                        true => used.iter().copied().filter(|&c| !tag.is_empty() && annotation[k][c].sample.contains(tag.as_str())).collect(),
+                    };
                     match hits.as_slice() {
                         [one] => Some(*one),
                         [] => anyhow::bail!(
-                            "plex {name}: no channel's sample holds the reference tag \"{tag}\" ({}); name the reference \
-                             sample so, or take a virtual reference",
+                            "plex {name}: no bridge channel: no channel is marked as the bridge, and no channel's sample holds \
+                             the reference tag \"{tag}\" ({}); mark the bridge on the Design tab, name the reference sample so, \
+                             or take a virtual reference",
                             if sp == 0 { "ref_tag" } else { "ref_d_tag, the deuterated sub-plex" }
                         ),
                         _ => anyhow::bail!(
-                            "plex {name}: {} channels' samples hold the reference tag \"{tag}\"; it must be in one",
-                            hits.len()
+                            "plex {name}: {} bridge channels ({}); a plex needs exactly one",
+                            hits.len(),
+                            hits.iter().map(|&c| annotation[k][c].channel.as_str()).collect::<Vec<_>>().join(", ")
                         ),
                     }
                 } else {
@@ -472,6 +474,8 @@ impl Runner {
         let mut no_reporters = 0usize;
         let mut group_fdr_out = 0usize;
         for f in &candidates {
+            // a run only identified is in no plex
+            let Some(plex) = design.run_plex[f.file_id] else { continue };
             let peptide = &db[f.peptide_idx];
             let s_index = sequence_index[&peptide.sequence.to_vec()];
             let Some(g) = razor[s_index] else { continue };
@@ -519,7 +523,7 @@ impl Runner {
             };
             let probability = 1.0 - 10f32.powf(f.posterior_error);
             psms.push(QuantPsm {
-                plex: design.run_plex[f.file_id],
+                plex,
                 run: f.file_id,
                 ion: ion_id(&peptide.sequence, f.charge, peptide.monoisotopic),
                 probability,
@@ -1070,7 +1074,8 @@ impl Runner {
     ) -> anyhow::Result<Url> {
         let db = &self.database;
         let s = &self.parameters.quant.tmt_settings;
-        let fraction = fractions(design, filenames.len());
+        let fraction = fractions(design, filenames, &self.parameters.quant.experiments);
+        let tech = tech_reps(filenames, &self.parameters.quant.experiments);
         let mut w = csv::WriterBuilder::new().from_writer(Vec::new());
         w.write_record([
             "ProteinName", "PeptideSequence", "Charge", "PSM", "Mixture", "TechRepMixture", "Run", "Fraction", "Channel",
@@ -1088,7 +1093,7 @@ impl Runner {
                 let label = design.label_names.get(subplex.label as usize).filter(|_| design.hyperplexed());
                 for &c in &subplex.channels {
                     let a = &design.annotation[p.plex][c];
-                    let reference = s.reference == Reference::Sample && subplex.reference == Some(c);
+                    let reference = (s.reference == Reference::Sample && subplex.reference == Some(c)) || a.role == ChannelRole::Bridge;
                     let (condition, replicate) = condition_and_replicate(a, &plex.name);
                     let (condition, replicate) = if reference { ("Norm".to_string(), "Norm".to_string()) } else { (condition, replicate) };
                     let v = p.intensities[c];
@@ -1098,7 +1103,7 @@ impl Runner {
                         &m.feature.charge.to_string(),
                         &format!("{modified}_{}_{}_{}", m.feature.charge, run, m.feature.spec_id.rsplit('=').next().unwrap_or(&m.feature.spec_id)),
                         plex.name.as_str(),
-                        "1",
+                        &tech[p.run].to_string(),
                         run.as_str(),
                         &fraction[p.run].to_string(),
                         &label.map_or(a.channel.clone(), |l| format!("{}_{l}", a.channel)),
@@ -1184,6 +1189,7 @@ impl Runner {
         let mut columns: HashMap<String, Vec<String>> = HashMap::new();
         for &i in &csms {
             let m = &matches[i];
+            let Some(plex) = design.run_plex[m.file_id] else { continue };
             let alpha = &db[m.alpha];
             let q = quant_by.get(&(m.file_id, m.spec_id.as_str())).copied();
             let (la, sa) = labelled(alpha, db, &tags);
@@ -1246,7 +1252,7 @@ impl Runner {
                 h.finish()
             };
             psms.push(QuantPsm {
-                plex: design.run_plex[m.file_id],
+                plex,
                 run: m.file_id,
                 ion,
                 probability: 1.0 - m.spectrum_q.max(m.crosslink_q),
@@ -1403,7 +1409,8 @@ impl Runner {
         filenames: &[String],
     ) -> anyhow::Result<Url> {
         let s = &self.parameters.quant.tmt_settings;
-        let fraction = fractions(design, filenames.len());
+        let fraction = fractions(design, filenames, &self.parameters.quant.experiments);
+        let tech = tech_reps(filenames, &self.parameters.quant.experiments);
         let mut w = csv::WriterBuilder::new().from_writer(Vec::new());
         w.write_record([
             "ProteinName", "PeptideSequence", "Charge", "PSM", "Mixture", "TechRepMixture", "Run", "Fraction", "Channel",
@@ -1418,7 +1425,7 @@ impl Runner {
                 let label = design.label_names.get(subplex.label as usize).filter(|_| design.hyperplexed());
                 for &c in &subplex.channels {
                     let a = &design.annotation[p.plex][c];
-                    let reference = s.reference == Reference::Sample && subplex.reference == Some(c);
+                    let reference = (s.reference == Reference::Sample && subplex.reference == Some(c)) || a.role == ChannelRole::Bridge;
                     let (condition, replicate) = condition_and_replicate(a, &plex.name);
                     let (condition, replicate) = if reference { ("Norm".to_string(), "Norm".to_string()) } else { (condition, replicate) };
                     let v = p.intensities[c];
@@ -1428,7 +1435,7 @@ impl Runner {
                         &r.charge.to_string(),
                         &format!("{}_{}_{}_{}", r.keys[0], r.charge, r.file, r.scan.rsplit('=').next().unwrap_or(&r.scan)),
                         plex.name.as_str(),
-                        "1",
+                        &tech[p.run].to_string(),
                         r.file.as_str(),
                         &fraction[p.run].to_string(),
                         &label.map_or(a.channel.clone(), |l| format!("{}_{l}", a.channel)),
@@ -1445,19 +1452,26 @@ impl Runner {
     }
 }
 
-/// Each run's fraction number within its plex (1, 2, ... in file order)
-fn fractions(design: &TmtDesign, n_files: usize) -> Vec<usize> {
-    let mut fraction = vec![0usize; n_files];
+/// Each run's fraction within its plex: as the design gives it, else 1, 2,
+/// ... in file order
+fn fractions(design: &TmtDesign, filenames: &[String], experiments: &[RunDesign]) -> Vec<usize> {
+    let mut fraction = vec![0usize; filenames.len()];
     for k in 0..design.plexes.len() {
         let mut n = 0;
-        for (run, &p) in design.run_plex.iter().enumerate() {
-            if p == k {
+        for (run, p) in design.run_plex.iter().enumerate() {
+            if *p == Some(k) {
                 n += 1;
-                fraction[run] = n;
+                fraction[run] = find_run(experiments, &filenames[run]).and_then(|d| d.fraction).map_or(n, |f| f as usize);
             }
         }
     }
     fraction
+}
+
+/// Each run's technical replicate (MSstatsTMT's TechRepMixture; 1 unless
+/// the design gives one)
+fn tech_reps(filenames: &[String], experiments: &[RunDesign]) -> Vec<u32> {
+    filenames.iter().map(|f| find_run(experiments, f).and_then(|d| d.tech_rep).unwrap_or(1)).collect()
 }
 
 /// What the linear PSMs carry besides [`QuantPsm`]
@@ -1498,7 +1512,7 @@ fn sage_core_group_members(group: &str, protein: &str) -> String {
 /// as annotated, else from its sample name (`HEK_3`: condition HEK,
 /// replicate 3); the default name `<plex>_<channel>` is a condition of its
 /// own, replicate 1
-fn condition_and_replicate(a: &ChannelAnnotation, plex: &str) -> (String, String) {
+pub(super) fn condition_and_replicate(a: &ChannelAnnotation, plex: &str) -> (String, String) {
     let default = a.sample == format!("{plex}_{}", a.channel);
     let (c, r) = match a.sample.rsplit_once('_') {
         Some((c, r)) if !default && !c.is_empty() && !r.is_empty() && r.chars().all(|x| x.is_ascii_digit()) => (c.to_string(), r.to_string()),

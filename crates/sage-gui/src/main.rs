@@ -4,6 +4,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod clock;
+mod design;
+mod design_ui;
 mod display;
 #[cfg(test)]
 mod guide;
@@ -202,6 +204,8 @@ enum Tab {
     Crosslink,
     /// Label-free, SILAC / dimethyl and TMT quantification
     Quant,
+    /// The experiment design: conditions, replicates, plexes' channels
+    Design,
     /// Shown once a search has been started
     Progress,
     /// Annotated spectra of the results
@@ -209,7 +213,7 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [(Tab, &'static str); 9] = [
+    const ALL: [(Tab, &'static str); 10] = [
         (Tab::Files, "Files"),
         (Tab::Database, "Database & enzyme"),
         (Tab::Modifications, "Modifications"),
@@ -217,6 +221,7 @@ impl Tab {
         (Tab::Scoring, "Scoring & output"),
         (Tab::Crosslink, "Crosslinking"),
         (Tab::Quant, "Quantification"),
+        (Tab::Design, "Design"),
         (Tab::Progress, "Progress"),
         (Tab::Viewer, "Annotated spectra"),
     ];
@@ -243,6 +248,8 @@ struct SageGui {
     /// Crosslinkers and modifications saved under a name, kept on this computer
     library: library::Library,
     library_ed: library::Editor,
+    /// The Design tab's selection, filters, undo history and planner
+    design_ui: design_ui::DesignUi,
     /// Steps, metrics and errors of the current or last search
     tracker: Option<progress::Tracker>,
     /// The mobiligrams of the last search, being written in the background
@@ -410,6 +417,7 @@ impl SageGui {
             unimod: Default::default(),
             library: library::Library::load(),
             library_ed: Default::default(),
+            design_ui: Default::default(),
             tracker: None,
             figures: None,
             usage: usage::Monitor::start(system::gpus()),
@@ -1346,7 +1354,12 @@ impl SageGui {
                     Tab::Spectra => spectra_tab(ui, &mut self.s),
                     Tab::Scoring => scoring_tab(ui, &mut self.s),
                     Tab::Crosslink => crosslink_tab(ui, &mut self.s, &mut self.library, &mut self.library_ed),
-                    Tab::Quant => quant_tab(ui, &mut self.s),
+                    Tab::Quant => {
+                        if quant_tab(ui, &mut self.s) {
+                            self.tab = Tab::Design;
+                        }
+                    }
+                    Tab::Design => design_ui::design_tab(ui, &mut self.s, &mut self.design_ui),
                     Tab::Progress => self.progress_tab(ui),
                     Tab::Viewer => {
                         // the folder shown, else the output folder
@@ -3429,7 +3442,9 @@ fn scoring_tab(ui: &mut Ui, s: &mut Settings) {
 
 /// The Quantification tab: label-free, SILAC / dimethyl and TMT
 /// quantification, and how MS1 peaks are traced for them
-fn quant_tab(ui: &mut Ui, s: &mut Settings) {
+/// The Quantification tab; true when the Design tab should open
+fn quant_tab(ui: &mut Ui, s: &mut Settings) -> bool {
+    let mut open_design = false;
     heading(ui, "MS1 quantification");
     if s.crosslink.enabled {
         note(ui, "Crosslink search: label-free intensities are written per crosslinked peptide pair to \
@@ -3480,14 +3495,12 @@ fn quant_tab(ui: &mut Ui, s: &mut Settings) {
                 |ui| {
                     let a = ui.button("LFQ-MBR (FragPipe)");
                     if a.clicked() {
-                        let design = std::mem::take(&mut s.ms1.experiments);
-                        s.ms1 = settings::Ms1Quant { experiments: design, ..settings::Ms1Quant::lfq_mbr() };
+                        s.ms1 = settings::Ms1Quant::lfq_mbr();
                         s.lfq_ppm = 10.0;
                     }
                     let b = ui.button("Defaults");
                     if b.clicked() {
-                        let design = std::mem::take(&mut s.ms1.experiments);
-                        s.ms1 = settings::Ms1Quant { experiments: design, ..Default::default() };
+                        s.ms1 = Default::default();
                         let d = Settings::default();
                         s.lfq_ppm = d.lfq_ppm;
                         s.lfq_q = d.lfq_q;
@@ -3519,7 +3532,8 @@ fn quant_tab(ui: &mut Ui, s: &mut Settings) {
         features_sections(ui, s);
     }
     if features || s.labels.enabled {
-        design_section(ui, s);
+        heading(ui, "Experiment design");
+        open_design |= design_ui::summary_row(ui, s);
     }
 
     heading(ui, "MS1 peak tracing");
@@ -3586,7 +3600,8 @@ fn quant_tab(ui: &mut Ui, s: &mut Settings) {
         }
     });
 
-    isobaric_ui::isobaric_sections(ui, s);
+    open_design |= isobaric_ui::isobaric_sections(ui, s);
+    open_design
 }
 
 /// The Quantification tab's label-free sections with each run's own peaks
@@ -3745,58 +3760,6 @@ fn features_sections(ui: &mut Ui, s: &mut Settings) {
         }
     });
 
-}
-
-/// The experiment design: each run's experiment and replicate (the samples
-/// of label-free quantification and of labeling)
-fn design_section(ui: &mut Ui, s: &mut Settings) {
-    heading(ui, "Experiment design");
-    let files: Vec<String> = s
-        .spectra
-        .iter()
-        .map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string())
-        .collect();
-    let design = &mut s.ms1.experiments;
-    grid(ui, "quant_design", |ui| {
-        row(ui, "Samples", "Each run's experiment (condition) and replicate. Runs with the same experiment and \
-            replicate are fractions of one sample, summed; a run left empty is a sample of its own, named by its \
-            file. The peptide and protein tables have one column per sample; experiment_annotation.tsv lists them \
-            for FragPipe-Analyst. Labeling: FragPipe's label tables are written per sample (several samples: a folder \
-            each), and the crosslinks' residue-pair and protein-pair tables have columns per sample.",
-            |ui| {
-                ui.vertical(|ui| {
-                    if files.is_empty() {
-                        ui.label("Add spectrum files on the Files tab.");
-                    }
-                    egui::Grid::new("design_rows").striped(true).show(ui, |ui| {
-                        if !files.is_empty() {
-                            ui.label(theme::bold("Run"));
-                            ui.label(theme::bold("Experiment"));
-                            ui.label(theme::bold("Replicate"));
-                            ui.end_row();
-                        }
-                        for name in &files {
-                            let at = design.iter().position(|(f, _, _)| f == name);
-                            let (mut experiment, mut replicate) =
-                                at.map_or((String::new(), 0u32), |i| (design[i].1.clone(), design[i].2.unwrap_or(0)));
-                            ui.label(name);
-                            let stem = name.rsplit_once('.').map_or(name.as_str(), |(a, _)| a);
-                            let e = ui.add(egui::TextEdit::singleline(&mut experiment).hint_text(stem).desired_width(160.0));
-                            let r = ui.add(egui::DragValue::new(&mut replicate).range(0..=9999)).on_hover_text("0: none");
-                            if e.changed() || r.changed() {
-                                let entry = (name.clone(), experiment.clone(), (replicate > 0).then_some(replicate));
-                                match at {
-                                    Some(i) => design[i] = entry,
-                                    None => design.push(entry),
-                                }
-                            }
-                            ui.end_row();
-                        }
-                    });
-                })
-                .response
-            });
-    });
 }
 
 /// The Quantification tab's labeling section: IonQuant's labeling settings,
@@ -4724,7 +4687,9 @@ mod screenshots {
             ("database", database_tab),
             ("scoring", scoring_tab),
             ("crosslinking", |ui, s| crosslink_tab(ui, s, &mut library::Library::default(), &mut Default::default())),
-            ("quantification", quant_tab),
+            ("quantification", |ui, s| {
+                quant_tab(ui, s);
+            }),
         ];
         for (name, tab) in tabs {
             let mut settings = s.clone();

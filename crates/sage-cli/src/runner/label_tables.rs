@@ -164,7 +164,7 @@ pub(super) fn tables(ctx: &Context, sample: usize) -> anyhow::Result<Tables> {
     let mut ions: Vec<Ion> = Vec::new();
     for q in ctx.quants {
         let own: Vec<usize> =
-            q.identifications.iter().copied().filter(|&i| ctx.design.run_sample.get(ctx.psms[i].file_id) == Some(&sample)).collect();
+            q.identifications.iter().copied().filter(|&i| ctx.design.run_sample.get(ctx.psms[i].file_id) == Some(&Some(sample))).collect();
         let (Some(&best), Some(sequence)) = (own.first(), sequence_of(&ctx.psms[q.identifications[0]])) else { continue };
         let light = &ctx.psms[best].light;
         let mut intensity = vec![0.0f64; n_ch];

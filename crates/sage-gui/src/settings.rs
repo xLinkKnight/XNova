@@ -1118,9 +1118,9 @@ impl Integration {
 
 /// Label-free quantification with each run's own peaks (sage.exe's
 /// `peak_detection: "features"`): peak detection, match-between-runs,
-/// normalization, proteins, tables, and the experiment design
-/// (`quant.lfq_settings`, `quant.experiments`). Defaults are sage.exe's;
-/// only settings that differ are written.
+/// normalization, proteins and tables (`quant.lfq_settings`; the
+/// experiment design is the Design tab's, [`crate::design::Design`]).
+/// Defaults are sage.exe's; only settings that differ are written.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ms1Quant {
     pub detection: sage_core::ms1quant::PeakDetection,
@@ -1162,8 +1162,6 @@ pub struct Ms1Quant {
     /// Labeling: the trace correlation a weaker channel needs with a run's
     /// most intense one (-1: no check)
     pub min_channel_correlation: f64,
-    /// (file name, experiment, replicate) of the runs given one
-    pub experiments: Vec<(String, String, Option<u32>)>,
 }
 
 impl Default for Ms1Quant {
@@ -1202,7 +1200,6 @@ impl Default for Ms1Quant {
             timstof_ppm: d.timstof_ppm_tolerance as f64,
             requantify: d.requantify,
             min_channel_correlation: d.min_channel_correlation as f64,
-            experiments: Vec::new(),
         }
     }
 }
@@ -1220,8 +1217,8 @@ impl Ms1Quant {
     }
 
     /// Write the settings that differ from sage.exe's defaults into
-    /// `lfq_settings`, and the experiment design into `quant`
-    fn write(&self, lfq: &mut Map<String, Value>, quant: &mut Map<String, Value>) {
+    /// `lfq_settings`
+    fn write(&self, lfq: &mut Map<String, Value>) {
         let d = Self::default();
         let mut put = |key: &str, value: Value, default: Value| {
             if value != default {
@@ -1280,42 +1277,16 @@ impl Ms1Quant {
         if !proteins.is_empty() {
             lfq.insert("proteins".into(), Value::Object(proteins));
         }
-        let design: Vec<Value> = self
-            .experiments
-            .iter()
-            .filter(|(_, experiment, _)| !experiment.trim().is_empty())
-            .map(|(file, experiment, replicate)| match replicate {
-                Some(r) => json!({"file": file, "experiment": experiment.trim(), "replicate": r}),
-                None => json!({"file": file, "experiment": experiment.trim()}),
-            })
-            .collect();
-        if !design.is_empty() {
-            quant.insert("experiments".into(), Value::Array(design));
-        }
     }
 
     /// Read them back (missing: sage.exe's defaults)
-    fn read(lfq: Option<&Map<String, Value>>, quant: Option<&Map<String, Value>>) -> Self {
+    fn read(lfq: Option<&Map<String, Value>>) -> Self {
         let d = Self::default();
         let lv = |k: &str| lfq.and_then(|l| l.get(k));
         let mbr = lv("mbr").and_then(Value::as_object);
         let mv = |k: &str| mbr.and_then(|m| m.get(k));
         let proteins = lv("proteins").and_then(Value::as_object);
         let pv = |k: &str| proteins.and_then(|m| m.get(k));
-        let experiments = quant
-            .and_then(|q| q.get("experiments"))
-            .and_then(Value::as_array)
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(|r| {
-                        let file = r.get("file")?.as_str()?.to_string();
-                        let experiment = r.get("experiment")?.as_str()?.to_string();
-                        let replicate = r.get("replicate").and_then(Value::as_u64).map(|x| x as u32);
-                        Some((file, experiment, replicate))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         Self {
             detection: lv("peak_detection").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(d.detection),
             rt_tolerance: f64_or(lv("rt_tolerance"), d.rt_tolerance),
@@ -1349,7 +1320,6 @@ impl Ms1Quant {
             timstof_ppm: f64_or(lv("timstof_ppm_tolerance"), d.timstof_ppm),
             requantify: bool_or(lv("requantify"), d.requantify),
             min_channel_correlation: f64_or(lv("min_channel_correlation"), d.min_channel_correlation).clamp(-1.0, 1.0),
-            experiments,
         }
     }
 }
@@ -1687,6 +1657,9 @@ pub struct Settings {
     pub lfq_mobility_pct: f64,
     /// Each run's own peaks, match-between-runs, proteins (`peak_detection: "features"`)
     pub ms1: Ms1Quant,
+    /// The experiment design (Design tab): each run's type, condition,
+    /// replicates, fraction, batch and plex (`quant.experiments`)
+    pub design: crate::design::Design,
     pub tmt: Tmt,
     /// Where the reporter ions are read: MS2, MS3 or ZOOM-HR
     pub tmt_level: sage_core::tmt::QuantLevel,
@@ -1799,6 +1772,7 @@ impl Default for Settings {
             lfq_integration: Integration::Sum,
             lfq_mobility_pct: 1.0,
             ms1: Ms1Quant::default(),
+            design: Default::default(),
             tmt: Tmt::None,
             tmt_level: sage_core::tmt::QuantLevel::Ms3,
             tmt_sn: false,
@@ -2227,7 +2201,13 @@ impl Settings {
         if (self.lfq_mobility_pct - 1.0).abs() > 1e-9 {
             lfq.insert("mobility_pct_tolerance".into(), json!(self.lfq_mobility_pct));
         }
-        self.ms1.write(&mut lfq, &mut quant);
+        self.ms1.write(&mut lfq);
+        // the experiment design: the Files tab's runs, then any other run it names
+        let files: Vec<String> = self.spectra.iter().map(|p| crate::design::file_name(p).to_string()).collect();
+        let design = self.design.to_json(&files, self.tmt != Tmt::None);
+        if !design.is_empty() {
+            quant.insert("experiments".into(), Value::Array(design));
+        }
         // each run's own peaks: the modifications' isotope envelopes from Unimod
         if self.lfq && self.ms1.detection == sage_core::ms1quant::PeakDetection::Features {
             let formulas = unimod_formulas(&self.mods);
@@ -2517,7 +2497,11 @@ impl Settings {
                 .and_then(Integration::from_key)
                 .unwrap_or(d.lfq_integration),
             lfq_mobility_pct: f64_or(lv("mobility_pct_tolerance"), d.lfq_mobility_pct),
-            ms1: Ms1Quant::read(lfq_settings, quant),
+            ms1: Ms1Quant::read(lfq_settings),
+            design: crate::design::Design::from_json(
+                quant.and_then(|q| q.get("experiments")).and_then(Value::as_array).map_or(&[][..], |v| v.as_slice()),
+                tmt != Tmt::None,
+            ),
             tmt,
             tmt_level: match (
                 tmt_settings.and_then(|t| t.get("quant_level")).and_then(|v| serde_json::from_value::<sage_core::tmt::QuantLevel>(v.clone()).ok()),
@@ -3147,7 +3131,8 @@ mod test {
         s.ms1.formula = " C(2)H(2)O;HO(3)P ".into();
         s.ms1.site_reports = false;
         s.ms1.min_site_probability = 0.9;
-        s.ms1.experiments = vec![("a.raw".into(), "A".into(), Some(1)), ("b.raw".into(), String::new(), None)];
+        s.spectra = vec!["C:/d/a.raw".into(), "C:/d/b.raw".into()];
+        s.design.set_condition(&["a.raw".to_string()], "A");
         let v = s.to_json(&[]);
         let lfq = &v["quant"]["lfq_settings"];
         assert_eq!(lfq["formula"], json!("C(2)H(2)O;HO(3)P"));
@@ -3169,7 +3154,7 @@ mod test {
         assert_eq!(design[0].replicate, Some(1));
         // read back: the same settings, written the same way
         let back = Settings::from_json(&v).unwrap();
-        assert_eq!(back.ms1.experiments, vec![("a.raw".to_string(), "A".to_string(), Some(1))]);
+        assert_eq!(back.design, s.design);
         assert_eq!(back.to_json(&[]), v);
     }
 

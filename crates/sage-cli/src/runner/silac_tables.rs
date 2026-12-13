@@ -39,7 +39,7 @@ use sage_cloudpath::Url;
 use sage_core::crosslink::{CrosslinkMatch, CrosslinkSettings, LinkKind, PairClass};
 use sage_core::database::{IndexedDatabase, PeptideIx};
 use sage_core::mass::{composition, Composition};
-use sage_core::ms1quant::proteins::{design, protein_sets, Design, ProteinSets};
+use sage_core::ms1quant::proteins::{crosslink_design, design, protein_sets, Design, ProteinSets};
 use sage_core::ms1quant::Uniqueness;
 use sage_core::peptide::Peptide;
 use sage_core::scoring::Feature;
@@ -512,8 +512,9 @@ fn pair_tables(
         let (pair, kind, best_q) = &pairs[q.identifications[0]];
         let mut by_sample = vec![vec![0.0f64; n_ch]; n_samples];
         for (run, areas) in q.areas.iter().enumerate() {
+            let Some(sample) = design.run_sample.get(run).copied().flatten() else { continue };
             for (c, &a) in areas.iter().enumerate() {
-                by_sample[design.run_sample[run]][c] += a;
+                by_sample[sample][c] += a;
             }
         }
         let protein_key = (pair.proteins_a.clone(), pair.proteins_b.clone());
@@ -791,7 +792,8 @@ impl Runner {
                 (pair, kind, matches[i].crosslink_q)
             })
             .collect();
-        let design = design(filenames, &self.parameters.quant.experiments);
+        // the crosslinked runs' samples (linear controls have no crosslinks)
+        let design = crosslink_design(filenames, &self.parameters.quant.experiments);
         let (residues, proteins, n_residues, n_proteins) = pair_tables(&quants, &pairs, &names, &design)?;
         let residue_name = format!("crosslinks_{stem}_residue_pairs.tsv");
         let residue_path = self.make_path(&residue_name);
