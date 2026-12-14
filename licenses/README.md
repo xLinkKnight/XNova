@@ -6,6 +6,8 @@ Libraries compiled into `sage.exe` and `sage-gui.exe` whose licenses ask for the
 
 * `timsrust/`: [timsrust](https://github.com/MannLabs/timsrust) 0.6.7 (Apache-2.0, Mann lab), the Bruker timsTOF reader. Its `timsrust-tdf` crate is built from `vendor/timsrust-tdf` with one change for XNova: TDF compression type 1 is decoded as a run-length code of empty TOF bins (`src/frame_reader/compression1.rs`; `vendor/timsrust-tdf/XNOVA.md` says what changed and why). `LICENSE` is the text of the Apache License 2.0, which the crate names but does not include.
 
+* `parquet/`: [parquet](https://crates.io/crates/parquet) 57.3.1 (Apache-2.0, The Apache Software Foundation; part of [Apache Arrow's Rust libraries](https://github.com/apache/arrow-rs)), which writes the results explorer's Parquet tables (`explorer/`). `LICENSE` and `NOTICE` are copied unchanged from the crate (`LICENSE.txt`, `NOTICE.txt`).
+
 * `mimalloc/`: [mimalloc](https://github.com/microsoft/mimalloc) 3.3.2 (MIT, Microsoft Corporation and Daan Leijen), the memory allocator of `sage.exe` (`--allocator`), built from the [libmimalloc-sys](https://crates.io/crates/libmimalloc-sys) 0.1.49 crate (MIT, Octavian Oncescu), which bundles it. `LICENSE` (mimalloc's) and `LICENSE-libmimalloc-sys` are copied unchanged.
 
 * `sage-plus/`: [Sage Plus](https://github.com/pgarrett-scripps/sage-plus) (MIT, the same license and copyright as Sage), from which XNova adapts its quality control, timsTOF calibration, nonlinear retention-time alignment, picked FDR, long-form LFQ table, named modifications, mass-offset modifications, site localization, site libraries and streamed prefilter. `LICENSE` is copied unchanged.
