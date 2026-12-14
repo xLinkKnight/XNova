@@ -1296,99 +1296,109 @@ impl SageGui {
             // space above the buttons as egui leaves below a row (its item
             // spacing), so that they sit in the middle of the bar
             ui.add_space(theme::RIBBON + ui.spacing().item_spacing.y);
+            // the usage meters (Progress tab) and the search's status take their
+            // room at the right first; the buttons and messages fill what is left
+            // and wrap to a second row on a narrow window, rather than run under
+            // the meters (all in one horizontal row, which takes one line's height
+            // and grows if they wrap)
             ui.horizontal(|ui| {
-                let running = self.running();
-                let run = ui
-                    .add_enabled(!running, theme::tone_button(ui, "▶ Run search", theme::Tone::Accent))
-                    .on_hover_text(
-                        "Check the settings, write sage_search.json into the output folder and run \
-                         sage.exe (converting Thermo .raw files to mzML first if set under Files > Programs).",
-                    );
-                if run.clicked() {
-                    self.start_run(ctx);
-                }
-                if ui.add_enabled(running, theme::tone_button(ui, "■ Cancel", theme::Tone::Tan)).clicked() {
-                    if let Some(job) = &self.job {
-                        job.cancel();
-                    }
-                }
-                let out = self.s.output_directory.clone();
-                if ui
-                    .add_enabled(Path::new(&out).is_dir(), egui::Button::new("Open results folder"))
-                    .on_hover_text("Open the output folder in Explorer.")
-                    .clicked()
-                {
-                    let _ = std::process::Command::new("explorer").arg(&out).spawn();
-                }
-                if ui
-                    .add_enabled(
-                        !running && Path::new(&out).join("results.json").is_file(),
-                        egui::Button::new("View spectra"),
-                    )
-                    .on_hover_text(VIEW_TIP)
-                    .clicked()
-                {
-                    self.view_spectra(Path::new(&out));
-                }
-                if ui
-                    .add_enabled(
-                        !running && self.xiview_loading.is_none() && Path::new(&out).join("crosslinks.sage.tsv").is_file(),
-                        egui::Button::new("Open in xiVIEW"),
-                    )
-                    .on_hover_text(XIVIEW_TIP)
-                    .clicked()
-                {
-                    self.open_xiview(Path::new(&out));
-                }
-                if self.xiview_loading.is_some() {
-                    ui.spinner();
-                }
-                if ui
-                    .add_enabled(
-                        !running && self.rawview_loading.is_none() && Path::new(&out).join("results.json").is_file(),
-                        egui::Button::new("Open in raw data viewer"),
-                    )
-                    .on_hover_text(RAWVIEW_RESULTS_TIP)
-                    .clicked()
-                {
-                    self.open_rawview(Some(Path::new(&out)), None);
-                }
-                if ui
-                    .add_enabled(
-                        !running && self.explorer_loading.is_none() && Path::new(&out).join("results.json").is_file(),
-                        egui::Button::new("Open results explorer"),
-                    )
-                    .on_hover_text(EXPLORER_TIP)
-                    .clicked()
-                {
-                    self.open_explorer(Path::new(&out));
-                }
-                if self.tab != Tab::Viewer {
-                    self.xiview_status(ui);
-                    self.rawview_status(ui);
-                    self.explorer_status(ui);
-                }
-                if let Some(job) = &self.job {
-                    use theme::StepMark;
-                    let (mark, text, color) = match job.status() {
-                        Status::Running(step) => (StepMark::Running, format!("Running: {step}"), theme::accent_text(ui)),
-                        Status::Finished => (StepMark::Done, "Finished".to_string(), theme::status_of(ui).ok),
-                        Status::Failed(_) => (
-                            StepMark::Failed,
-                            "Failed: see the Progress tab for what went wrong".to_string(),
-                            theme::status_of(ui).bad,
-                        ),
-                        Status::Cancelled => (StepMark::Cancelled, "Cancelled".to_string(), Color32::GRAY),
-                    };
-                    theme::step_mark(ui, mark);
-                    ui.label(RichText::new(text).color(color));
-                }
-                if self.tab == Tab::Progress {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.tab == Tab::Progress {
                         ui.add_space(12.0);
                         self.usage_meters(ui);
+                        ui.add_space(12.0);
+                    }
+                    // the search's status, kept whole beside them (right to left: the
+                    // label, then its mark)
+                    if let Some(job) = &self.job {
+                        use theme::StepMark;
+                        let (mark, text, color) = match job.status() {
+                            Status::Running(step) => (StepMark::Running, format!("Running: {step}"), theme::accent_text(ui)),
+                            Status::Finished => (StepMark::Done, "Finished".to_string(), theme::status_of(ui).ok),
+                            Status::Failed(_) => (
+                                StepMark::Failed,
+                                "Failed: see the Progress tab for what went wrong".to_string(),
+                                theme::status_of(ui).bad,
+                            ),
+                            Status::Cancelled => (StepMark::Cancelled, "Cancelled".to_string(), Color32::GRAY),
+                        };
+                        ui.label(RichText::new(text).color(color));
+                        theme::step_mark(ui, mark);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
+                        let running = self.running();
+                        let run = ui
+                            .add_enabled(!running, theme::tone_button(ui, "▶ Run search", theme::Tone::Accent))
+                            .on_hover_text(
+                                "Check the settings, write sage_search.json into the output folder and run \
+                                 sage.exe (converting Thermo .raw files to mzML first if set under Files > Programs).",
+                            );
+                        if run.clicked() {
+                            self.start_run(ctx);
+                        }
+                        if ui.add_enabled(running, theme::tone_button(ui, "■ Cancel", theme::Tone::Tan)).clicked() {
+                            if let Some(job) = &self.job {
+                                job.cancel();
+                            }
+                        }
+                        let out = self.s.output_directory.clone();
+                        if ui
+                            .add_enabled(Path::new(&out).is_dir(), egui::Button::new("Open results folder"))
+                            .on_hover_text("Open the output folder in Explorer.")
+                            .clicked()
+                        {
+                            let _ = std::process::Command::new("explorer").arg(&out).spawn();
+                        }
+                        if ui
+                            .add_enabled(
+                                !running && Path::new(&out).join("results.json").is_file(),
+                                egui::Button::new("View spectra"),
+                            )
+                            .on_hover_text(VIEW_TIP)
+                            .clicked()
+                        {
+                            self.view_spectra(Path::new(&out));
+                        }
+                        if ui
+                            .add_enabled(
+                                !running && self.xiview_loading.is_none() && Path::new(&out).join("crosslinks.sage.tsv").is_file(),
+                                egui::Button::new("Open in xiVIEW"),
+                            )
+                            .on_hover_text(XIVIEW_TIP)
+                            .clicked()
+                        {
+                            self.open_xiview(Path::new(&out));
+                        }
+                        if self.xiview_loading.is_some() {
+                            ui.spinner();
+                        }
+                        if ui
+                            .add_enabled(
+                                !running && self.rawview_loading.is_none() && Path::new(&out).join("results.json").is_file(),
+                                egui::Button::new("Open in raw data viewer"),
+                            )
+                            .on_hover_text(RAWVIEW_RESULTS_TIP)
+                            .clicked()
+                        {
+                            self.open_rawview(Some(Path::new(&out)), None);
+                        }
+                        if ui
+                            .add_enabled(
+                                !running && self.explorer_loading.is_none() && Path::new(&out).join("results.json").is_file(),
+                                egui::Button::new("Open results explorer"),
+                            )
+                            .on_hover_text(EXPLORER_TIP)
+                            .clicked()
+                        {
+                            self.open_explorer(Path::new(&out));
+                        }
+                        if self.tab != Tab::Viewer {
+                            self.xiview_status(ui);
+                            self.rawview_status(ui);
+                            self.explorer_status(ui);
+                        }
                     });
-                }
+                });
             });
             // egui keeps its item spacing below the row only when something
             // follows it: as much space below the buttons as above
@@ -5316,8 +5326,10 @@ mod screenshots {
         let skipped = json["crosslink"]["skip_linear_spectra"].as_bool() == Some(true);
         let saved_in = results.clone();
         let mut app: Option<SageGui> = None;
+        // SAGE_GUI_WIDTH: another window width (logical points), to check the bars on a narrow window
+        let width: f32 = std::env::var("SAGE_GUI_WIDTH").ok().and_then(|w| w.parse().ok()).unwrap_or(1400.0);
         let mut harness = Harness::builder()
-            .with_size(egui::vec2(1400.0, 1000.0))
+            .with_size(egui::vec2(width, 1000.0))
             .with_pixels_per_point(1.25)
             .build_state(
                 move |ctx, finished: &mut bool| {
