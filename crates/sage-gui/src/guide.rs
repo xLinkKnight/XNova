@@ -134,8 +134,9 @@ fn fill_between(page: &Path, start: &str, end: &str, content: &str) {
 
 /// The guide's pages in order, with their titles in the navigation line at
 /// the top of each page
-const PAGES: [(&str, &str); 15] = [
+const PAGES: [(&str, &str); 16] = [
     ("README.md", "Guide"),
+    ("walkthrough.md", "Walkthrough"),
     ("files.md", "Files"),
     ("database.md", "Database & enzyme"),
     ("modifications.md", "Modifications"),
@@ -208,8 +209,9 @@ fn every_guide_page_has_its_navigation() {
         let end = format!("<!-- pager -->\n{}\n<!-- /pager -->", pager(file));
         assert!(text.trim_end().ends_with(&end), "docs/{file} does not end with its previous / next links");
     }
-    assert_eq!(pager("README.md"), "[Files](files.md) →");
-    assert_eq!(pager("files.md"), "← [Guide](README.md) · [Database & enzyme](database.md) →");
+    assert_eq!(pager("README.md"), "[Walkthrough](walkthrough.md) →");
+    assert_eq!(pager("walkthrough.md"), "← [Guide](README.md) · [Files](files.md) →");
+    assert_eq!(pager("files.md"), "← [Walkthrough](walkthrough.md) · [Guide](README.md) · [Database & enzyme](database.md) →");
     assert_eq!(pager("database.md"), "← [Files](files.md) · [Guide](README.md) · [Modifications](modifications.md) →");
     assert_eq!(pager("benchmark.md"), "← [What XNova does](features.md) · [Guide](README.md)");
     // and every page in docs/ is in the list

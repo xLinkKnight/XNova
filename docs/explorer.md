@@ -1,5 +1,5 @@
 <!-- nav -->
-[Guide](README.md) · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Design](design.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · **Results explorer** · [What XNova does](features.md) · [Benchmarks](benchmark.md)
+[Guide](README.md) · [Walkthrough](walkthrough.md) · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Design](design.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · **Results explorer** · [What XNova does](features.md) · [Benchmarks](benchmark.md)
 <!-- /nav -->
 
 # Results explorer
@@ -7,6 +7,12 @@
 `explorer.html` in the results folder: one page that holds the search's results and opens in any recent web browser (Chrome or Edge 80, Firefox 113, Safari 16.4 or later), offline and without XNova. Every search writes it; it takes a second or a few. Send the file to someone and they see what you see: it holds the results' tables, not the spectra.
 
 Beside it, the `explorer` folder holds the same tables as [Parquet files](#the-tables-as-parquet-delta-lake), for Python, R, DuckDB or Spark. A very large experiment's page reads its quantities from there instead of holding them (see [Large experiments](#large-experiments)).
+
+<p align="center">
+  <a href="images/explorer-overview.png?raw=true"><img src="images/explorer-overview.png" alt="The results explorer's Overview for the label-free example of the walkthrough: the runs, identifications and quantities, PSMs per run over acquisition time, what needs attention, a volcano plot and the samples' PCA"></a>
+</p>
+
+The [walkthrough](walkthrough.md) uses it step by step on a label-free experiment, from the search to its statistics.
 
 ## Opening it
 

@@ -1,5 +1,5 @@
 <!-- nav -->
-**Guide** · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Design](design.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · [Results explorer](explorer.md) · [What XNova does](features.md) · [Benchmarks](benchmark.md)
+**Guide** · [Walkthrough](walkthrough.md) · [Files](files.md) · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Design](design.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · [Results explorer](explorer.md) · [What XNova does](features.md) · [Benchmarks](benchmark.md)
 <!-- /nav -->
 
 # XNova user guide
@@ -14,6 +14,7 @@ A tour of `sage-gui`, XNova's desktop app, page by page: what each tab is for, a
 
 | Page | What it covers |
 |---|---|
+| [Walkthrough](walkthrough.md) | one label-free experiment from its raw files to its results, step by step: setting up and running the search, opening its results explorer, checking the design and the runs' quality, and the analyses you can do there (comparisons, PCA, distributions, figures) |
 | [Files](files.md) | the FASTA and spectrum files, the results folder, the programs XNova uses, new versions and usage statistics, and the computer's threads, memory and GPU |
 | [Database & enzyme](database.md) | the digestion, peptide lengths and masses, decoys and the database's size |
 | [Modifications](modifications.md) | fixed and variable modifications, Unimod, and modifications saved for later |
@@ -36,7 +37,8 @@ Every page starts with links to all the others, and ends with links to the pages
 1. Download `XNova-vX.Y.Z-windows-x64.zip` from the [latest release](https://github.com/xLinkKnight/XNova/releases/latest).
 2. Unzip it, keep `sage.exe`, `sage-gui.exe` and the `xiview` and `unimod` folders together, and run `sage-gui.exe`. The programs are not signed, so Windows may ask first (**More info**, then **Run anyway**).
 3. The first start asks whether XNova may look for new versions ([Files](files.md#programs)).
-4. Choose a FASTA file and spectrum files on the Files tab, set the search on the other tabs (the defaults suit most searches), and press **▶ Run search**. The [Progress](progress.md) tab follows the search, and the [Annotated spectra](annotated-spectra.md) tab opens its results.
+4. Choose a FASTA file and spectrum files on the Files tab, set the search on the other tabs (the defaults suit most searches), and press **▶ Run search**. The [Progress](progress.md) tab follows the search, the [Annotated spectra](annotated-spectra.md) tab opens its results, and **Open results explorer** opens its [results explorer](explorer.md) in your web browser.
+5. The [walkthrough](walkthrough.md) goes through all of this with a label-free experiment, step by step, and shows what you can analyse in the results explorer.
 
 `sage.exe` runs the same searches from the command line: **Save settings…** writes the configuration, and `sage.exe settings.json` runs it.
 
@@ -57,5 +59,5 @@ The [raw-data viewer](raw-data-viewer.md#timstof-runs-d) page also shows a timsT
 The pictures and the option tables are drawn by `sage-gui`'s own tests from the example (see `crates/sage-gui/src/guide.rs`), so a new version's guide is one run away. The tables are the tooltips of the settings, so the guide says what the app says.
 
 <!-- pager -->
-[Files](files.md) →
+[Walkthrough](walkthrough.md) →
 <!-- /pager -->

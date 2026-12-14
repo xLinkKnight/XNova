@@ -1,5 +1,5 @@
 <!-- nav -->
-[Guide](README.md) · **Files** · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Design](design.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · [Results explorer](explorer.md) · [What XNova does](features.md) · [Benchmarks](benchmark.md)
+[Guide](README.md) · [Walkthrough](walkthrough.md) · **Files** · [Database & enzyme](database.md) · [Modifications](modifications.md) · [Tolerances & spectra](spectra.md) · [Scoring & output](scoring.md) · [Crosslinking](crosslinking.md) · [Quantification](quantification.md) · [Design](design.md) · [Progress](progress.md) · [Annotated spectra](annotated-spectra.md) · [Raw-data viewer](raw-data-viewer.md) · [Results explorer](explorer.md) · [What XNova does](features.md) · [Benchmarks](benchmark.md)
 <!-- /nav -->
 
 # Files
@@ -59,5 +59,5 @@ In the example: `ribosome_171.fasta`, one Thermo `.raw` file read directly, and 
 <!-- /options:files -->
 
 <!-- pager -->
-← [Guide](README.md) · [Database & enzyme](database.md) →
+← [Walkthrough](walkthrough.md) · [Guide](README.md) · [Database & enzyme](database.md) →
 <!-- /pager -->
