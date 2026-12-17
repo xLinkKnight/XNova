@@ -5324,7 +5324,7 @@ dependencies = [
 
 [[package]]
 name = "sage-cli"
-version = "2.8.0"
+version = "2.8.1"
 dependencies = [
  "anyhow",
  "base64 0.13.1",
@@ -5356,7 +5356,7 @@ dependencies = [
 
 [[package]]
 name = "sage-cloudpath"
-version = "2.8.0"
+version = "2.8.1"
 dependencies = [
  "async-compression",
  "base64 0.13.1",
@@ -5384,7 +5384,7 @@ dependencies = [
 
 [[package]]
 name = "sage-core"
-version = "2.8.0"
+version = "2.8.1"
 dependencies = [
  "dashmap",
  "fnv",
@@ -5402,7 +5402,7 @@ dependencies = [
 
 [[package]]
 name = "sage-gui"
-version = "2.8.0"
+version = "2.8.1"
 dependencies = [
  "csv",
  "eframe",

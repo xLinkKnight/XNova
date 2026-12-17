@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v2.8.1] - 2026-12-17
+
+### Fixed
+- sage.exe's log counts the target PSMs at 1% FDR as `results.sage.tsv` holds them ("discovered N target peptide-spectrum matches at 1% FDR"). Up to 2.8.0 it also counted the decoys at q <= 1% (PRIDE PXD014415: 340,833 logged, 337,460 target PSMs in the table and the results explorer). The count was only logged: no result file changes.
+
 ## [v2.8.0] - 2026-12-13
 
 ### Added
