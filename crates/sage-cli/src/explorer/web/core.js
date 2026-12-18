@@ -52,6 +52,13 @@ function fmtDuration(min) {
   if (min < 60 * 48) return `${(min / 60).toFixed(1)} h`;
   return `${(min / 1440).toFixed(1)} days`;
 }
+/* key-value pairs as a table: rows of a key and its value, in as many column
+   pairs as the width allows (values are HTML-escaped) */
+/* settings as a table of name and value, in as many columns as fit; empty values left out,
+   paths free to break after their separators */
+function kvTable(pairs) {
+  return `<div class="kv">${pairs.filter(([, v]) => v != null && v !== "").map(([k, v]) => `<div><span class="k">${esc(k)}</span><span class="v">${esc(v).replace(/([\\/])/g, "$1<wbr>")}</span></div>`).join("")}</div>`;
+}
 /* UniProt-style ids: sp|P12345|NAME_HUMAN -> accession P12345, entry NAME_HUMAN */
 function accession(id) { const p = String(id || "").split("|"); return p.length >= 3 ? p[1] : String(id || ""); }
 function entryName(id) { const p = String(id || "").split("|"); return p.length >= 3 ? p[2] : String(id || ""); }
@@ -154,6 +161,7 @@ function prepare(data) {
   S.motion = saved.motion !== false;
   S.figures = saved.figures || {};
   S.design = applySaved(S.base, saved.design);
+  S.tables = saved.tables && typeof saved.tables === "object" ? saved.tables : {};
   restoreDerived(saved.derived);
   S.comparisons = Array.isArray(saved.comparisons) ? saved.comparisons : [];
   if (saved.dataset && S.datasets.some(d => d.id === saved.dataset)) S.active.dataset = saved.dataset;
@@ -166,7 +174,7 @@ function viewState() {
   const design = { samples: {}, order: S.design.conditions.map(c => c.name), colors: {} };
   for (const s of S.design.samples) design.samples[s.name] = { condition: s.condition, include: s.include, bio_rep: s.bio_rep, batch: s.batch };
   for (const c of S.design.conditions) design.colors[c.name] = c.color;
-  return { v: 1, title: S.title, theme: S.theme, motion: S.motion, figures: S.figures, design, comparisons: S.comparisons, comparison: S.active.comparison, dataset: S.active.dataset, derived: S.derived || [] };
+  return { v: 1, title: S.title, theme: S.theme, motion: S.motion, figures: S.figures, design, comparisons: S.comparisons, comparison: S.active.comparison, dataset: S.active.dataset, derived: S.derived || [], tables: S.tables || {} };
 }
 const save = debounce(() => store.set(S.key, viewState()), 300);
 /* the view as a file, to give someone (with the page) or to keep: design,
@@ -283,22 +291,25 @@ function info(id) {
 function geneOf(id) { const i = info(id); return i.gene || entryName(id); }
 function organismOf(id) { return info(id).organism || ""; }
 
-/* modified peptides: PEPT[+79.9663]IDE -> residues with their modifications */
+/* modified peptides: [+42.0106]-PEPT[+79.9663]IDE -> residues with their
+   modifications (mod), the N-terminus' on the first (nterm), a C-terminus'
+   (PEPTIDE-[x]) on the last (cterm) */
 function parsePeptide(p) {
   const out = []; let i = 0; const s = String(p || "");
-  let nterm = null;
-  if (s.startsWith("[")) { const j = s.indexOf("]"); nterm = s.slice(1, j); i = j + 1; if (s[i] === "-") i++; }
+  let nterm = null, dash = false;
+  const end = (at, close) => { const j = s.indexOf(close, at); return j < 0 ? s.length : j; };
+  if (s.startsWith("[")) { const j = end(0, "]"); nterm = s.slice(1, j); i = j + 1; if (s[i] === "-") i++; }
   while (i < s.length) {
     const c = s[i];
-    if (c === "[" || c === "(") { const close = c === "[" ? "]" : ")"; const j = s.indexOf(close, i); if (out.length) out[out.length - 1].mod = s.slice(i + 1, j); i = j + 1; continue; }
-    if (c === "-") { i++; continue; }
-    out.push({ aa: c, mod: null }); i++;
+    if (c === "[" || c === "(") { const j = end(i, c === "[" ? "]" : ")"); if (out.length) out[out.length - 1][dash ? "cterm" : "mod"] = s.slice(i + 1, j); i = j + 1; continue; }
+    if (c === "-") { dash = out.length > 0; i++; continue; }
+    out.push({ aa: c, mod: null }); dash = false; i++;
   }
   if (nterm && out.length) out[0].nterm = nterm;
   return out;
 }
 function peptideHtml(p) {
-  return `<span class="seq">${parsePeptide(p).map(r => r.mod || r.nterm ? `<span class="mod" title="${esc((r.nterm ? "N-term " + r.nterm + " " : "") + (r.mod || ""))}">${esc(r.aa)}</span>` : esc(r.aa)).join("")}</span>`;
+  return `<span class="seq">${parsePeptide(p).map(r => r.mod || r.nterm || r.cterm ? `<span class="mod" title="${esc([r.nterm ? "N-term " + r.nterm : "", r.mod || "", r.cterm ? "C-term " + r.cterm : ""].filter(Boolean).join(" "))}">${esc(r.aa)}</span>` : esc(r.aa)).join("")}</span>`;
 }
 
 /* ---------- pages and routing ---------- */
@@ -310,6 +321,7 @@ const ICONS = {
   peptides: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h10M4 17h13"/></svg>',
   crosslinks: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h7M13 18h7M8 6c0 6 8 6 8 12"/></svg>',
   compare: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 21h18M5 18l3-6M19 18l-3-6M12 18V4"/><circle cx="7" cy="8" r="1.4"/><circle cx="17" cy="6" r="1.4"/></svg>',
+  gear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
   popout: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
   trace: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 18h3l3-11 4 15 3-9 2 5h3"/></svg>',
   pathways: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M7 6h10M6 8l5 8M18 8l-5 8"/></svg>',

@@ -15,6 +15,7 @@
 //! [`server`] answers the page; the page itself is in `page/`.
 
 pub mod envelope;
+pub mod go;
 mod picker;
 pub mod results;
 pub mod run;

@@ -23,7 +23,7 @@ const HELP = {
   "Coefficient of variation": "Each condition's CV of the linear values per row (replicates' spread): lower is more reproducible.",
   "Completeness": "How many rows each sample measured.",
   "Overlap between conditions": "Rows measured in at least half of a condition's samples, and how the conditions share them (Venn diagram, or UpSet plot beyond three).",
-  "Pathway enrichment": "Gene sets from GMT files (imported into this browser, or beside XNova). Over-representation: hypergeometric test of the changed genes among the tested ones that the sets name (one-sided p, Benjamini-Hochberg q, odds ratio). Ranked: 1D annotation enrichment (Cox & Mann 2012), Mann-Whitney U on the fold-change ranks, score from -1 to 1. Checked against R's phyper and wilcox.test.",
+  "Pathway enrichment": "The Gene Ontology of 25 organisms, which XNova brings (GO Consortium release 2026-08-05, CC BY 4.0; annotations climbed up is_a and part_of), or gene sets from GMT files (imported into this browser, or beside XNova). With GO, only the proteins of the file's organism are tested (by UniProt species code or OS= name), found by accession, else by gene name; the page starts with the organism most proteins are of. GO's aspects (biological process, molecular function, cellular component) are tested apart, each against the tested genes it annotates, with its own q-values. Over-representation: hypergeometric test of the changed genes among the tested ones that the sets name (one-sided p, Benjamini-Hochberg q, odds ratio). Ranked: 1D annotation enrichment (Cox & Mann 2012), Mann-Whitney U on the fold-change ranks, score from -1 to 1. Checked against R's phyper and wilcox.test.",
   "Top gene sets": "The 25 gene sets with the lowest p: odds ratio (or score) across, dot size the genes picked, accent where q passes.",
   "Gene sets": "Every gene set tested; click one for its genes, their fold changes and their proteins.",
   "The search's steps": "The search's time line from its log in the results folder (sage-gui's xnova_log, or search.log).",
@@ -33,7 +33,7 @@ const HELP = {
   "Mass error against m/z": "The targets' precursor mass error against their m/z (log density): a slope means a calibration error that grows with m/z.",
   "Identifications in RT × m/z": "Where the targets at 1% eluted and at what m/z, every run together (log density): the gradient's use, and gaps.",
   "Charges, lengths, missed cleavages": "The targets at 1% by precursor charge, peptide length and missed cleavages.",
-  "Trace a peptide": "Any peptide, written in ProForma with every modification: its m/z at the charge, the XIC of its first three isotopes (± ppm) over every whole run, its apex, and the MS2 spectra that isolated it; the one nearest the apex is annotated below (try another peptide there, too). Nothing changes the results.",
+  "Trace a peptide": "Any peptide, written in ProForma with every modification: its m/z at the charge, the XIC of its first three isotopes (± ppm) over every whole run, its apex, and the MS2 spectra that isolated it; the one nearest the apex is annotated below. Nothing changes the results.",
   "Diagnostic ions in a run": "Every MS2 spectrum of a run (as the search read it): the most intense peak within ± ppm of each ion. Oxonium ions mark glycopeptides, reporter ions labelled peptides, immonium ions some modifications.",
   "Spectra": "The peptide's PSMs (or the crosslink's CSMs) in every run, rank 1, any q-value: a click shows the match in its raw data, through XNova.",
 };

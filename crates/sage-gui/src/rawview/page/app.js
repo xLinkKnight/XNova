@@ -907,8 +907,7 @@ async function startEmbed() {
   }
 }
 
-// a spectrum annotated with a peptide traced by hand (no match): its MS2,
-// and the what-if box to try another
+// a spectrum annotated with a peptide traced by hand (no match): its MS2
 async function openScanPanel(file, scan, proforma, charge, info = {}) {
   $("match-card").classList.add("shown");
   $("m-title").textContent = "Reading the spectrum…";

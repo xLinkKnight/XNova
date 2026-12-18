@@ -932,6 +932,19 @@ fn known(m: &Modification, site: ModSite) -> Option<&'static KnownMod> {
         .find(|k| (k.mass - m.mass).abs() < 0.0015 && site_matches(k.sites, site))
 }
 
+/// The usual name of a common modification (`Oxidation (M)`,
+/// `Carbamidomethyl (C)`, `Acetyl (Protein N-term)`): by its `UNIMOD:` name,
+/// else by its mass where it sits, on `residue` or (`b'^'` / `b'$'`) a
+/// peptide's N- / C-terminus. `None` for one not in the short list above.
+pub fn common_name(m: &Modification, residue: u8) -> Option<&'static str> {
+    let site = match residue {
+        b'^' => ModSite::Nterm,
+        b'$' => ModSite::Cterm,
+        r => ModSite::Residue(r),
+    };
+    known(m, site).map(|k| k.spectronaut)
+}
+
 fn unimod_from_name(m: &Modification) -> Option<u32> {
     let name = m.name.as_ref()?.to_string();
     let upper = name.to_ascii_uppercase();

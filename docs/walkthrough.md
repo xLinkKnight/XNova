@@ -85,18 +85,18 @@ In the example, the HY runs identify more peptides than the H runs (the yeast pr
 
 ## 6. Find proteins, peptides and crosslinks
 
-**Proteins**, **Peptides** and (for crosslink searches) **Crosslinks** list the identifications at 1% FDR. Type in the filter, sort by any column, and click a row for its details: its values in every sample by condition, its comparisons and, for a protein, its **sequence view**.
+**Proteins**, **Peptides** and (for crosslink searches) **Crosslinks** list the identifications at 1% FDR. Type in the filter, sort by any column (drag a title to move its column, its edge to resize it, right-click the titles to show or hide columns), and click a row for its details, in a panel at the bottom of the window: its values in every sample by condition, its comparisons and, for a protein, its **sequence view**. Drag the panel's top edge to make it taller.
 
-**Check the evidence.** When XNova opened the page, a peptide's details end with its **Spectra**: its PSMs in every run, best first. **Best spectrum**, or a click on one, opens it in its raw data: the annotated MS2, the precursor in its MS1 scan with the isolation window, and the chromatogram of its isotopes (for timsTOF runs also its ion mobility peak). ↑ and ↓ step through the PSMs, so a peptide can be checked run by run; Esc closes the window. A crosslink's details list its CSMs the same way. **Across runs** shows the peptide's chromatogram in all twelve runs, with the peak the quantification took in each and whether that run identified it or the value was matched between runs (here HY_4's). Under the spectrum, **What if…** tries the peptide with a modification moved to another residue. See [spectra](explorer.md#spectra) and [chromatograms across runs](explorer.md#chromatograms-across-runs).
+**Check the evidence.** When XNova opened the page, a peptide's details end with its **Spectra**: its PSMs in every run, best first. **Best spectrum**, or a click on one, opens it in its raw data: the annotated MS2, the precursor in its MS1 scan with the isolation window, and the chromatogram of its isotopes (for timsTOF runs also its ion mobility peak). ↑ and ↓ step through the PSMs, so a peptide can be checked run by run; Esc closes the window. **Quant** marks the PSMs the label-free quantification used. A crosslink's details list its CSMs the same way. **Across runs** shows the peptide's chromatogram in all twelve runs, with the peak the quantification took in each and whether that run identified it or the value was matched between runs (here HY_4's). See [spectra](explorer.md#spectra) and [chromatograms across runs](explorer.md#chromatograms-across-runs).
 
 <p align="center">
   <a href="images/explorer-spectra.png?raw=true"><img src="images/explorer-spectra.png" alt="The spectrum window of the explorer for a GAPDH peptide of the example: its PSMs in the twelve runs on the left, and the best one's annotated MS2, precursor and isotope chromatogram on the right"></a>
 </p>
 
-The sequence view maps the protein's peptides, modification sites and crosslinks onto its sequence. Colour it by coverage depth, abundance, shared or unique peptides, confidence (the best q-value), PTM localization or crosslink sites; hover a residue or peptide for its values, and click a peptide to open it. **Full width** shows it across the window, and **SVG** saves it.
+The sequence view maps the protein's peptides, modification sites and crosslinks onto its sequence. Colour it by coverage depth, abundance, shared or unique peptides, confidence (the best q-value), PTM localization or crosslink sites; hover a residue or peptide for its values, and click a peptide to open it. Each modification has its own colour, and the **Modifications** legend under the view names them: click one to draw it or not (at first the variable ones are drawn, Carbamidomethyl (C) and the other fixed ones are not). **Full width** shows it across the window, and **SVG** saves it.
 
 <p align="center">
-  <a href="images/explorer-sequence.png?raw=true"><img src="images/explorer-sequence.png" alt="The sequence view of the yeast enolase ENO2 at full width, coloured by abundance: the protein's strip, its residues in lines with the covered ones coloured, localized sites marked and its peptides in lanes under the sequence"></a>
+  <a href="images/explorer-sequence.png?raw=true"><img src="images/explorer-sequence.png" alt="The sequence view of the yeast enolase ENO2 at full width, coloured by abundance: the protein's strip, its residues in lines with the covered ones coloured, localized sites marked, its peptides in lanes under the sequence, and the legend of its modifications (Oxidation (M) drawn, Carbamidomethyl (C) not)"></a>
 </p>
 
 ## 7. Analyse
@@ -120,7 +120,7 @@ In the example, HY vs H finds only 2 proteins changed at first: the yeast protei
 
 **Which test.** limma's moderated t-test (the **Test** setting) borrows strength from every protein's variance, which helps with few replicates; vsn or quantile normalization and MinProb or k-nearest-neighbour imputation are under **Normalization** and **Missing values**. With the yeast proteins absent from H, MinProb imputation lets them be tested: 420 up of 4,296 with limma. **Derived…** sums the modified peptides into proteins, or makes modification sites relative to their protein. See [comparisons](explorer.md#comparisons).
 
-**Pathways** then tests the changed genes against gene sets you import (a GMT file): see [pathway enrichment](explorer.md#pathway-enrichment).
+**Pathways** then tests the changed genes against the Gene Ontology's biological processes, molecular functions and cellular components, each aspect apart: XNova brings GO for 25 organisms and starts with the search's own (human here). Gene sets of your own (GMT files) work too: see [pathway enrichment](explorer.md#pathway-enrichment).
 
 ### Compare several conditions
 

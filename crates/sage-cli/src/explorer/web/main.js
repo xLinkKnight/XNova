@@ -84,6 +84,7 @@ function applyTheme() {
   let printTheme = null;
   window.addEventListener("beforeprint", () => { if (S.theme !== "light") { printTheme = S.theme; S.theme = "light"; applyTheme(); redrawFigures(); } });
   window.addEventListener("afterprint", () => { if (printTheme) { S.theme = printTheme; printTheme = null; applyTheme(); redrawFigures(); } });
+  initLayout();
   buildNav();
   wireSearch();
   $("themebtn").onclick = () => { S.theme = S.theme === "dark" ? "light" : "dark"; applyTheme(); save(); background.retheme(); invalidate(); evidenceTheme(); };

@@ -27,20 +27,43 @@ Your changes (the design, comparisons, figures) are kept by the browser for the 
 | Page | What it shows |
 |---|---|
 | Overview | the experiment at a glance: runs, identifications, quantities, the runs over acquisition time, what needs attention, the first comparison's volcano plot and the samples' PCA |
-| Experiment | when and on what the runs were measured, the **LC method** (system, gradient as a chart, flow, column oven) and the **MS method** (resolutions, AGC targets, injection times, scan ranges, isolation windows, collision energies, top N, dynamic exclusion) read from the Thermo files, the search settings, and the **design** |
+| Experiment | as compact tables: when and on what the runs were measured, the **LC method** (system, gradient as a chart, flow, column oven) and the **MS method** (resolutions, AGC targets, injection times, scan ranges, isolation windows, collision energies, top N, dynamic exclusion; a column per scan type) read from the Thermo files, and the search settings; then the **design** |
 | QC over time | one metric at a time over each run's acquisition time (identifications, identification rate, MS1 and MS2 spectra, TIC, injection times, mass errors, retention-time shift, peak width, quantified precursors, match-between-runs, missed cleavages, charges), each run's MS1 TIC, a heat map of every metric for every run, a table of the runs, and the [search's diagnostics](#search-diagnostics) |
-| Proteins, Peptides, Crosslinks | the identifications at 1% FDR with search and filters; a row opens its details: each sample's value by condition, its comparisons, a protein's [sequence view](#sequence-view), and a peptide's PSMs or a crosslink's CSMs with their [spectra](#spectra) and [chromatograms across runs](#chromatograms-across-runs) |
+| Proteins, Peptides, Crosslinks | the identifications at 1% FDR with search and filters, and [which of them the quantification used](#what-the-quantification-used); a row opens its details at the bottom of the window: each sample's value by condition, its comparisons, a protein's [sequence view](#sequence-view), and a peptide's PSMs or a crosslink's CSMs with their [spectra](#spectra) and [chromatograms across runs](#chromatograms-across-runs) |
 | Trace | (when XNova opens the page) [any peptide traced by hand](#trace) in every run, and diagnostic ions in every MS2 spectrum of a run |
 | Comparisons | the comparisons you choose: a volcano plot, the results table, the ratios' distribution (by organism when there are several) and one-way ANOVA or Kruskal-Wallis across conditions |
 | Multivariate | PCA (scores with 95% ellipses per condition, loadings, variance), multidimensional scaling as limma's plotMDS, the samples' correlation (Pearson or Spearman, clustered) and a clustered heat map of the most variable or most changed rows |
 | Distributions | each sample's values (violins or boxes; for hundreds of samples, each condition pooled and each sample's median and quartiles), the coefficient of variation per condition, how many rows each sample measured, and the overlap between conditions (Venn diagram, or UpSet plot beyond three) |
-| Pathways | [pathway enrichment](#pathway-enrichment) of a comparison, offline, against gene sets you give it |
+| Pathways | [pathway enrichment](#pathway-enrichment) of a comparison, offline: the [Gene Ontology](#gene-ontology-biological-process-molecular-function-cellular-component) of 25 organisms, which XNova brings, its three aspects apart, or gene sets you give it |
 
 Every figure follows the mouse: hover for values, click a point for its details, and on the volcano plot drag a rectangle to pick several (the table below then shows them; **Profiles** plots up to 20 of them across the samples, or as condition means ± SD). Search everything from the box at the top (press `/`): proteins, genes, peptides, crosslinks, runs, samples and conditions. A **?** by a card's title says what it shows and where its numbers come from.
 
+## Tables and panels
+
+A table's columns are as wide as their titles at first. Drag a column's title to move the column, and the title's right edge to make it wider or narrower (double-click the edge: as wide as its values). Right-click the titles, or click **Columns** (⚙) at the table's foot, to show or hide columns, show them all again, or reset the table. Each table keeps its columns with the page's other changes (and in a [saved view](#the-view-as-a-file-and-printing)).
+
+A protein's, peptide's, crosslink's, run's, sample's or gene set's details open in a panel at the bottom of the window, their sections side by side, the page still above it; the row clicked is scrolled clear of the panel.
+
+**Back and forward** (the browser's buttons, a mouse's side buttons, or Alt+← and Alt+→) step through the pages and the details you opened, as through web pages: open a protein, click a peptide in its sequence view, and back shows the protein again, scrolled where you left it; forward, the peptide. The spectrum window is a step too (back closes it), and closing details that you opened from the page itself is a step back, so that forward opens them again. The steps last while the page is open (after a reload, back to an earlier view closes the panel).
+
+<p align="center">
+  <a href="images/explorer-details.png?raw=true"><img src="images/explorer-details.png" alt="The Proteins page of the walkthrough's experiment with GAPDH's details in the panel at the bottom of the window: its q-value, peptides, PSMs, coverage, length, molecular weight, pI and theoretical peptides, its peptides along the protein, its values in H and HY, and the start of its sequence view"></a>
+</p>
+ Drag the panel's top edge to make it taller or shorter (double-click: half the window); × or Esc closes it. The side panel's right edge, the spectrum window's split between its list and the spectrum, the figure editor's left edge and the Trace page's spectrum (its bottom right corner) can be dragged too. The browser keeps these sizes for every experiment.
+
+### What the protein and peptide tables compute
+
+Besides the search's own numbers, the **Proteins** table gives, for each protein group's first protein:
+
+- **MW (kDa)**: its molecular weight, from its sequence in the search's FASTA: [ExPASy's](https://web.expasy.org/compute_pi/) average residue masses and a water, without modifications, as UniProt gives a protein's mass (the same to the dalton for the seven human proteins checked, among them TP53, 43,653 Da, and albumin, 69,367 Da);
+- **pI**: the pH at which its sequence carries no net charge, by Bjellqvist's pK values, as ExPASy's Compute pI/Mw uses them (Bjellqvist, B. et al. *Electrophoresis* 1993, 14 (10), 1023–1031, [doi:10.1002/elps.11501401163](https://doi.org/10.1002/elps.11501401163)): ubiquitin 6.56, calmodulin 4.09;
+- **Theoretical peptides**: its peptides by the search's enzyme with no missed cleavage, of the search's peptide lengths, each sequence once (what iBAQ divides a protein's intensity by; none for a non-specific search).
+
+The **Peptides** table gives each peptide's **Residues**, and how many of its modifications are **Fixed mods** (where the search's static modifications sit, such as Carbamidomethyl (C)) and **Variable mods** (every other one, a crosslinker's monolink among them; SILAC labels and labelled proteins' labels count as neither). A protein's details show its MW, pI and theoretical peptides too. A column's title says, on hover, how it is made; **Columns** hides the ones you do not need. The [Parquet tables](#the-tables-as-parquet-delta-lake) hold them as `mw`, `pi`, `theoretical_peptides`, `length`, `variable_mods` and `fixed_mods`.
+
 ## Spectra
 
-When XNova opens the page, the details of a peptide or a crosslink end with its **Spectra**: every rank-1 match of it in the search, best first (the lowest spectrum q-value, then the highest score), whatever its q-value (those above 1% faded). Each row gives the run's sample (in its condition's colour; its file on hover), the scan, charge, retention time, precursor mass error, score and spectrum q-value. A crosslink's list holds the CSMs of the same two peptides linked at the same residues, whichever peptide came first, as `crosslinks_unique.csv` counts them; a loop-link's, its own. Quantified rows that name a peptide or a residue pair have the same list. **CSV** saves it.
+When XNova opens the page, the details of a peptide or a crosslink end with its **Spectra**: every rank-1 match of it in the search, best first (the lowest spectrum q-value, then the highest score), whatever its q-value (those above 1% faded). Each row gives the run's sample (in its condition's colour; its file on hover), the scan, charge, retention time, precursor mass error, score and spectrum q-value, and for a quantified search whether the quantification used it (**Quant**, see [below](#what-the-quantification-used)). A crosslink's list holds the CSMs of the same two peptides linked at the same residues, whichever peptide came first, as `crosslinks_unique.csv` counts them; a loop-link's, its own. Quantified rows that name a peptide or a residue pair have the same list. **CSV** saves it.
 
 **Best spectrum**, or a click on a row, opens the spectrum window: the list on the left, and on the right the match in its raw data, as the [raw-data viewer](raw-data-viewer.md) draws it:
 
@@ -51,7 +74,6 @@ When XNova opens the page, the details of a peptide or a crosslink end with its 
 
 ↑ and ↓ (or the buttons) step through the list; Esc closes the window.
 
-**What if…** under the annotated MS2 annotates the same spectrum with another peptide, mirrored under the match's: click a modified residue, then another residue, to move its modification there, or type any peptide in ProForma (`PEPM[Oxidation]TIDEK`, `PEPM[+15.9949]TIDEK`, another charge). It says how many peaks and how much of the intensity each explains (for instance, an oxidation moved from Met-2 to Met-5 of AMGIMNSFVNDIFER: 40 peaks and 30% against the match's 59 and 50%). Only the annotation changes, not the results. Linear peptides only.
 
 ## Chromatograms across runs
 
@@ -60,6 +82,15 @@ When XNova opens the page, the details of a peptide or a crosslink end with its 
 <p align="center">
   <a href="images/explorer-runs.png?raw=true"><img src="images/explorer-runs.png" alt="The spectrum window across runs for a GAPDH peptide of the walkthrough's experiment: a chromatogram tile per run with its quantified peak, MS2 or MBR, and a table of the runs' intensities"></a>
 </p> The ion types (CID/HCD, EThcD, ETD, EAD) and the isotopes' m/z window can be changed, every panel saves as SVG, PDF or PNG, and **Open in the raw-data viewer** shows the match in the whole viewer (its run's heat maps, spectra and results table).
+
+### What the quantification used
+
+**Quant** marks, in a spectra list, the matches the quantification used (✓), or says why not:
+
+- **Label-free**: a PSM counts when its spectrum and peptide q-values are within the quantification's cut-off (`peptide_q_value`, 1% by default); a CSM, when its crosslink q-value is. In each run, the precursor's peak is traced at the median retention time (and, for timsTOF, ion mobility) of that run's counted PSMs, so no single PSM is "the" one: all the ✓ ones of a run placed its peak.
+- **TMT**: TMT-Integrator's verdict on the PSM (`tmt_psms.tsv`): used, or why not (not the best PSM of its peptide in the run, purity, low intensity, excluded protein, probability).
+
+The **Peptides** page's **Quant** marks a peptide counted in a protein's quantity: label-free, a peptide with an intensity in `combined_peptide.tsv`, for its razor protein, its unique protein, or every protein it maps to, as the search's protein uniqueness setting says; TMT, a peptide with a PSM TMT-Integrator used. A protein's own peptide list marks the peptides counted for that protein (a shared peptide counts for its razor protein only, by default), and the **Crosslinks** page's **Quantified** column how many samples quantified its residue pair.
 
 XNova reads the search's matches when the first list is asked for (a few seconds for a large search: 2 s for the 660,445 PSMs of the walkthrough's experiment), and each run where the search read it. A run moved since is marked ⚠; **Locate runs…** in the spectrum window asks for the folder that holds the runs now. The raw-data viewer reads Thermo `.raw` files and timsTOF `.d` folders, not mzML.
 
@@ -79,7 +110,7 @@ The changes are kept in the browser, for this results folder, and come back when
 
 ## Sequence view
 
-A protein's details show its sequence with every peptide, modification site and crosslink mapped onto it: a strip of the whole protein (crosslinks as arcs between their residues, or ticks to other proteins), the residues in lines of ten, and the peptides in lanes under them. Colour the residues by:
+A protein's details show its sequence with every peptide, modification site and crosslink mapped onto it: a strip of the whole protein (crosslinks as arcs between their residues, or ticks to other proteins), the residues in blocks of ten, numbered as UniProt numbers them (each line's first residue at its start, every tenth residue's number above it), and the peptides in lanes under them. Colour the residues by:
 
 | Colour by | What it shows |
 |---|---|
@@ -91,6 +122,8 @@ A protein's details show its sequence with every peptide, modification site and 
 | Crosslinks | each crosslinked residue by its number of crosslinks and their best q-value; the crosslinked peptides in lanes of their own |
 
 Hover a residue, site or peptide for its values; click a peptide or a crosslink to open it. **Full width** shows the sequence across the window, and the view downloads as SVG. A crosslink's details open its proteins' sequence views coloured by crosslinks.
+
+Each modification has a colour of its own: a line under the residues it is on, and a ring where it sits on a peptide's lane. The **Modifications** legend under the view names the protein's modifications (by their usual names, such as Oxidation (M), Acetyl (Protein N-term) or Carbamidomethyl (C), else by the name or mass the search gave them), says which are fixed or labels, and on how many residues each is. Click one to draw it or not, or **draw all** / **none**. At first the variable modifications are drawn, and the fixed ones and labels are not. The choice holds for every protein (the ticks of the coverage bar above the view too) while the browser tab is open, and the SVG download draws the same modifications and names them under the sequence.
 
 ## Comparisons
 
@@ -129,9 +162,35 @@ The page keeps values in 32-bit precision, hence the small differences. A row wi
 - **Over-representation**: the genes up, down or changed (the comparison's cut-offs) among the tested genes that the sets name (the background): each set's hypergeometric p (one-sided), Benjamini-Hochberg q and odds ratio.
 - **Ranked (1D)**: every tested gene ranked by its log2 fold change; each set's members against the other genes by Mann-Whitney U (normal approximation with ties) and the score s = 2 (mean rank in the set - mean rank outside) / n, from -1 to 1 (the 1D annotation enrichment of Cox & Mann, BMC Bioinformatics 2012, as in Perseus).
 
-A gene is its protein's gene name (the FASTA's `GN=`), the row with its lowest p. A dot plot shows the 25 sets with the lowest p, and a table every set tested; click a set for its genes, their fold changes and their proteins. Set sizes outside a range (5 to 500 by default) are left out. Checked against R's `phyper` (p-values alike to 12 digits) and `wilcox.test`.
+A gene is its protein's gene name (the FASTA's `GN=`), the row with its lowest p; with the Gene Ontology, its protein is also found by its accession (below). A dot plot shows the 25 sets with the lowest p, and a table every set tested; click a set for its genes, their fold changes and their proteins. Set sizes outside a range (5 to 500 by default) are left out. Checked against R's `phyper` (p-values alike to 12 digits) and `wilcox.test`.
 
-Gene sets come as **GMT files** (a set per line: name, description, gene symbols, tab-separated), as Enrichr, MSigDB and the Gene Ontology's tools make them: **Import GMT…** keeps one in this browser; when XNova serves the page, the GMT files in the `genesets` folder beside sage-gui are offered too. Mind each collection's licence (the Gene Ontology's is CC BY 4.0; MSigDB's and KEGG's restrict use).
+**Gene sets** offers, when XNova serves the page, the [Gene Ontology](#gene-ontology-biological-process-molecular-function-cellular-component) of 25 organisms, which XNova brings with it, and first the one of the organism most of the search's proteins are of. Other gene sets come as **GMT files** (a set per line: name, description, gene symbols, tab-separated), as Enrichr, MSigDB and the Gene Ontology's tools make them: **Import GMT…** keeps one in this browser, and the GMT files in the `genesets` folder beside sage-gui are offered too. Mind each collection's licence (the Gene Ontology's is CC BY 4.0; MSigDB's and KEGG's restrict use).
+
+### Gene Ontology: biological process, molecular function, cellular component
+
+GO's three aspects are tested apart: each against the tested genes that it annotates (its own background), with its own Benjamini-Hochberg q-values. **GO aspect** shows one of them, or all three (the dot plot then shows the 8 lowest p of each, and the table an Aspect column).
+
+**XNova brings the Gene Ontology with it**, in the `genesets/go` folder beside sage-gui: the ontology and the annotation files of the GO Consortium's release of 2026-08-05 ([doi:10.5281/zenodo.21844811](https://doi.org/10.5281/zenodo.21844811)) for the 25 organisms with at least 100 public datasets in [PRIDE](https://www.ebi.ac.uk/pride/) that GO publishes annotations for:
+
+| | |
+|---|---|
+| Animals | human, mouse, rat, cattle, pig, dog, horse, chicken, African clawed frog, zebrafish, fruit fly, nematode (*C. elegans*) |
+| Plants and algae | *Arabidopsis thaliana*, rice, wheat, maize, soybean, *Chlamydomonas reinhardtii* |
+| Fungi | baker's yeast (*S. cerevisiae*), *Candida albicans* |
+| Bacteria and parasites | *E. coli* K-12, *Staphylococcus aureus*, *Mycobacterium tuberculosis*, *Plasmodium falciparum*, *Trypanosoma brucei* |
+
+They are listed as **GO · Human (Homo sapiens)** and so on, and the page starts with the organism most of the search's proteins are of: their UniProt species code (the entry name's `_HUMAN`) or their `OS=` name (human's when they name none). Only that organism's proteins are tested; in a mix of organisms (a human-yeast benchmark, say), the others are left out, as the page's note says, and the other organism's GO tests its own. Each protein is found by its UniProt accession (an isoform by its entry), else by its gene name, and the note says how many were found which way. With the GO of an organism none of the proteins is of, the genes are matched by gene name alone, and the note says so.
+
+XNova reads the files once (again when they change), climbs each annotation up the ontology's is_a and part_of edges (a gene annotated to a term belongs to every term above it), leaves out annotations qualified NOT and the three root terms, and gives the page the terms that hold any of its genes. The files are GO's, trimmed to what XNova reads (21 MB instead of 141): the folder's `README.md` says what was left out, and the term sets are the same as from GO's own files (checked for all 25 organisms: every term, gene for gene). For a newer release or another organism, put GO's own files in the `genesets` folder (or in `genesets/go`): `go-basic.obo` from [GO's downloads](https://current.geneontology.org/products/pages/downloads.html) and the organism's annotation file (GAF 2.x, plain or gzipped, such as `MOUSE-uniprot.gaf.gz`, or UniProt-GOA's `goa_mouse.gaf.gz`). An annotation file without an ontology beside it is read with the one in `genesets/go`. The note under the menus names the release (2026-08-05, the one to cite) and the version of the ontology it carries (2026-07-26); GO's own files name only the ontology's version, and the note says so.
+
+GO's data are made available under the terms of the [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) licence. When you publish results that use GO, cite it, and name the release (2026-08-05), as [GO asks](https://geneontology.org/docs/go-citation-policy/):
+
+- Ashburner, M. et al. Gene Ontology: tool for the unification of biology. *Nat. Genet.* 2000, 25 (1), 25–29. [doi:10.1038/75556](https://doi.org/10.1038/75556)
+- The Gene Ontology Consortium. The Gene Ontology knowledgebase in 2026. *Nucleic Acids Res.* 2026, 54 (D1), D1779–D1792. [doi:10.1093/nar/gkaf1292](https://doi.org/10.1093/nar/gkaf1292)
+
+GO sets from a **GMT file** keep their aspect when MSigDB's set names say it (`GOBP_`, `GOMF_`, `GOCC_`), or the file's name (Enrichr's `GO_Biological_Process_2023`, MSigDB's `c5.go.bp…`, g:Profiler's `…GO:BP…`).
+
+A GO term's details link to it at QuickGO. Checked: XNova's term sets alike, gene for gene, to an independent reading of GO's files (human: 21,099 terms, 1.9 million gene-term pairs; yeast: 8,198 terms).
 
 ## Search diagnostics
 
@@ -151,7 +210,7 @@ PXD014415: 504,143 rank-1 target and 156,301 decoy PSMs, 337,460 targets at 1% (
 
 ## Trace
 
-When XNova opens the page, **Trace** (with the results) traces any peptide in every run: write it in ProForma with every modification, fixed ones too (`[Acetyl]-SAC[+57.0215]DEK`), with its charge. A tile per run shows the chromatogram of its first three isotopes (± ppm) over the whole run, its apex, and the MS2 spectra that isolated its m/z (▼; the one nearest the apex green); the nearest is shown annotated below (its **What if…** tries another peptide on it), and the others are a click away. LVINGNPITIFQER (2+) in the walkthrough's 12 runs: 11 s the first time, apexes from 63.9 to 65.4 min, and in most runs the spectrum nearest the apex is the one the search identified.
+When XNova opens the page, **Trace** (with the results) traces any peptide in every run: write it in ProForma with every modification, fixed ones too (`[Acetyl]-SAC[+57.0215]DEK`), with its charge. A tile per run shows the chromatogram of its first three isotopes (± ppm) over the whole run, its apex, and the MS2 spectra that isolated its m/z (▼; the one nearest the apex green); the nearest is shown annotated below, and the others are a click away. LVINGNPITIFQER (2+) in the walkthrough's 12 runs: 11 s the first time, apexes from 63.9 to 65.4 min, and in most runs the spectrum nearest the apex is the one the search identified.
 
 <p align="center">
   <a href="images/explorer-trace.png?raw=true"><img src="images/explorer-trace.png" alt="The Trace page: a peptide traced by hand in the twelve runs, each run's chromatogram and the MS2 spectra that isolated it, and the one nearest the apex annotated"></a>
@@ -186,7 +245,7 @@ The `explorer` folder holds the explorer's tables as Parquet files, each a [Delt
 | `runs` | spectrum file: its path, acquisition time, instrument, serial number, software, method, sample id, vial, injection volume, MS1 and MS2 spectra, last retention time, MS1 TIC, injection times, FAIMS voltages and each QC metric (`metric_psms`, `metric_precursor_ppm` and the others) |
 | `tic` | point of a run's MS1 TIC trace: run (its row in `runs`, from 0), minutes, TIC |
 | `samples` | sample: condition, replicate, batch, type, plex, channel, role, fraction, and its runs |
-| `proteins`, `peptides`, `crosslinks`, `sites` | identification, as the explorer's tables show them |
+| `proteins`, `peptides`, `crosslinks`, `sites` | identification, as the explorer's tables show them (with the [computed columns](#what-the-protein-and-peptide-tables-compute): a protein group's `mw`, `pi` and `theoretical_peptides`, a peptide's `length`, `variable_mods` and `fixed_mods`) |
 | `protein_info` | protein: gene, description, organism, length, sequence |
 | `datasets/<id>` | row of a quantity matrix (proteins, peptides, crosslinks...): its id and protein, then one column per sample |
 
@@ -204,7 +263,7 @@ Tried on 13,000 synthetic samples of 2,000 proteins (26 million quantities): sag
 
 ## Limits
 
-- Pathway enrichment needs gene sets (a GMT file): the page holds none of its own.
+- The Gene Ontology is read only when XNova serves the page (an `explorer.html` opened on its own offers the GMT files imported into the browser). XNova brings GO's release of 2026-08-05; it does not update it: put a newer release's files in `genesets` (above). Other organisms' GO, and other gene sets (Reactome, KEGG, MSigDB), are yours to add.
 - Spectra need XNova (the page served by it) and the runs; a search whose match tables would take more than half of the computer's memory to read (about three times their size) shows none.
 - A page holds up to 12 million quantities, and reads more from its `explorer` folder; a matrix of more than 150 million values (rows x samples) is left out, and the log of the search says so. Each run's TIC trace is kept for up to 1,000 runs. Beyond 2,000 samples, the PCA's components are fitted on 2,000 samples chosen at random (the same each time) and every sample is placed on them, as the PCA's note says; the sample-by-sample correlation matrix stops at 600 samples.
 - Thermo `.raw` files give the acquisition time, instrument, scans, injection times, TIC and the LC and MS methods; Bruker `.d` folders the time, instrument, serial number, software, method name, scans and TIC; mzML files the time and instrument. Operator and computer names are not read.

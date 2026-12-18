@@ -147,6 +147,9 @@ class ResultsTable {
     return w;
   }
 
+  // the columns' widths the user set, per table file
+  userWidths() { try { return JSON.parse(localStorage.getItem("xnova.widths." + this.file) || "{}"); } catch (e) { return {}; } }
+
   renderHead() {
     const head = $("tbl-head");
     head.innerHTML = "";
@@ -154,21 +157,60 @@ class ResultsTable {
     const names = el("div", { class: "trow thead-names" });
     const filters = el("div", { class: "trow thead-filters" });
     this.widths = {};
+    const user = this.userWidths();
     for (const name of this.visible) {
       const c = this.column(name);
       if (!c) continue;
-      const w = this.widthOf(c);
+      const w = user[name] || this.widthOf(c);
       this.widths[name] = w;
       const arrow = this.sort && this.sort.col === name ? (this.sort.desc ? " ▼" : " ▲") : "";
-      names.append(el("div", {
-        class: "tcell th" + (c.kind === "number" ? " num" : ""), style: `width:${w}px`, title: name + " (click to sort)",
+      const cell = el("div", {
+        class: "tcell th" + (c.kind === "number" ? " num" : ""), style: `width:${w}px`, title: name + " (click to sort; drag to move; drag the right edge to resize)", draggable: "true",
         onclick: () => {
+          if (this.dragged) return;
           if (!this.sort || this.sort.col !== name) this.sort = { col: name, desc: c.kind === "number" && /score|intensity|hyperscore|matched|peaks|psms/i.test(name) };
           else if (!this.sort.desc) this.sort.desc = true;
           else this.sort = null;
           this.renderHead(); this.refresh();
         },
-      }, name + arrow));
+      }, name + arrow);
+      // resize: drag the right edge (double-click: the default width)
+      const rz = el("i", { class: "rz", title: "Drag to resize; double-click for the default width" });
+      rz.addEventListener("click", (e) => e.stopPropagation());
+      rz.addEventListener("dblclick", (e) => { e.stopPropagation(); const u = this.userWidths(); delete u[name]; localStorage.setItem("xnova.widths." + this.file, JSON.stringify(u)); this.renderHead(); this.renderRows(); });
+      rz.addEventListener("mousedown", (e) => {
+        e.preventDefault(); e.stopPropagation();
+        const start = e.clientX, from = this.widths[name];
+        const width = (ev) => Math.max(40, Math.round(from + ev.clientX - start));
+        const move = (ev) => { cell.style.width = width(ev) + "px"; };
+        const up = (ev) => {
+          document.removeEventListener("mousemove", move); document.removeEventListener("mouseup", up);
+          const u = this.userWidths(); u[name] = width(ev);
+          localStorage.setItem("xnova.widths." + this.file, JSON.stringify(u));
+          // the release is no click on the title (no sort)
+          this.dragged = true; setTimeout(() => { this.dragged = false; }, 0);
+          this.renderHead(); this.renderRows();
+        };
+        document.addEventListener("mousemove", move); document.addEventListener("mouseup", up);
+      });
+      cell.append(rz);
+      // move: drag a title onto another
+      cell.addEventListener("dragstart", (e) => { this.dragName = name; e.dataTransfer.setData("text/plain", name); e.dataTransfer.effectAllowed = "move"; cell.classList.add("dragging"); });
+      cell.addEventListener("dragend", () => { cell.classList.remove("dragging"); this.dragName = null; names.querySelectorAll(".dropl,.dropr").forEach((x) => x.classList.remove("dropl", "dropr")); });
+      cell.addEventListener("dragover", (e) => { if (!this.dragName || this.dragName === name) return; e.preventDefault(); const r = cell.getBoundingClientRect(), right = e.clientX > r.left + r.width / 2; cell.classList.toggle("dropr", right); cell.classList.toggle("dropl", !right); });
+      cell.addEventListener("dragleave", () => cell.classList.remove("dropl", "dropr"));
+      cell.addEventListener("drop", (e) => {
+        e.preventDefault();
+        const from = this.dragName;
+        if (!from || from === name) return;
+        const r = cell.getBoundingClientRect(), right = e.clientX > r.left + r.width / 2;
+        this.visible.splice(this.visible.indexOf(from), 1);
+        this.visible.splice(this.visible.indexOf(name) + (right ? 1 : 0), 0, from);
+        localStorage.setItem("xnova.cols." + this.file, JSON.stringify(this.visible));
+        this.dragged = true; setTimeout(() => { this.dragged = false; }, 0);
+        this.renderHead(); this.renderRows();
+      });
+      names.append(cell);
       filters.append(this.filterCell(c, w));
       x += w;
     }

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// The tables the viewer offers, in this order, when the folder has them
-pub const TABLE_FILES: [&str; 8] = [
+pub const TABLE_FILES: [&str; 9] = [
     "crosslinks_FDRfiltered.sage.tsv",
     "crosslinks.sage.tsv",
     "crosslinks_unique.csv",
@@ -22,7 +22,31 @@ pub const TABLE_FILES: [&str; 8] = [
     "peptides.sage.tsv",
     "proteins.sage.tsv",
     "lfq_long.tsv",
+    "tmt_psms.tsv",
 ];
+
+/// What the search's quantification took from its matches, for the evidence
+/// lists: label-free, the rank-1 target matches at or below this q-value
+/// (peptides: spectrum and peptide q; crosslinks: crosslink q) place their
+/// run's peak; TMT, `tmt_psms.tsv` says of each PSM whether TMT-Integrator
+/// used it, or why not
+#[derive(Clone, Debug, Default)]
+pub struct QuantRules {
+    pub lfq_q: Option<f32>,
+    pub tmt: bool,
+}
+
+impl QuantRules {
+    fn of(results_json: &Path) -> QuantRules {
+        let json: Value = std::fs::read_to_string(results_json).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        let quant = &json["quant"];
+        QuantRules {
+            lfq_q: (quant["lfq"].as_bool() == Some(true))
+                .then(|| quant["lfq_settings"]["peptide_q_value"].as_f64().unwrap_or(0.01) as f32),
+            tmt: quant["tmt"].as_str().is_some_and(|t| !t.is_empty()),
+        }
+    }
+}
 
 /// One run of an identification's chromatograms across the runs
 #[derive(Clone, Debug)]
@@ -81,6 +105,10 @@ pub struct Folder {
     by_spectrum: HashMap<(String, String), Vec<usize>>,
     /// MS2 readers with the search's processing, per run
     ms2: Mutex<HashMap<String, Arc<sage_cloudpath::tdf::TdfSpectra>>>,
+    /// what the quantification took from the matches
+    pub quant: QuantRules,
+    /// TMT: (file, scan) -> `tmt_psms.tsv`'s `used` (made on first use)
+    tmt_used: std::sync::OnceLock<HashMap<(String, String), String>>,
 }
 
 /// How a match's panels are drawn
@@ -181,6 +209,8 @@ impl Folder {
             tables: Mutex::new(HashMap::new()),
             by_spectrum,
             ms2: Mutex::new(HashMap::new()),
+            quant: QuantRules::of(&path.join("results.json")),
+            tmt_used: std::sync::OnceLock::new(),
         })
     }
 
@@ -452,6 +482,20 @@ impl Folder {
         let (sq, score) = (col("spectrum_q"), col("hyperscore"));
         let q = col(if kind == "peptide" { "peptide_q" } else { "crosslink_q" });
         let (charge, rt, im, ppm) = (col("charge"), col("rt"), col("ion_mobility"), col("precursor_ppm"));
+        let tmt = (kind == "peptide" && self.quant.tmt).then(|| self.tmt_used());
+        // whether the quantification used the match, or why not (none: no quantification)
+        let quant = |r: usize| -> Option<String> {
+            if let Some(tmt) = &tmt {
+                let key = (table.columns[link.file].text(r), table.columns[link.scan].text(r));
+                return Some(tmt.get(&key).cloned().unwrap_or_else(|| "no reporter ions".to_string()));
+            }
+            // compared as the quantification does, in f32 (so a q of 0.01 is within a 0.01 cut)
+            let cut = self.quant.lfq_q?;
+            let within = |c: Option<usize>| num(c, r).is_some_and(|v| (v as f32) <= cut);
+            // peptides: spectrum and peptide q; crosslinks: crosslink q
+            let ok = if kind == "peptide" { within(sq) && within(q) } else { within(q) };
+            Some(if ok { "used".to_string() } else { format!("q above the LFQ's cut ({cut})") })
+        };
         let accepted = rows.iter().filter(|&&r| num(sq, r).is_some_and(|v| v <= 0.01)).count();
         let list: Vec<Value> = rows
             .iter()
@@ -460,7 +504,7 @@ impl Folder {
                 json!({
                     "row": r, "file": table.columns[link.file].text(r), "scan": table.columns[link.scan].text(r),
                     "charge": num(charge, r), "rt": num(rt, r), "im": num(im, r), "score": num(score, r),
-                    "spectrum_q": num(sq, r), "q": num(q, r), "ppm": num(ppm, r),
+                    "spectrum_q": num(sq, r), "q": num(q, r), "ppm": num(ppm, r), "quant": quant(r),
                 })
             })
             .collect();
@@ -475,6 +519,16 @@ impl Folder {
             })
             .collect();
         Ok(json!({"table": table.file, "kind": kind, "total": rows.len(), "accepted": accepted, "rows": list, "runs": status}))
+    }
+
+    /// TMT: whether TMT-Integrator used each PSM (`tmt_psms.tsv`'s `used`: `used`,
+    /// or the reason it was left out), by (file, scan)
+    fn tmt_used(&self) -> &HashMap<(String, String), String> {
+        self.tmt_used.get_or_init(|| {
+            let Ok(t) = self.table("tmt_psms.tsv") else { return HashMap::new() };
+            let (Some(f), Some(s), Some(u)) = (t.column("file"), t.column("scan"), t.column("used")) else { return HashMap::new() };
+            (0..t.rows).map(|r| ((t.columns[f].text(r), t.columns[s].text(r)), t.columns[u].text(r))).collect()
+        })
     }
 
     /// The identifications of one run, for the heat maps: rank-1 matches at
@@ -646,8 +700,7 @@ impl Folder {
     }
 
     /// A spectrum of a run annotated with any peptide (ProForma) at a charge:
-    /// what the match's panel would show for it (the what-if of the match
-    /// card, a peptide traced by hand)
+    /// what a match's panel would show for it (a peptide traced by hand)
     pub fn annotate_scan(&self, run: &Run, file: &str, scan: &str, proforma: &str, charge: u8, model: Model) -> Result<Value, String> {
         let peaks = self.ms2_peaks(run, file, scan)?;
         let a = annotate(&peaks, proforma, charge.max(1), model, self.model.fragment_tol, None)?;

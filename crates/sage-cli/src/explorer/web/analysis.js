@@ -541,6 +541,7 @@ function pcaSpec(st, p, opts = {}) {
 }
 /* the sample drawer: its runs, and whether it counts */
 function openSample(s) {
+  detailOpened(() => openSample(s));
   const smp = S.samples[s], d = sampleOf(s), dr = $("detail");
   dr.innerHTML = `<div class="dhead"><h2>${esc(smp.name)}</h2><span class="spacer"></span><button class="btn sm icon ghost" data-a="close">${ICONS.close}</button></div>
     <p class="dsub">${esc(d.condition)}${d.bio_rep ? " · replicate " + esc(d.bio_rep) : ""}${d.batch ? " · batch " + esc(d.batch) : ""}${smp.plex ? " · " + esc(smp.plex) + " " + esc(smp.channel) : ""}</p>
@@ -832,6 +833,7 @@ function drawOverlap(host, ds, groups) {
 /* ---------- one protein, peptide, crosslink or quantified row ---------- */
 function openFeature(ds, row) {
   if (ds.level === "protein") return openProtein(ds.protein[row], null, ds, row);
+  detailOpened(() => openFeature(ds, row));
   const dr = $("detail");
   dr.innerHTML = `<div class="dhead"><h2>${esc(rowLabel(ds, row))}</h2><span class="spacer"></span><button class="btn sm icon ghost" data-a="close">${ICONS.close}</button></div>
     <p class="dsub">${esc(ds.label)}${ds.protein[row] ? " · " + esc(geneOf(ds.protein[row])) + " " + esc(accession(ds.protein[row])) : ""}</p><div id="fvals"></div><div id="fcmp"></div><div id="fev"></div>`;
@@ -869,7 +871,16 @@ function featureComparisons(host, ds, row) {
     <table style="width:100%;font-size:12.5px;border-collapse:collapse"><tr class="muted"><td>Comparison</td><td style="text-align:right">log2 FC</td><td style="text-align:right">p</td><td style="text-align:right">q</td><td></td></tr>
     ${list.map(([c, r]) => `<tr><td>${esc(comparisonName(c))}</td><td style="text-align:right"><b>${fmtNum(r.fc[row], 2)}</b></td><td style="text-align:right">${fmtP(r.p[row])}</td><td style="text-align:right">${fmtP(r.q[row])}</td><td style="text-align:right">${callPill(r.call[row])}</td></tr>`).join("")}</table>`;
 }
+/* a protein group's weight, isoelectric point and theoretical peptides (of
+   its first protein), as facts */
+function proteinFacts(T, row, fact) {
+  if (!T || row == null) return "";
+  const v = name => { const c = col(T, name); return c && isNum(c[row]) ? c[row] : null; };
+  const mw = v("mw"), pI = v("pi"), theo = v("theoretical_peptides");
+  return (mw != null ? fact("MW", fmtNum(mw, 1) + " kDa") : "") + (pI != null ? fact("pI", fmtNum(pI, 2)) : "") + (theo != null ? fact("Theoretical peptides", fmtInt(theo)) : "");
+}
 function openProtein(id, tableRow, ds, row) {
+  detailOpened(() => openProtein(id, tableRow, ds, row));
   const dr = $("detail"), inf = info(id), T = S.data.proteins;
   ds = ds || proteinDataset();
   if (ds && row == null) { row = ds.protein.indexOf(id); if (row < 0) row = ds.ids.indexOf(id); }
@@ -882,7 +893,7 @@ function openProtein(id, tableRow, ds, row) {
   const acc = accession(id);
   dr.innerHTML = `<div class="dhead"><h2>${esc(inf.gene || entryName(id))} <span class="muted" style="font-weight:500">${esc(acc)}</span></h2><span class="spacer"></span><button class="btn sm icon ghost" data-a="close">${ICONS.close}</button></div>
     <p class="dsub">${esc(inf.description)}${inf.organism ? " · " + esc(inf.organism) : ""}${/^[A-Z0-9]{6,10}$/.test(acc) ? ` · <a href="https://www.uniprot.org/uniprotkb/${esc(acc)}" target="_blank" rel="noopener">UniProt</a>` : ""}</p>
-    <div class="facts" style="margin-bottom:12px">${T && tableRow != null ? fact("q-value", fmtP(col(T, "q")[tableRow])) + fact("Peptides", fmtInt(col(T, "peptides")[tableRow])) + fact("PSMs", fmtInt(col(T, "psms")[tableRow])) + (col(T, "coverage") ? fact("Coverage", fmtNum(col(T, "coverage")[tableRow], 1) + "%") : "") + (col(T, "members")[tableRow] > 1 ? fact("Group", esc(col(T, "group")[tableRow].split("/").map(accession).join(", "))) : "") : ""}${inf.length ? fact("Length", fmtInt(inf.length) + " aa") : ""}</div>
+    <div class="facts" style="margin-bottom:12px">${T && tableRow != null ? fact("q-value", fmtP(col(T, "q")[tableRow])) + fact("Peptides", fmtInt(col(T, "peptides")[tableRow])) + fact("PSMs", fmtInt(col(T, "psms")[tableRow])) + (col(T, "coverage") ? fact("Coverage", fmtNum(col(T, "coverage")[tableRow], 1) + "%") : "") + (col(T, "members")[tableRow] > 1 ? fact("Group", esc(col(T, "group")[tableRow].split("/").map(accession).join(", "))) : "") : ""}${inf.length ? fact("Length", fmtInt(inf.length) + " aa") : ""}${proteinFacts(T, tableRow, fact)}</div>
     ${inf.length && peps.length && pepCol("start") ? `<div class="covbar" id="covbar" title="Peptides at 1% FDR along the protein; modified residues as ticks"></div><div class="row muted" style="font-size:11.5px;justify-content:space-between;margin:2px 0 12px"><span>1</span><span>${fmtInt(inf.length)}</span></div>` : ""}
     <h3 style="font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.7px;margin-top:14px">Sequence</h3><div id="pseq"></div>
     <div id="fvals"></div><div id="fcmp"></div>
@@ -891,9 +902,17 @@ function openProtein(id, tableRow, ds, row) {
   dr.querySelector('[data-a="close"]').onclick = () => dr.classList.remove("on");
   const cb = dr.querySelector("#covbar");
   if (cb) {
-    const start = pepCol("start"), seq = pepCol("sequence"), pep = pepCol("peptide");
-    cb.innerHTML = peps.map(k => isNum(start[k]) ? `<i style="left:${(100 * (start[k] - 1) / inf.length).toFixed(2)}%;width:${Math.max(0.3, 100 * seq[k].length / inf.length).toFixed(2)}%" title="${esc(pep[k])} ${start[k]}-${start[k] + seq[k].length - 1}"></i>` : "").join("") +
-      peps.flatMap(k => isNum(start[k]) ? parsePeptide(pep[k]).map((r, x) => r.mod ? `<b style="left:${(100 * (start[k] - 1 + x) / inf.length).toFixed(2)}%" title="${esc(r.aa)}${start[k] + x} ${esc(r.mod)}"></b>` : "") : []).join("");
+    const start = pepCol("start"), seq = pepCol("sequence"), pep = pepCol("peptide"), cat = modCatalog();
+    // the peptides, and as ticks the modifications the sequence view's legend draws
+    const drawBar = () => {
+      cb.innerHTML = peps.map(k => isNum(start[k]) ? `<i style="left:${(100 * (start[k] - 1) / inf.length).toFixed(2)}%;width:${Math.max(0.3, 100 * seq[k].length / inf.length).toFixed(2)}%" title="${esc(pep[k])} ${start[k]}-${start[k] + seq[k].length - 1}"></i>` : "").join("") +
+        peps.flatMap(k => isNum(start[k]) ? parsePeptide(pep[k]).flatMap((r, x) => residueMods(r).map(m => {
+          const e = cat.entry(m.tag, r.aa, m.term);
+          return modShown(e) ? `<b style="left:${(100 * (start[k] - 1 + x) / inf.length).toFixed(2)}%;background:${modColor(e)}" title="${esc(r.aa)}${start[k] + x} ${esc(modLabel(e, r.aa))}"></b>` : "";
+        })) : []).join("");
+    };
+    drawBar();
+    onModsChange(cb, drawBar);
   }
   renderSequenceView(dr.querySelector("#pseq"), id);
   if (ds && row != null && row >= 0) { featureValues(dr.querySelector("#fvals"), ds, row); featureComparisons(dr.querySelector("#fcmp"), ds, row); }
@@ -904,13 +923,23 @@ function openProtein(id, tableRow, ds, row) {
       columns: [{ key: "pep", label: "Peptide", width: "minmax(180px, 2fr)", value: k => pepCol("peptide")[k], html: k => peptideHtml(pepCol("peptide")[k]) },
         { key: "start", label: "Start", width: "64px", num: true, value: k => start ? start[k] : NaN, html: k => start && isNum(start[k]) ? fmtInt(start[k]) : "–" },
         { key: "psms", label: "PSMs", width: "58px", num: true, value: k => pepCol("psms")[k] },
-        { key: "q", label: "q", width: "74px", num: true, value: k => pepCol("q")[k], html: k => fmtP(pepCol("q")[k]) }],
+        { key: "q", label: "q", width: "74px", num: true, value: k => pepCol("q")[k], html: k => fmtP(pepCol("q")[k]) },
+        ...(pepCol("quant") ? [{ key: "quant", label: "Quant", width: "60px", value: k => quantFor(pepCol("quant")[k], id) ? 1 : 0,
+          title: "Whether the peptide counts for this protein's quantity",
+          html: k => quantFor(pepCol("quant")[k], id) ? `<span class="okmark" title="Counts for this protein's quantity">✓</span>` : `<span class="faint" title="${pepCol("quant")[k] ? "Counts for " + esc(pepCol("quant")[k].split(";").map(geneOf).join(", ")) : "Not in a protein's quantity"}">–</span>` }] : [])],
       height: Math.min(300, peps.length * 30 + 10), rowHeight: 30, sortKey: "start", sortDir: 1, foot: n => `${n} peptides`,
       onClick: k => openPeptide(k),
     }).setRows(peps);
   }
 }
+/* whether a peptide's quantity (its `quant` proteins) counts for protein `id` */
+function quantFor(list, id) {
+  if (!list) return false;
+  const acc = accession(id);
+  return list.split(";").some(p => p === id || accession(p) === acc);
+}
 function openPeptide(k) {
+  detailOpened(() => openPeptide(k));
   const P = S.data.peptides, c = n => col(P, n), dr = $("detail");
   const pep = c("peptide")[k], prot = c("protein")[k];
   const ds = S.datasets.find(d => d.level === "peptide");
@@ -927,6 +956,7 @@ function openPeptide(k) {
   evidenceSection(dr.querySelector("#fev"), { kind: "peptide", peptide: pep }, peptideHtml(pep));
 }
 function openCrosslink(r) {
+  detailOpened(() => openCrosslink(r));
   const T = S.data.crosslinks, c = n => col(T, n), dr = $("detail");
   const pa = c("protein_a")[r], pb = c("protein_b")[r], sa = c("site_a")[r], sb = c("site_b")[r];
   const ds = S.datasets.find(d => d.level === "residue_pair");

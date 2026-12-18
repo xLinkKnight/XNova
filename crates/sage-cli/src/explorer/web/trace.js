@@ -24,7 +24,7 @@ RENDER.trace = sec => {
         <button class="btn primary" id="trgo">Trace</button></div>
       <div id="trout"></div></div>
     <div class="card glass" id="trspec" style="margin-top:14px;display:none"><div class="head"><h2 id="trspectitle">Spectrum</h2><span class="sub" id="trspecsub"></span><div class="right" id="trcands"></div></div>
-      <iframe id="trframe" title="The spectrum annotated with the peptide" style="width:100%;height:760px;border:1px solid var(--border);border-radius:var(--radius-s);background:var(--solid)"></iframe></div>
+      <div class="trwrap" title="Drag the bottom right corner to make it taller or shorter"><iframe id="trframe" title="The spectrum annotated with the peptide"></iframe></div></div>
     <div class="card glass" style="margin-top:14px"><div class="head"><h2>Diagnostic ions in a run</h2><span class="sub" id="dgsub"></span></div>
       <div class="row" style="align-items:end;gap:10px">
         <label class="field" style="min-width:220px"><span>Run</span><select class="input" id="dgrun">${S.runs.map(r => `<option value="${esc(r.file)}"${r.file === TRACE.diag.file ? " selected" : ""}>${esc(runSamples(r.index).length === 1 ? S.samples[runSamples(r.index)[0]].name + " · " + r.file : r.file)}</option>`).join("")}</select></label>

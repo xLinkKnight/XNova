@@ -28,6 +28,7 @@ use std::time::Instant;
 mod diagnostics;
 mod methods;
 mod parquet;
+mod properties;
 mod runs;
 mod tables;
 
@@ -47,6 +48,7 @@ const SCRIPTS: &[&str] = &[
     include_str!("explorer/web/stats.js"),
     include_str!("explorer/web/chart.js"),
     include_str!("explorer/web/table.js"),
+    include_str!("explorer/web/layout.js"),
     include_str!("explorer/web/design.js"),
     include_str!("explorer/web/pages.js"),
     include_str!("explorer/web/analysis.js"),
@@ -88,6 +90,9 @@ struct Data {
     sites: Option<tables::Table>,
     /// Protein id -> `[gene, description, organism, length, sequence]`
     protein_info: BTreeMap<String, tables::ProteinInfo>,
+    /// The search's fixed and variable modifications and labels, named, as
+    /// its peptides write them (for the page's legends and counts)
+    modifications: Vec<properties::ModInfo>,
     /// What was left out of the page, and why
     notes: Vec<String>,
     /// The search's diagnostics (scores, mass errors, maps, steps)
@@ -396,6 +401,15 @@ fn collect(dir: &Path, results: &Value) -> anyhow::Result<Data> {
     if let (Some(p), Some(pep)) = (proteins.as_mut(), peptides.as_mut()) {
         tables::coverage(p, pep, &fasta);
     }
+    // the groups' weights, isoelectric points and theoretical peptides; the
+    // peptides' lengths and modifications, by the search's own settings
+    if let Some(p) = proteins.as_mut() {
+        properties::protein_properties(p, &fasta, results);
+    }
+    let catalog = properties::Catalog::of(results);
+    if let Some(pep) = peptides.as_mut() {
+        properties::peptide_properties(pep, catalog.as_ref());
+    }
     log::info!("results explorer: read the results tables in {:.1} s", started.elapsed().as_secs_f32());
     let started = Instant::now();
     let diagnostics = diagnostics::collect(dir, &files);
@@ -435,6 +449,7 @@ fn collect(dir: &Path, results: &Value) -> anyhow::Result<Data> {
         crosslinks,
         sites,
         protein_info: fasta.info,
+        modifications: catalog.map(|c| c.mods).unwrap_or_default(),
         notes,
         diagnostics,
     })

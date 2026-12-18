@@ -482,7 +482,69 @@ pub fn peptides(dir: &Path, results: &Value) -> Option<Table> {
     }
     let leads: Vec<String> = table.text("proteins")?.iter().map(|g| lead(g).to_string()).collect();
     table.columns.insert(2, Column { name: "protein", values: Values::Text(leads) });
+    // the proteins each peptide's quantity counts for (empty: none)
+    if let (Some(quant), Some(seqs)) = (peptide_quant(dir, results), table.text("sequence")) {
+        let values = seqs.iter().map(|s| quant.get(s).cloned().unwrap_or_default()).collect();
+        table.columns.push(Column { name: "quant", values: Values::Text(values) });
+    }
     Some(table)
+}
+
+/// The proteins each peptide sequence's quantity counts for, `;`-separated:
+/// label-free, as the protein quantities chose their peptides
+/// (`lfq_settings.proteins.uniqueness`: its razor protein, only a unique
+/// peptide's protein, or every protein it maps to), when it has an intensity
+/// in a sample (`combined_peptide.tsv`); TMT, the proteins of its PSMs that
+/// TMT-Integrator used (`tmt_psms.tsv`). None without either table
+pub fn peptide_quant(dir: &Path, results: &Value) -> Option<HashMap<String, String>> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    let mut found = false;
+    if let Some(mut tsv) = Tsv::open(&dir.join("combined_peptide.tsv")) {
+        found = true;
+        let uniqueness = results["quant"]["lfq_settings"]["proteins"]["uniqueness"].as_str().unwrap_or("unique_razor").to_string();
+        let (seq, protein, mapped) = (tsv.col("Peptide Sequence"), tsv.col("Protein"), tsv.col("Mapped Proteins"));
+        let intensities: Vec<usize> = tsv
+            .headers()
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.ends_with(" Intensity") && !h.ends_with("MaxLFQ Intensity"))
+            .map(|(i, _)| i)
+            .collect();
+        while let Some(row) = tsv.next() {
+            if !intensities.iter().any(|&c| row.num(Some(c)) > 0.0) {
+                continue;
+            }
+            let others: Vec<&str> = row.text(mapped).split([',', ';']).map(str::trim).filter(|p| !p.is_empty()).collect();
+            let razor = row.text(protein);
+            let proteins: Vec<&str> = match uniqueness.as_str() {
+                "unique" if !others.is_empty() => Vec::new(),
+                "all" => std::iter::once(razor).chain(others).collect(),
+                _ => vec![razor],
+            };
+            let proteins: Vec<&str> = proteins.into_iter().filter(|p| !p.is_empty()).collect();
+            if !proteins.is_empty() {
+                out.insert(row.text(seq).to_string(), proteins.join(";"));
+            }
+        }
+    }
+    if let Some(mut tsv) = Tsv::open(&dir.join("tmt_psms.tsv")) {
+        found = true;
+        let (seq, protein, used) = (tsv.col("peptide"), tsv.col("protein"), tsv.col("used"));
+        while let Some(row) = tsv.next() {
+            if row.text(used) != "used" {
+                continue;
+            }
+            let entry = out.entry(row.text(seq).to_string()).or_default();
+            let p = row.text(protein);
+            if !p.is_empty() && !entry.split(';').any(|x| x == p) {
+                if !entry.is_empty() {
+                    entry.push(';');
+                }
+                entry.push_str(p);
+            }
+        }
+    }
+    found.then_some(out)
 }
 
 /// Localized modification sites: `sites.tsv` (localization), else the

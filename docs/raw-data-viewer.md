@@ -9,7 +9,7 @@
 - **A run:** a timsTOF run (`.d`, with the Windows folder picker) or a Thermo run (`.raw`, with the file picker), with its acquisition details and TIC; heat maps of RT × m/z, RT × 1/K0 or m/z × 1/K0 (Thermo: RT × m/z), binned from the raw ion events, with zoom, colour maps and contrast; DIA isolation windows in light blue; its spectra, stepped with the arrow keys; and the XIC, RT × 1/K0 map and mobilogram of any ion you click.
 - **A results folder** (**Open in raw data viewer**, or **Show in raw data** for the match picked on the [Annotated spectra](annotated-spectra.md) tab): its identifications drawn on the maps, coloured by kind.
 - **A match:** its precursor in its MS1 scan with the isolation window and the isotope envelope expected for its mass, the XIC of its isotopes, its mobilogram with the fitted ion mobility peak (timsTOF), its annotated MS2, and the other spectra of the same peptides.
-- **The results table:** every column of every result table, with a filter under each column, sorting, presets (such as XNova's 1% report), distributions and export.
+- **The results table:** every column of every result table, with a filter under each column, sorting, presets (such as XNova's 1% report), distributions and export; drag a column's title to move it and its right edge to resize it (double-click: its default width), kept for each table.
 - **Figures:** SVG, PDF and PNG of every panel, or of one of its graphs.
 
 ## Thermo runs (`.raw`)
@@ -42,7 +42,7 @@ Its best crosslink in its raw data: the precursor in its MS1 frame within its io
   <a href="images/rawview-timstof-match.png?raw=true"><img src="images/rawview-timstof-match.png" alt="The raw-data viewer in the dark theme on one crosslink of the timsTOF run: its precursor, isotope XIC, mobilogram and annotated MS2"></a>
 </p>
 
-The [results explorer](explorer.md#spectra) shows the same match panels for a peptide's PSMs and a crosslink's CSMs, beside their list. Under a linear peptide's annotated MS2, **What if…** annotates the same spectrum with another peptide or modification site, mirrored under it.
+The [results explorer](explorer.md#spectra) shows the same match panels for a peptide's PSMs and a crosslink's CSMs, beside their list.
 
 See [what XNova does](features.md#raw-data-viewer-timstof-and-thermo-runs-and-every-match-in-its-raw-data) for more.
 

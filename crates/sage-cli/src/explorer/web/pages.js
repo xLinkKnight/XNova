@@ -194,6 +194,7 @@ function batchOfRun(r) { const ss = runSamples(r); return ss.length ? sampleOf(s
 
 /* ---------- the run drawer ---------- */
 function openRun(r) {
+  detailOpened(() => openRun(r));
   const run = S.runs[r], d = $("detail"), ss = runSamples(r), used = runIncluded(r);
   const used2 = S.runs.filter(x => runIncluded(x.index));
   const rows = qcAvailable().map(m => {
@@ -306,7 +307,7 @@ RENDER.experiment = sec => {
   sec.innerHTML = `
     <div class="pagehead"><div><h1>Experiment</h1><p>What was measured, how, and how the samples are grouped. The design below can be changed here: every statistic follows it.</p></div></div>
     <div class="card glass"><div class="head"><h2>Overview</h2>${store.persistent ? "" : `<span class="pill warn" title="This browser does not let the page keep anything (a page opened inside another app, or private browsing): changes last until the page is closed">Changes are not kept</span>`}</div>
-      <div class="facts">${facts.map(([k, v]) => `<div class="fact"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("")}</div>
+      ${kvTable(facts)}
       ${(d.notes || []).map(n => `<p class="note">${esc(n)}</p>`).join("")}</div>
     <div class="card glass" id="expmethods"></div>
     <div class="card glass" id="expsearch"></div>
@@ -333,8 +334,7 @@ function renderMethods(host) {
   const lc = m.lc;
   const lcHost = host.querySelector("#mlc");
   if (lc && lc.gradient && lc.gradient.length > 1) {
-    lcHost.innerHTML = `<div class="facts" style="margin-bottom:10px">${[["LC system", lc.system], ["Run time", isNum(lc.run_time) ? fmtNum(lc.run_time, 0) + " min" : null], ["Flow", lc.flow], ["Column oven", lc.oven], ["Gradient pump", lc.pump]]
-      .filter(([, v]) => v).map(([k, v]) => `<div class="fact"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("")}</div><div id="mgrad"></div>`;
+    lcHost.innerHTML = `<div style="margin-bottom:10px">${kvTable([["LC system", lc.system], ["Run time", isNum(lc.run_time) ? fmtNum(lc.run_time, 0) + " min" : null], ["Flow", lc.flow], ["Column oven", lc.oven], ["Gradient pump", lc.pump]].filter(([, v]) => v))}</div><div id="mgrad"></div>`;
     const g = lc.gradient, end = Math.max(isNum(lc.run_time) ? lc.run_time : 0, g[g.length - 1][0]);
     const pts = [...g, ...(g[g.length - 1][0] < end ? [[end, g[g.length - 1][1]]] : [])];
     figure(lcHost.querySelector("#mgrad"), "lc-gradient", st => ({
@@ -344,11 +344,25 @@ function renderMethods(host) {
         { type: "points", data: g, x: p => p[0], y: p => p[1], fill: () => cssVar("--accent"), r: () => 0.9, tip: p => `<b>${fmtNum(p[0], 1)} min</b>: ${fmtNum(p[1], 1)} %B` }],
       csv: () => g.map(p => ({ minutes: p[0], percent_b: p[1] })),
     }));
-  } else lcHost.innerHTML = `<div class="empty">No LC gradient in this file's method${m.text ? " (the method text below may still describe it)" : ""}.</div>`;
+  } else {
+    // no gradient: what the method says of the LC, if anything, else the whole width to the MS method
+    const note = `No LC gradient in this file's method${m.text ? " (the method text below may still describe it)" : ""}.`;
+    const facts = lc ? [["LC system", lc.system], ["Run time", isNum(lc.run_time) ? fmtNum(lc.run_time, 0) + " min" : null], ["Flow", lc.flow], ["Column oven", lc.oven]].filter(([, v]) => v != null && v !== "") : [];
+    if (facts.length) lcHost.innerHTML = kvTable(facts) + `<p class="note">${esc(note)}</p>`;
+    else {
+      const half = lcHost.parentElement, grid = half.parentElement;
+      half.remove(); grid.classList.remove("g2");
+      host.querySelector("#mms").insertAdjacentHTML("beforebegin", `<p class="note" style="margin:0 0 8px">${esc(note)}</p>`);
+    }
+  }
   const msHost = host.querySelector("#mms");
   if (m.ms && m.ms.length) {
-    const sections = [...new Set(m.ms.map(f => f[0]))];
-    msHost.innerHTML = sections.map(s => `<div style="margin-bottom:10px"><div class="faint" style="font-size:11.5px;margin-bottom:5px">${esc(s)}</div><div class="facts">${m.ms.filter(f => f[0] === s).map(f => `<div class="fact"><div class="k">${esc(f[1])}</div><div class="v">${esc(f[2])}</div></div>`).join("")}</div></div>`).join("");
+    // the settings as rows, the scan types (Global, Full MS, dd-MS2 ...) as columns
+    const sections = [...new Set(m.ms.map(f => f[0]))], keys = [...new Set(m.ms.map(f => f[1]))];
+    const value = (sec, key) => { const f = m.ms.find(x => x[0] === sec && x[1] === key); return f ? f[2] : ""; };
+    msHost.innerHTML = sections.length <= 6
+      ? `<div class="dtwrap"><table class="dtable"><thead><tr><th>Setting</th>${sections.map(x => `<th>${esc(x)}</th>`).join("")}</tr></thead><tbody>${keys.map(k => `<tr><td class="k">${esc(k)}</td>${sections.map(x => `<td>${esc(value(x, k))}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
+      : sections.map(x => `<div style="margin-bottom:10px"><div class="faint" style="font-size:11.5px;margin-bottom:5px">${esc(x)}</div>${kvTable(m.ms.filter(f => f[0] === x).map(f => [f[1], f[2]]))}</div>`).join("");
   } else msHost.innerHTML = `<div class="empty">No MS settings could be read from this method.</div>`;
   const find = host.querySelector("#mfind");
   if (find) find.addEventListener("input", debounce(() => {
@@ -376,13 +390,21 @@ function renderSearchSettings(host) {
   const s = S.data.settings || {}, db = s.database || {}, enz = db.enzyme || {}, xl = s.crosslink, q = s.quant || {};
   const tol = t => !t ? "–" : t.ppm ? `${t.ppm[0]} to ${t.ppm[1]} ppm` : t.da ? `${t.da[0]} to ${t.da[1]} Da` : JSON.stringify(t);
   const site = k => ({ "[": "protein N-term", "]": "protein C-term", "^": "peptide N-term", "$": "peptide C-term" })[k] || k.replace(/^\[/, "protein N-term ").replace(/^\^/, "peptide N-term ");
-  const mods = o => Object.entries(o || {}).map(([k, v]) => `${site(k)} ${[].concat(v).map(x => (x > 0 ? "+" : "") + x).join("/")}`).join(", ") || "none";
+  // a modification as configured: a mass, or { mass, name, ... }
+  const mass = x => x && typeof x === "object" ? x.mass : x, named = x => x && typeof x === "object" && x.name ? x.name + " " : "";
+  const mods = o => Object.entries(o || {}).map(([k, v]) => `${site(k)} ${[].concat(v).map(x => named(x) + (mass(x) > 0 ? "+" : "") + mass(x)).join("/")}`).join(", ") || "none";
+  // as the page names them (the search's own list), else as configured
+  const modList = kind => { const l = (S.data.modifications || []).filter(m => m.kind === kind); return l.length ? l.map(m => `${modLabel(m)} ${m.mass > 0 ? "+" : ""}${fmtNum(m.mass, 4)}`).join(", ") : null; };
+  const rule = e => `cleaves after ${e.cleave_at}${e.restrict ? ", not before " + e.restrict : ""}${e.c_terminal === false ? " (N-terminal)" : ""}`;
+  const enzyme = !db.enzyme ? "cleaves after KR, not before P (the default)"
+    : Array.isArray(enz.enzymes) && enz.enzymes.length ? enz.enzymes.map(e => typeof e === "string" ? e : rule(e)).join(" + ")
+    : enz.cleave_at === "" ? "none (non-specific)" : enz.cleave_at === "$" ? "none (whole proteins)" : rule({ ...enz, cleave_at: enz.cleave_at == null ? "KR" : enz.cleave_at });
   const fasta = String(db.fasta || "").split(/[\\/]/).pop();
   const facts = [
     ["Protein database", fasta || "–"], ["Decoys", db.generate_decoys === false ? "from the database" : `generated (${db.decoy_tag || "rev_"})`],
-    ["Enzyme", enz.cleave_at ? `cleaves after ${enz.cleave_at}${enz.restrict ? ", not before " + enz.restrict : ""}${enz.c_terminal === false ? " (N-terminal)" : ""}` : "none (non-specific)"],
+    ["Enzyme", enzyme],
     ["Missed cleavages", enz.missed_cleavages], ["Peptide length", enz.min_len != null ? `${enz.min_len} to ${enz.max_len}` : null], ["Semi-specific", enz.semi_enzymatic ? "yes" : null],
-    ["Fixed modifications", mods(db.static_mods)], ["Variable modifications", mods(db.variable_mods)], ["Max. variable per peptide", db.max_variable_mods],
+    ["Fixed modifications", modList("fixed") || mods(db.static_mods)], ["Variable modifications", modList("variable") || mods(db.variable_mods)], ["Labels", modList("label")], ["Max. variable per peptide", db.max_variable_mods],
     ["Precursor tolerance", tol(s.precursor_tol)], ["Fragment tolerance", tol(s.fragment_tol)], ["Precursor charges", s.precursor_charge ? s.precursor_charge.join(" to ") : null],
     ["Isotope errors", s.isotope_errors ? s.isotope_errors.join(" to ") : null], ["Fragment ions", (db.ion_kinds || []).join(", ")], ["Protein groups", s.protein_grouping === false ? "off" : "on"],
     ...(xl ? [["Crosslinker", String(xl.reagent || (xl.mass ? xl.mass + " Da" : "custom")).toUpperCase()], ["Linked residues", xl.residues], ["Crosslink search", xl.backend], ["Precursors", xl.precursors]] : []),
@@ -390,7 +412,7 @@ function renderSearchSettings(host) {
     ...(q.tmt ? [["TMT", String(q.tmt)]] : []),
   ].filter(([, v]) => v != null && v !== "");
   host.innerHTML = `<div class="head"><h2>Search settings</h2><span class="sub">XNova ${esc(S.data.xnova)}</span></div>
-    <div class="facts">${facts.map(([k, v]) => `<div class="fact"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("")}</div>
+    ${kvTable(facts)}
     <details style="margin-top:12px"><summary class="muted" style="cursor:pointer;font-size:13px">Every setting (results.json)</summary><pre class="method">${esc(JSON.stringify(s, null, 2))}</pre></details>`;
 }
 
@@ -506,6 +528,7 @@ RENDER.proteins = sec => {
   const T = S.data.proteins, n = tableLength(T);
   if (!n) { sec.innerHTML = `<div class="card glass"><div class="empty">No protein table in these results.</div></div>`; return; }
   const prot = col(T, "protein"), grp = col(T, "group"), q = col(T, "q"), pep = col(T, "peptides"), upep = col(T, "unique_peptides"), psms = col(T, "psms"), cov = col(T, "coverage"), members = col(T, "members");
+  const mw = col(T, "mw"), pI = col(T, "pi"), theo = col(T, "theoretical_peptides");
   const ds = proteinDataset(), cmp = activeComparison(), res = cmp && (dataset(cmp.dataset) || {}).level === "protein" ? compareResult(cmp) : null;
   const rowOf = ds ? new Map(ds.ids.map((id, i) => [id, i])) : new Map();
   const leadRow = ds ? new Map(ds.protein.map((p, i) => [p, i])) : new Map();
@@ -531,6 +554,12 @@ RENDER.proteins = sec => {
     { key: "pep", label: "Peptides", width: "78px", num: true, value: r => pep[r.i], html: r => `${fmtInt(pep[r.i])}${upep && upep[r.i] !== pep[r.i] ? ` <span class="faint">(${fmtInt(upep[r.i])})</span>` : ""}` },
     { key: "psms", label: "PSMs", width: "70px", num: true, value: r => psms[r.i], html: r => fmtInt(psms[r.i]) },
     ...(cov ? [{ key: "cov", label: "Coverage", width: "118px", value: r => cov[r.i], html: r => isNum(cov[r.i]) ? `<span class="bar"><i style="width:${Math.min(100, cov[r.i])}%"></i></span> ${fmtNum(cov[r.i], 0)}%` : "–", csv: r => cov[r.i] }] : []),
+    ...(mw ? [{ key: "mw", label: "MW (kDa)", width: "84px", num: true, value: r => mw[r.i], html: r => isNum(mw[r.i]) ? fmtNum(mw[r.i], 1) : "–", csv: r => mw[r.i],
+      title: "Molecular weight of the group's first protein in kDa, from its sequence: average masses, no modifications (as UniProt gives it)" }] : []),
+    ...(pI ? [{ key: "pi", label: "pI", width: "58px", num: true, value: r => pI[r.i], html: r => isNum(pI[r.i]) ? fmtNum(pI[r.i], 2) : "–", csv: r => pI[r.i],
+      title: "Isoelectric point of the group's first protein, from its sequence (Bjellqvist's pK values, as ExPASy's Compute pI/Mw)" }] : []),
+    ...(theo ? [{ key: "theo", label: "Theoretical peptides", width: "92px", num: true, value: r => theo[r.i], html: r => isNum(theo[r.i]) ? fmtInt(theo[r.i]) : "–", csv: r => theo[r.i],
+      title: "Theoretical peptides of the group's first protein: its digest by the search's enzyme with no missed cleavage, at the search's peptide lengths, each sequence once" }] : []),
     ...(ds ? [{ key: "nq", label: "Quantified", width: "92px", num: true, value: r => r.qr == null ? NaN : quantCount(ds, r.qr), html: r => r.qr == null ? "–" : `${quantCount(ds, r.qr)}/${ds.m}` }] : []),
     ...(res && res.ok ? [
       { key: "fc", label: "log2 FC", width: "78px", num: true, value: r => r.qr == null ? NaN : res.fc[r.qr], html: r => r.qr == null ? "–" : fmtNum(res.fc[r.qr], 2) },
@@ -539,7 +568,7 @@ RENDER.proteins = sec => {
     ] : []),
   ];
   PROT.table = new VTable(sec.querySelector("#ptable"), {
-    columns: cols, height: Math.max(360, innerHeight - 280), sortKey: res && res.ok ? "cq" : "psms", sortDir: res && res.ok ? 1 : -1, csvName: "proteins",
+    id: "proteins", columns: cols, height: Math.max(360, innerHeight - 280), sortKey: res && res.ok ? "cq" : "psms", sortDir: res && res.ok ? 1 : -1, csvName: "proteins",
     foot: (shown, total) => `${fmtInt(shown)} of ${fmtInt(total)} protein groups<span class="spacer"></span><button class="btn sm ghost" data-csv>CSV</button>`,
     onClick: r => openProtein(prot[r.i], r.i),
   });
@@ -579,25 +608,35 @@ RENDER.peptides = sec => {
   const T = S.data.peptides, n = tableLength(T);
   if (!n) { sec.innerHTML = `<div class="card glass"><div class="empty">No peptide table in these results.</div></div>`; return; }
   const pep = col(T, "peptide"), prot = col(T, "protein"), charges = col(T, "charges"), mc = col(T, "missed_cleavages"), psms = col(T, "psms"), q = col(T, "q"), score = col(T, "score"), rt = col(T, "rt"), mz = col(T, "mz"), seq = col(T, "sequence"), start = col(T, "start");
+  const len = col(T, "length"), vmods = col(T, "variable_mods"), fmods = col(T, "fixed_mods");
   sec.innerHTML = `
     <div class="pagehead"><div><h1>Peptides</h1><p>${fmtInt(n)} peptides at 1% FDR; modified residues in colour.</p></div></div>
     <div class="card glass"><div class="row" style="margin-bottom:12px">
       <input class="input" id="peq" placeholder="Sequence, gene or protein; /regex/" style="width:min(420px,100%)" value="${esc(PEP.q)}">
       <label class="check"><input type="checkbox" id="pemods"${PEP.mods ? " checked" : ""}> Modified only</label></div><div id="petable"></div></div>`;
+  const quant = col(T, "quant");
   const cols = [
     { key: "pep", label: "Peptide", width: "minmax(220px, 2.6fr)", value: r => pep[r], html: r => peptideHtml(pep[r]), csv: r => pep[r] },
     { key: "gene", label: "Protein", width: "minmax(110px, 1fr)", value: r => geneOf(prot[r]), html: r => `<b>${esc(geneOf(prot[r]))}</b> <span class="faint mono">${esc(accession(prot[r]))}</span>` },
     { key: "start", label: "Position", width: "76px", num: true, value: r => start ? start[r] : NaN, html: r => start && isNum(start[r]) ? fmtInt(start[r]) : "–" },
     { key: "z", label: "Charges", width: "70px", value: r => charges[r] },
     { key: "mc", label: "Missed", width: "62px", num: true, value: r => mc[r] },
+    ...(len ? [{ key: "len", label: "Residues", width: "70px", num: true, value: r => len[r], title: "The peptide's length: its residues" }] : []),
+    ...(vmods ? [{ key: "vmods", label: "Variable mods", width: "70px", num: true, value: r => vmods[r],
+      title: `Variable modifications on the peptide: ${modNames("variable") || "the search's variable ones"}, and any other it carries (a crosslinker's monolink); labels are not counted` }] : []),
+    ...(fmods ? [{ key: "fmods", label: "Fixed mods", width: "70px", num: true, value: r => fmods[r],
+      title: `Fixed modifications on the peptide: ${modNames("fixed") || "the search's static ones"}` }] : []),
     { key: "psms", label: "PSMs", width: "64px", num: true, value: r => psms[r], html: r => fmtInt(psms[r]) },
     { key: "q", label: "q-value", width: "84px", num: true, value: r => q[r], html: r => fmtP(q[r]) },
     { key: "score", label: "Score", width: "70px", num: true, value: r => score[r], html: r => fmtNum(score[r], 1) },
     { key: "rt", label: "RT (min)", width: "72px", num: true, value: r => rt[r], html: r => fmtNum(rt[r], 2) },
     { key: "mz", label: "m/z", width: "86px", num: true, value: r => mz[r], html: r => fmtNum(mz[r], 4) },
+    ...(quant ? [{ key: "quant", label: "Quant", width: "64px", value: r => quant[r] ? 1 : 0, csv: r => quant[r],
+      title: "Whether the peptide's quantity counts for a protein's (label-free: the protein quantities' peptides, by the search's uniqueness rule; TMT: a PSM TMT-Integrator used)",
+      html: r => quant[r] ? `<span class="okmark" title="Counts for ${esc(quant[r].split(";").map(p => geneOf(p) + " " + accession(p)).join(", "))}">✓</span>` : `<span class="faint" title="Not in a protein's quantity">–</span>` }] : []),
   ];
   PEP.table = new VTable(sec.querySelector("#petable"), {
-    columns: cols, height: Math.max(360, innerHeight - 280), sortKey: "psms", sortDir: -1, csvName: "peptides",
+    id: "peptides", columns: cols, height: Math.max(360, innerHeight - 280), sortKey: "psms", sortDir: -1, csvName: "peptides",
     foot: (shown, total) => `${fmtInt(shown)} of ${fmtInt(total)} peptides<span class="spacer"></span><button class="btn sm ghost" data-csv>CSV</button>`,
     onClick: r => openPeptide(r),
   });
@@ -654,6 +693,11 @@ RENDER.crosslinks = sec => {
     layers: [{ type: "bars", data: runs, x: r => r.file, y: r => r.metrics.csms || 0, fill: r => runColor(r.index), opacity: r => runIncluded(r.index) ? 1 : 0.35, tip: r => `<b>${esc(r.file)}</b><br>${fmtInt(r.metrics.csms)} CSMs, ${fmtInt(r.metrics.crosslinks)} crosslinks`, click: r => openRun(r.index) }],
     csv: () => runs.map(r => ({ run: r.file, csms: r.metrics.csms, crosslinks: r.metrics.crosslinks })),
   }));
+  // each crosslink's row of the residue-pair quantities (as its details find it)
+  const xlds = S.datasets.find(d => d.level === "residue_pair");
+  const xlrow = xlds ? new Map(xlds.ids.map((id, k) => [id, k])) : null;
+  const site1 = v => String(v || "").replace(/[^0-9;]/g, "").split(";")[0];
+  const xlq = xlrow ? r => { const x = xlrow.get(`${pa[r]}:${site1(sa[r])} - ${pb[r]}:${site1(sb[r])}`); return x != null ? x : xlrow.get(`${pb[r]}:${site1(sb[r])} - ${pa[r]}:${site1(sa[r])}`); } : null;
   const cols = [
     { key: "conf", label: "Confidence", width: "92px", value: r => conf[r], html: r => conf[r] ? `<span class="pill ${conf[r] === "High" ? "ok" : conf[r] === "Medium" ? "info" : "warn"}">${esc(conf[r])}</span>` : "" },
     { key: "q", label: "q-value", width: "80px", num: true, value: r => q[r], html: r => fmtP(q[r]) },
@@ -665,6 +709,7 @@ RENDER.crosslinks = sec => {
     { key: "score", label: "Score", width: "70px", num: true, value: r => score[r], html: r => fmtNum(score[r], 1) },
     { key: "files", label: "Runs", width: "58px", num: true, value: r => files[r] },
     ...(topo ? [{ key: "topo", label: "Topology", width: "84px", value: r => topo[r] }] : []),
+    ...(xlq ? [{ key: "nq", label: "Quantified", width: "92px", num: true, value: r => xlq(r) == null ? NaN : quantCount(xlds, xlq(r)), html: r => xlq(r) == null ? "–" : `${quantCount(xlds, xlq(r))}/${xlds.m}`, title: "Samples with a quantity of its residue pair (label-free crosslink quantification)" }] : []),
   ];
   XL.table = new VTable(sec.querySelector("#xtable"), {
     columns: cols, height: Math.max(360, innerHeight - 300), sortKey: "q", sortDir: 1, csvName: "crosslinks",

@@ -70,6 +70,9 @@ function evidenceColumns(ev, compact) {
     ...(compact ? [] : [{ key: "ppm", label: "ppm", width: "50px", num: true, value: e => e.ppm, html: e => fmtNum(e.ppm, 1), title: "Precursor mass error (ppm)" }]),
     { key: "score", label: "Score", width: compact ? "50px" : "54px", num: true, value: e => e.score, html: e => fmtNum(e.score, 1), title: "Hyperscore" },
     { key: "q", label: "q", width: "60px", num: true, value: e => e.spectrum_q, html: e => fmtP(e.spectrum_q), title: "Spectrum q-value (faded above 1%)" },
+    ...(ev.rows.some(e => e.quant != null) ? [{ key: "quant", label: "Quant", width: compact ? "52px" : "minmax(70px, .9fr)", value: e => e.quant === "used" ? 1 : 0, csv: e => e.quant,
+      title: "Whether the quantification used the match (label-free: it placed its run's peak; TMT: TMT-Integrator used its reporter ions), or why not",
+      html: e => e.quant === "used" ? `<span class="okmark" title="Used for the quantity">✓</span>` : `<span class="faint" title="${esc(e.quant || "")}">${compact ? "–" : esc(e.quant || "–")}</span>` }] : []),
   ];
 }
 
@@ -113,8 +116,10 @@ function evidenceWindow() {
       <button class="btn sm" data-a="next" title="The spectrum below in the list (↓)">↓</button>
       <button class="btn sm icon ghost" data-a="close" title="Close (Esc)">${ICONS.close}</button></div>
     <div class="evbody"><div class="evside"><div class="evlist"></div><p class="note" id="evnote"></p></div>
+      <div class="edge edge-x evsplit" title="Drag to widen or narrow the list; double-click: as it was"></div>
       <div class="evmain"><iframe id="evframe" title="The spectrum in its raw data"></iframe><div id="evruns" class="evruns hidden"></div></div></div></div>`;
   document.body.appendChild(scrim);
+  wireEvidenceSplit(scrim);
   scrim.addEventListener("mousedown", ev => { if (ev.target === scrim) closeEvidence(); });
   scrim.querySelector('[data-a="close"]').onclick = closeEvidence;
   scrim.querySelector('[data-a="prev"]').onclick = () => stepEvidence(-1);
@@ -130,6 +135,7 @@ function evidenceWindow() {
   return scrim;
 }
 function openEvidence(req, ev, row, title, mode) {
+  overlayOpened(() => openEvidence(req, ev, row, title, mode));
   const scrim = evidenceWindow();
   scrim.classList.remove("hidden");
   $("evtitle").innerHTML = title;
@@ -243,7 +249,7 @@ function drawRuns(host, d) {
     onClick: r => { const e = EVW.ev.rows.find(x => x.file === r.name); if (e) showEvidence(e); },
   }).setRows(runs);
 }
-function closeEvidence() { const s = $("evscrim"); if (s) s.classList.add("hidden"); }
+function closeEvidence() { const s = $("evscrim"); if (s && !s.classList.contains("hidden")) { s.classList.add("hidden"); overlayClosed(); } }
 /* the frame follows the page's theme */
 function evidenceTheme() {
   const w = $("evframe") && $("evframe").contentWindow;

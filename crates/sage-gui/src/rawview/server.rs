@@ -473,18 +473,49 @@ fn genesets_folder() -> Option<PathBuf> {
     Some(exe.parent()?.join("genesets")).filter(|d| d.is_dir())
 }
 
-/// The GMT files of the gene sets folder: name and size
-fn geneset_files() -> Vec<(String, u64)> {
-    let Some(dir) = genesets_folder() else { return Vec::new() };
-    let mut out: Vec<(String, u64)> = std::fs::read_dir(dir)
-        .map(|d| {
-            d.filter_map(|e| e.ok())
-                .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("gmt")))
-                .filter_map(|e| Some((e.file_name().to_str()?.to_string(), e.metadata().ok()?.len())))
-                .collect()
-        })
-        .unwrap_or_default();
-    out.sort();
+/// A gene set file of the gene sets folder, or of a folder in it (such as
+/// the `go` folder XNova ships)
+struct SetFile {
+    /// as the page names it: `reactome.gmt`, `go/HUMAN-uniprot.gaf.gz`
+    name: String,
+    path: PathBuf,
+    bytes: u64,
+    /// a GO annotation file's ontology
+    ontology: Option<PathBuf>,
+}
+
+/// The gene sets folder's collections, in it and in the folders in it: GMT
+/// files, and GO annotation files (GAF) that an ontology goes with (an .obo
+/// file beside them, in the gene sets folder, or in its `go` folder)
+fn geneset_files() -> Vec<SetFile> {
+    let Some(top) = genesets_folder() else { return Vec::new() };
+    let mut dirs = vec![(top.clone(), String::new())];
+    if let Ok(entries) = std::fs::read_dir(&top) {
+        let mut inner: Vec<(PathBuf, String)> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| Some((e.path(), format!("{}/", e.file_name().to_str()?))))
+            .collect();
+        inner.sort();
+        dirs.extend(inner);
+    }
+    let mut out = Vec::new();
+    for (dir, prefix) in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.filter_map(|e| e.ok()) {
+            let (Some(file), path) = (e.file_name().to_str().map(str::to_string), e.path()) else { continue };
+            if !path.is_file() {
+                continue;
+            }
+            let gmt = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("gmt"));
+            let ontology = if super::go::is_gaf(&file) { super::go::ontology_for(&path, &top) } else { None };
+            if gmt || ontology.is_some() {
+                let bytes = e.metadata().map(|m| m.len()).unwrap_or(0);
+                out.push(SetFile { name: format!("{prefix}{file}"), path, bytes, ontology });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
@@ -596,7 +627,7 @@ fn route(state: &State, parts: &[&str], params: &HashMap<String, String>, body: 
             };
             Ok(Reply::Json(folder_info(&folder)))
         }
-        // a spectrum annotated with any peptide: a match's what-if, a peptide traced by hand
+        // a spectrum annotated with any peptide: a peptide traced by hand
         ["results", id, "annotate"] => {
             let folder = get_folder(state, id)?;
             let text = |k: &str| params.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).ok_or_else(|| bad(format!("no {k}")));
@@ -668,18 +699,36 @@ fn route(state: &State, parts: &[&str], params: &HashMap<String, String>, body: 
             let run = open_run(state, &path).map_err(bad)?;
             Ok(Reply::Json(folder.diagnostic_scan(&run, &file, &ions, ppm, 200_000).map_err(bad)?))
         }
-        // the gene sets beside XNova (GMT files), for the explorer's pathway enrichment
+        // the gene sets beside XNova (GMT files, GO's files), for the explorer's pathway enrichment
         ["genesets"] => {
             let list: Vec<Value> = geneset_files()
                 .into_iter()
-                .map(|(name, bytes)| json!({"name": name, "bytes": bytes}))
+                .map(|f| {
+                    if f.ontology.is_none() {
+                        return json!({"name": f.name, "bytes": f.bytes});
+                    }
+                    // the organism: by GO's file name, else by the taxon of its first annotation
+                    let by_name = super::go::organism_of(&f.name, None);
+                    let taxon = if by_name.is_some() { None } else { super::go::first_taxon(&f.path) };
+                    let o = by_name.or_else(|| super::go::organism_of(&f.name, taxon.as_deref()));
+                    json!({"name": f.name, "bytes": f.bytes, "kind": "go", "code": o.map(|o| o.0), "taxon": o.map(|o| o.1.to_string()).or(taxon),
+                           "organism": o.map(|o| o.2), "common": o.map(|o| o.3)})
+                })
                 .collect();
             Ok(Reply::Json(json!({"folder": genesets_folder().map(|f| f.display().to_string()), "sets": list})))
         }
-        ["genesets", name] => {
-            let known = geneset_files().into_iter().any(|(n, _)| n == *name);
-            let path = genesets_folder().filter(|_| known).map(|f| f.join(name)).ok_or((404, format!("{name}: no such gene set file")))?;
-            let bytes = std::fs::read(&path).map_err(|e| (500, format!("{name}: {e}")))?;
+        ["genesets", rest @ ..] => {
+            let name = rest.join("/");
+            let file = geneset_files().into_iter().find(|f| f.name == name).ok_or((404, format!("{name}: no such gene set file")))?;
+            if let Some(obo) = &file.ontology {
+                // GO terms with their genes (climbed up the ontology); with
+                // {"genes": [...], "proteins": [[accession, gene], ...]} in
+                // the body, only the page's, named as the page names them
+                let page = super::go::PageGenes::from_json(&body_json(body));
+                let read = super::go::annotations(obo, &file.path).map_err(|e| (500, e))?;
+                return Ok(Reply::Json(read.to_json(&name, page.as_ref())));
+            }
+            let bytes = std::fs::read(&file.path).map_err(|e| (500, format!("{name}: {e}")))?;
             Ok(Reply::Bytes("text/plain; charset=utf-8", bytes, vec![]))
         }
         // an identification's chromatograms across every run
@@ -1225,6 +1274,8 @@ mod test {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("go.gmt"), "SET\tdesc\tA\tB\n").unwrap();
         std::fs::write(dir.join("notes.txt"), "not a gene set").unwrap();
+        // an annotation file is no collection without the ontology beside it
+        std::fs::write(dir.join("test.gaf"), super::super::go::tests::GAF).unwrap();
         std::env::set_var("XNOVA_GENESETS", &dir);
         let server = Server::start().unwrap();
         let (port, token) = (server.state.port, server.state.token.clone());
@@ -1233,10 +1284,37 @@ mod test {
         assert_eq!(list["sets"], json!([{"name": "go.gmt", "bytes": 13}]));
         let text = get(port, &format!("/api/genesets/go.gmt?t={token}"), &host, None);
         assert!(text.starts_with("HTTP/1.1 200") && text.ends_with("SET\tdesc\tA\tB\n"), "{text}");
-        for name in ["notes.txt", "..%2Fgo.gmt", "missing.gmt"] {
+        for name in ["notes.txt", "..%2Fgo.gmt", "missing.gmt", "test.gaf"] {
             assert!(get(port, &format!("/api/genesets/{name}?t={token}"), &host, None).starts_with("HTTP/1.1 404"), "{name}");
         }
+        // with the ontology: GO terms, every aspect, climbed up; only the genes asked for
+        std::fs::write(dir.join("go-basic.obo"), super::super::go::tests::OBO).unwrap();
+        let list = body(&get(port, &format!("/api/genesets?t={token}"), &host, None));
+        assert_eq!(list["sets"][1]["name"], "test.gaf");
+        assert_eq!(list["sets"][1]["kind"], "go");
+        assert_eq!((list["sets"][1]["code"].as_str(), list["sets"][1]["taxon"].as_str()), (Some("HUMAN"), Some("9606")), "the organism by its taxon");
+        let all = body(&get(port, &format!("/api/genesets/test.gaf?t={token}"), &host, None));
+        assert_eq!((all["kind"].as_str(), all["sets"].as_array().map(|s| s.len())), (Some("go"), Some(5)));
+        let some = body(&post(port, &format!("/api/genesets/test.gaf?t={token}"), &host, r#"{"genes": ["gen3"]}"#));
+        assert_eq!(some["sets"], json!([{"id": "GO:0000005", "name": "binding X", "aspect": "MF", "genes": ["GEN3"]}]));
         assert!(get(port, "/api/genesets", &host, None).starts_with("HTTP/1.1 403"));
+        // GO as XNova ships it: a folder of its own with its ontology; an
+        // organism by GO's file name; proteins found by their accession
+        let go = dir.join("go");
+        std::fs::create_dir_all(&go).unwrap();
+        std::fs::write(go.join("go-basic.obo"), super::super::go::tests::OBO).unwrap();
+        std::fs::write(go.join("MOUSE-uniprot.gaf"), super::super::go::tests::GAF.replace("taxon:9606", "taxon:10090")).unwrap();
+        std::fs::write(go.join("README.md"), "about").unwrap();
+        let list = body(&get(port, &format!("/api/genesets?t={token}"), &host, None));
+        let names: Vec<&str> = list["sets"].as_array().unwrap().iter().filter_map(|s| s["name"].as_str()).collect();
+        assert_eq!(names, vec!["go.gmt", "go/MOUSE-uniprot.gaf", "test.gaf"]);
+        assert_eq!(list["sets"][1]["organism"], "Mus musculus");
+        let mouse = body(&post(port, &format!("/api/genesets/go%2FMOUSE-uniprot.gaf?t={token}"), &host, r#"{"genes": ["MINE3"], "proteins": [["P3", "MINE3"]]}"#));
+        assert_eq!(mouse["sets"], json!([{"id": "GO:0000005", "name": "binding X", "aspect": "MF", "genes": ["MINE3"]}]));
+        assert_eq!((mouse["code"].as_str(), mouse["matched_by_accession"].as_u64()), (Some("MOUSE"), Some(1)));
+        for name in ["go%2FREADME.md", "go%2F..%2Fgo.gmt", "go%2Fgo-basic.obo"] {
+            assert!(get(port, &format!("/api/genesets/{name}?t={token}"), &host, None).starts_with("HTTP/1.1 404"), "{name}");
+        }
         std::env::remove_var("XNOVA_GENESETS");
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);

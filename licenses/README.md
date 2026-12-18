@@ -22,3 +22,7 @@ Methods and formats XNova reimplements without including their code:
 * The raw-data viewer's colour maps are ten samples each of matplotlib's viridis, inferno, magma and plasma (CC0, Nathaniel Smith and Stéfan van der Walt), cividis (Jamie Nuñez, Christopher Anderton and Ryan Renslow, PLOS ONE 2018) and Google's Turbo (Apache-2.0, Anton Mikhailov), and the classic hot, jet and greys ramps.
 
 Unimod's data and license are in `crates/sage-gui/assets/unimod/`; xiVIEW's are in the `xiview` folder of each release.
+
+Data each release ships beside the programs:
+
+* `genesets/go/`: the [Gene Ontology](https://geneontology.org) (CC BY 4.0, Gene Ontology Consortium) for the results explorer's enrichment: the ontology (`go-basic.obo`) and the annotation files of 25 organisms from the GO Consortium's release of 2026-08-05 ([doi:10.5281/zenodo.21844811](https://doi.org/10.5281/zenodo.21844811)), trimmed to what XNova reads. The folder's `README.md` names the files, says what was left out, and how to cite GO.
