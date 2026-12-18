@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// The tables the viewer offers, in this order, when the folder has them
-pub const TABLE_FILES: [&str; 7] = [
+pub const TABLE_FILES: [&str; 8] = [
     "crosslinks_FDRfiltered.sage.tsv",
     "crosslinks.sage.tsv",
     "crosslinks_unique.csv",
@@ -21,7 +21,41 @@ pub const TABLE_FILES: [&str; 7] = [
     "results.sage.tsv",
     "peptides.sage.tsv",
     "proteins.sage.tsv",
+    "lfq_long.tsv",
 ];
+
+/// One run of an identification's chromatograms across the runs
+#[derive(Clone, Debug)]
+pub struct XicRun {
+    pub file: String,
+    /// where it is now (none: not found)
+    pub path: Option<PathBuf>,
+    /// a run the viewer reads (`.d`, `.raw`)
+    pub readable: bool,
+    /// its label-free peak (`lfq_long.tsv`): intensity, MS2-confirmed or
+    /// matched between runs, apex, start and end
+    pub lfq: Option<Value>,
+    /// the retention times of its matches in this run (minutes)
+    pub ids: Vec<f64>,
+}
+
+/// An identification's chromatograms across the runs: its precursor (the
+/// best match's charge and m/z, and 1/K0) over one window for every run
+#[derive(Clone, Debug)]
+pub struct XicPlan {
+    pub kind: String,
+    pub mz: f64,
+    pub charge: u8,
+    pub im: Option<f64>,
+    /// minutes
+    pub window: (f64, f64),
+    pub runs: Vec<XicRun>,
+    /// where the label-free peaks come from, if any
+    pub source: Option<String>,
+}
+
+/// The chromatograms across runs share at most this long a window (minutes)
+const XIC_MAX_WINDOW: f64 = 10.0;
 
 /// A searched spectrum file and where it is now
 #[derive(Clone, Debug)]
@@ -79,6 +113,28 @@ fn url_to_path(text: &str) -> Option<PathBuf> {
 /// id's scan number
 fn spectrum_number(scan: &str) -> Option<usize> {
     scan.parse::<usize>().ok().or_else(|| sage_cloudpath::thermoraw::scan_number(scan).map(|n| n as usize))
+}
+
+/// An evidence list gives at most this many matches (the best)
+const EVIDENCE_MAX: usize = 2000;
+
+/// What makes CSMs one unique crosslink, as `crosslinks_unique.csv` groups
+/// them: a multivalent species, else the link type and both peptides with
+/// their link sites, in either order
+fn crosslink_key(table: &Table) -> impl Fn(usize) -> String + '_ {
+    let col = |n: &str| table.column(n);
+    let (species, kind) = (col("species"), col("link_type"));
+    let (pa, la, pb, lb) = (col("peptide_a"), col("link_a"), col("peptide_b"), col("link_b"));
+    move |r: usize| {
+        let v = |c: Option<usize>| c.map(|c| table.columns[c].text(r)).unwrap_or_default();
+        let s = v(species);
+        if !s.is_empty() {
+            return format!("species {s}");
+        }
+        let (a, b) = (format!("{}@{}", v(pa), v(la)), format!("{}@{}", v(pb), v(lb)));
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        format!("{} {lo} {hi}", v(kind))
+    }
 }
 
 /// m/z of a neutral mass at a charge
@@ -213,6 +269,214 @@ impl Folder {
         Some((name.to_string(), best))
     }
 
+    /// The rows of an identification's matches (see [`Folder::evidence`]):
+    /// its kind, the match table, and its rank-1 target rows, the lowest
+    /// spectrum q-value first, then the best score
+    fn evidence_rows(&self, request: &Value) -> Result<(String, Arc<Table>, Vec<usize>), String> {
+        let text = |k: &str| request.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let kind = text("kind");
+        let (table, candidates) = match kind.as_str() {
+            "peptide" => {
+                let peptide = text("peptide");
+                if peptide.is_empty() {
+                    return Err("no peptide".into());
+                }
+                let table = self.table("results.sage.tsv")?;
+                let col = table.column("peptide").ok_or("results.sage.tsv has no peptide column")?;
+                let rows = table.rows_with_text(col, &peptide);
+                (table, rows)
+            }
+            "crosslink" => {
+                let (file, scan) = (text("file"), text("scan"));
+                let table = self.table("crosslinks.sage.tsv")?;
+                let link = table.link.clone().ok_or("crosslinks.sage.tsv has no spectrum columns")?;
+                let first = |r: usize| (table.number(r, "label") != Some(1.0), table.number(r, "rank").unwrap_or(1.0) as i64);
+                let seed = table
+                    .rows_with_text(link.scan, &scan)
+                    .into_iter()
+                    .filter(|&r| table.columns[link.file].text(r) == file)
+                    .min_by_key(|&r| first(r))
+                    .ok_or_else(|| format!("{file} {scan}: not in crosslinks.sage.tsv"))?;
+                let rows: Vec<usize> = {
+                    let key = crosslink_key(&table);
+                    let wanted = key(seed);
+                    let (label, rank) = (table.column("label"), table.column("rank"));
+                    let rank1_target = |r: usize| {
+                        label.map(|c| table.columns[c].number(r)) == Some(1.0)
+                            && rank.map(|c| table.columns[c].number(r)).unwrap_or(1.0) == 1.0
+                    };
+                    (0..table.rows).filter(|&r| rank1_target(r) && key(r) == wanted).collect()
+                };
+                (table, rows)
+            }
+            other => return Err(format!("{other}: not a kind of identification")),
+        };
+        let col = |n: &str| table.column(n);
+        let num = |c: Option<usize>, r: usize| c.map(|c| table.columns[c].number(r)).filter(|v| v.is_finite());
+        let (label, rank, sq, score) = (col("label"), col("rank"), col("spectrum_q"), col("hyperscore"));
+        // rank-1 targets, the lowest spectrum q-value first, then the best score
+        let mut rows: Vec<usize> =
+            candidates.into_iter().filter(|&r| num(label, r) == Some(1.0) && num(rank, r).unwrap_or(1.0) == 1.0).collect();
+        rows.sort_by(|&a, &b| {
+            let (qa, qb) = (num(sq, a).unwrap_or(1.0), num(sq, b).unwrap_or(1.0));
+            qa.total_cmp(&qb).then(num(score, b).unwrap_or(0.0).total_cmp(&num(score, a).unwrap_or(0.0)))
+        });
+        Ok((kind, table, rows))
+    }
+
+    /// The chromatograms of an identification (as [`Folder::evidence`] takes
+    /// it) across every run: its best match's precursor, and each run's
+    /// label-free peak of a peptide when the search quantified it
+    pub fn xic_plan(&self, request: &Value) -> Result<XicPlan, String> {
+        let (kind, table, rows) = self.evidence_rows(request)?;
+        let best = *rows.first().ok_or("no match of it to trace")?;
+        let link = table.link.clone().ok_or("this table's rows do not point at spectra")?;
+        let charge = table.number(best, "charge").unwrap_or(2.0).clamp(1.0, 50.0) as u8;
+        let mz = table
+            .number(best, "calc_mz")
+            .or_else(|| table.number(best, "calcmass").map(|m| mz_of(m, charge)))
+            .ok_or("the match has no m/z")?;
+        let im = table.number(best, "ion_mobility").filter(|v| *v > 0.0);
+        let mut ids: HashMap<String, Vec<f64>> = HashMap::new();
+        for &r in &rows {
+            if let Some(rt) = table.number(r, "rt") {
+                ids.entry(table.columns[link.file].text(r)).or_default().push(rt);
+            }
+        }
+        // label-free: each run's peak, this precursor's (or the peptide's, every charge)
+        let mut lfq: HashMap<String, Value> = HashMap::new();
+        let mut source = None;
+        if kind == "peptide" && self.table_files.iter().any(|f| f == "lfq_long.tsv") {
+            let t = self.table("lfq_long.tsv")?;
+            let peptide = request.get("peptide").and_then(Value::as_str).unwrap_or("").trim();
+            if let (Some(pc), Some(fc)) = (t.column("peptide"), t.column("filename")) {
+                for r in t.rows_with_text(pc, peptide) {
+                    let z = t.number(r, "charge").unwrap_or(-1.0);
+                    if z > 0.0 && z as u8 != charge {
+                        continue;
+                    }
+                    let file = t.columns[fc].text(r);
+                    if z > 0.0 || !lfq.contains_key(&file) {
+                        lfq.insert(
+                            file,
+                            json!({
+                                "intensity": t.number(r, "intensity"), "ms2": t.number(r, "ms2_confirmed") == Some(1.0),
+                                "apex": t.number(r, "apex_rt"), "start": t.number(r, "rt_start"), "end": t.number(r, "rt_end"),
+                                "q": t.number(r, "extraction_q"),
+                            }),
+                        );
+                    }
+                }
+                source = Some("lfq_long.tsv".to_string());
+            }
+        }
+        // one window for every run: around each run's peak, else its matches
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied()
+        };
+        let mut centres: Vec<f64> = lfq.values().filter_map(|v| v["apex"].as_f64()).collect();
+        centres.extend(ids.iter().filter(|(f, _)| !lfq.contains_key(*f)).filter_map(|(_, v)| median(&mut v.clone())));
+        let edges: Vec<f64> = lfq.values().flat_map(|v| [v["start"].as_f64(), v["end"].as_f64()]).flatten().collect();
+        let all = centres.iter().chain(&edges).copied();
+        let (lo, hi) = all.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+        if !lo.is_finite() {
+            return Err("no retention time to trace around".into());
+        }
+        let (mut lo, mut hi) = (lo - 1.0, hi + 1.0);
+        if hi - lo > XIC_MAX_WINDOW {
+            let mid = median(&mut centres).unwrap_or((lo + hi) / 2.0);
+            (lo, hi) = (mid - XIC_MAX_WINDOW / 2.0, mid + XIC_MAX_WINDOW / 2.0);
+        }
+        let runs = self
+            .runs()
+            .into_iter()
+            .map(|r| XicRun {
+                lfq: lfq.get(&r.name).cloned(),
+                ids: ids.get(&r.name).cloned().unwrap_or_default(),
+                file: r.name,
+                path: r.path,
+                readable: r.tims,
+            })
+            .collect();
+        Ok(XicPlan { kind, mz, charge, im, window: (lo.max(0.0), hi), runs, source })
+    }
+
+    /// One run's chromatogram of a plan: the precursor's first three
+    /// isotopes, `ppm` either side (timsTOF: within 0.05 1/K0 of the best
+    /// match's), over the plan's window
+    pub fn xic_of(run: &Run, plan: &XicPlan, ppm: f64) -> Result<Value, String> {
+        let z = plan.charge.max(1) as f64;
+        let windows = (0..3)
+            .map(|k| plan.mz + k as f64 * NEUTRON / z)
+            .map(|c| (c - c * ppm * 1e-6, c + c * ppm * 1e-6))
+            .collect();
+        let request = TraceRequest {
+            windows,
+            level: Level::Ms1,
+            rt: (plan.window.0 * 60.0, plan.window.1 * 60.0),
+            frames: None,
+            im: if run.mobility { plan.im.map(|v| (v - 0.05, v + 0.05)) } else { None },
+            im_range: run.im_range,
+            im_bins: 1,
+            slice: None,
+            floor: 0.0,
+            precursor: None,
+            window_group: None,
+        };
+        // a view of the same run asked for meanwhile supersedes a trace: again
+        let traces = match run.traces(&request) {
+            Err(e) if e == "superseded" => run.traces(&request),
+            other => other,
+        }?;
+        let round = |v: f64| (v * 1e4).round() / 1e4;
+        Ok(json!({
+            "rt": traces.rt.iter().map(|s| round(s / 60.0)).collect::<Vec<_>>(),
+            "series": traces.xic.iter().map(|w| w.iter().map(|v| v.round()).collect::<Vec<_>>()).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// The evidence of an identification of the results explorer, best first:
+    /// the PSMs of a peptide (`{"kind": "peptide", "peptide": …}`, in Sage's
+    /// notation), or the CSMs of a unique crosslink, found from its best CSM
+    /// (`{"kind": "crosslink", "file": …, "scan": …}`: the CSMs of the same
+    /// peptides and link sites, or of the same multivalent species, as
+    /// `crosslinks_unique.csv` groups them). Rank-1 target matches at any
+    /// q-value, as rows of their match table (what the panels take), and
+    /// whether each run can be read
+    pub fn evidence(&self, request: &Value) -> Result<Value, String> {
+        let (kind, table, rows) = self.evidence_rows(request)?;
+        let link = table.link.clone().ok_or("this table's rows do not point at spectra")?;
+        let col = |n: &str| table.column(n);
+        let num = |c: Option<usize>, r: usize| c.map(|c| table.columns[c].number(r)).filter(|v| v.is_finite());
+        let (sq, score) = (col("spectrum_q"), col("hyperscore"));
+        let q = col(if kind == "peptide" { "peptide_q" } else { "crosslink_q" });
+        let (charge, rt, im, ppm) = (col("charge"), col("rt"), col("ion_mobility"), col("precursor_ppm"));
+        let accepted = rows.iter().filter(|&&r| num(sq, r).is_some_and(|v| v <= 0.01)).count();
+        let list: Vec<Value> = rows
+            .iter()
+            .take(EVIDENCE_MAX)
+            .map(|&r| {
+                json!({
+                    "row": r, "file": table.columns[link.file].text(r), "scan": table.columns[link.scan].text(r),
+                    "charge": num(charge, r), "rt": num(rt, r), "im": num(im, r), "score": num(score, r),
+                    "spectrum_q": num(sq, r), "q": num(q, r), "ppm": num(ppm, r),
+                })
+            })
+            .collect();
+        // whether the viewer can read each run: found, and a .d or .raw run
+        let runs = self.runs();
+        let files: std::collections::BTreeSet<&str> = list.iter().filter_map(|v| v["file"].as_str()).collect();
+        let status: Vec<Value> = files
+            .iter()
+            .map(|f| {
+                let run = runs.iter().find(|r| r.name == *f);
+                json!({"name": f, "found": run.is_some_and(|r| r.path.is_some()), "readable": run.is_some_and(|r| r.tims)})
+            })
+            .collect();
+        Ok(json!({"table": table.file, "kind": kind, "total": rows.len(), "accepted": accepted, "rows": list, "runs": status}))
+    }
+
     /// The identifications of one run, for the heat maps: rank-1 matches at
     /// their precursor (RT in minutes, m/z, 1/K0), with what they were
     /// identified as at 1%
@@ -290,6 +554,117 @@ impl Folder {
             intensity: s.intensity,
         };
         Ok(self.model.recalibrate(file, peaks))
+    }
+
+    /// A peptide traced by hand in a run: the XIC of its first three isotopes
+    /// over the whole run (timsTOF: within 0.05 1/K0 of `im`, if given), its
+    /// apex, and the MS2 spectra that isolated its m/z, nearest the apex first
+    pub fn trace_run(run: &Run, mz: f64, charge: u8, ppm: f64, im: Option<f64>) -> Result<Value, String> {
+        let z = charge.max(1) as f64;
+        let windows = (0..3).map(|k| mz + k as f64 * NEUTRON / z).map(|c| (c - c * ppm * 1e-6, c + c * ppm * 1e-6)).collect();
+        let request = TraceRequest {
+            windows,
+            level: Level::Ms1,
+            rt: (0.0, f64::MAX),
+            frames: None,
+            im: if run.mobility { im.map(|v| (v - 0.05, v + 0.05)) } else { None },
+            im_range: run.im_range,
+            im_bins: 1,
+            slice: None,
+            floor: 0.0,
+            precursor: None,
+            window_group: None,
+        };
+        let t = match run.traces(&request) {
+            Err(e) if e == "superseded" => run.traces(&request),
+            other => other,
+        }?;
+        let sum: Vec<f64> = (0..t.rt.len()).map(|i| t.xic.iter().map(|w| w[i]).sum()).collect();
+        let apex = sum.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i);
+        let apex_rt = apex.map(|i| t.rt[i] / 60.0);
+        // the MS2 spectra whose isolation window held the m/z
+        let mut found: Vec<(usize, f64)> = run
+            .windows
+            .iter()
+            .filter_map(|(&id, ws)| {
+                let w = ws.iter().find(|w| (w.isolation_mz - mz).abs() <= w.isolation_width / 2.0 + 0.01)?;
+                Some((id, run.frame(w.frame)?.rt / 60.0))
+            })
+            .collect();
+        let isolated = found.len();
+        if let Some(a) = apex_rt {
+            found.sort_by(|x, y| (x.1 - a).abs().total_cmp(&(y.1 - a).abs()));
+        }
+        // a long run: every 2nd, 3rd ... point (at most 3,000)
+        let step = (t.rt.len() / 3000).max(1);
+        let round = |v: f64| (v * 1e4).round() / 1e4;
+        Ok(json!({
+            "rt": t.rt.iter().step_by(step).map(|s| round(s / 60.0)).collect::<Vec<_>>(),
+            "series": t.xic.iter().map(|w| w.iter().step_by(step).map(|v| v.round()).collect::<Vec<_>>()).collect::<Vec<_>>(),
+            "apex": apex_rt, "apex_intensity": apex.map(|i| sum[i]),
+            "isolated": isolated,
+            "candidates": found.iter().take(8).map(|(id, rt)| json!({"scan": id.to_string(), "rt": round(*rt)})).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// Diagnostic ions in every MS2 spectrum of a run (as the search read
+    /// them): each ion's most intense peak within `ppm`, for the spectra that
+    /// hold any (at most `max` spectra read, for a minute)
+    pub fn diagnostic_scan(&self, run: &Run, file: &str, ions: &[f64], ppm: f64, max: usize) -> Result<Value, String> {
+        let start = std::time::Instant::now();
+        let mut ids: Vec<(usize, f64, f64)> = run
+            .windows
+            .iter()
+            .filter_map(|(&id, ws)| { let w = ws.first()?; Some((id, run.frame(w.frame)?.rt / 60.0, w.isolation_mz)) })
+            .collect();
+        ids.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let total = ids.len();
+        let mut rows = Vec::new();
+        let mut read = 0usize;
+        let mut stopped = false;
+        for &(id, rt, prec) in &ids {
+            if read >= max || start.elapsed().as_secs() >= 60 {
+                stopped = true;
+                break;
+            }
+            read += 1;
+            let Ok(peaks) = self.ms2_peaks(run, file, &id.to_string()) else { continue };
+            let tic: f64 = peaks.intensity.iter().map(|&v| v as f64).sum();
+            let hits: Vec<f64> = ions
+                .iter()
+                .map(|&ion| {
+                    let tol = ion * ppm * 1e-6;
+                    let from = peaks.mz.partition_point(|&m| m < ion - tol);
+                    peaks.mz[from..].iter().zip(&peaks.intensity[from..]).take_while(|(&m, _)| m <= ion + tol).map(|(_, &v)| v as f64).fold(0.0, f64::max)
+                })
+                .collect();
+            if hits.iter().any(|&v| v > 0.0) {
+                rows.push(json!([id.to_string(), (rt * 1e4).round() / 1e4, (prec * 1e4).round() / 1e4, tic.round(), hits]));
+            }
+        }
+        Ok(json!({"file": file, "ions": ions, "ppm": ppm, "spectra": total, "read": read, "stopped": stopped, "seconds": start.elapsed().as_secs_f64(), "rows": rows}))
+    }
+
+    /// A spectrum of a run annotated with any peptide (ProForma) at a charge:
+    /// what the match's panel would show for it (the what-if of the match
+    /// card, a peptide traced by hand)
+    pub fn annotate_scan(&self, run: &Run, file: &str, scan: &str, proforma: &str, charge: u8, model: Model) -> Result<Value, String> {
+        let peaks = self.ms2_peaks(run, file, scan)?;
+        let a = annotate(&peaks, proforma, charge.max(1), model, self.model.fragment_tol, None)?;
+        Ok(json!({
+            "proforma": a.proforma,
+            "precursor_mz": peaks.precursor_mz,
+            "explained_peaks": a.explained_peaks,
+            "explained_intensity": a.explained_intensity,
+            "peaks": a.peaks.iter().map(|p| {
+                let first = p.labels.first();
+                json!([p.mz, p.intensity,
+                       p.labels.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join(", "),
+                       first.map(|l| series_name(l.series)).unwrap_or_default(),
+                       first.map(|l| l.peptide).unwrap_or(0)])
+            }).collect::<Vec<_>>(),
+            "coverage": a.coverage.iter().map(|c| json!({"residues": c.residues, "n": c.n_term, "c": c.c_term})).collect::<Vec<_>>(),
+        }))
     }
 
     /// The panels of one PSM or CSM (a row of a table) in its raw data
@@ -531,6 +906,111 @@ impl Folder {
 mod test {
     use super::*;
     use std::time::Instant;
+
+    /// The chromatograms across runs of a peptide: its best match's charge
+    /// and m/z, each run's label-free peak (MS2 or matched between runs), the
+    /// runs' matches, one window around every peak
+    #[test]
+    fn chromatograms_across_runs_planned() {
+        let dir = std::env::temp_dir().join(format!("xnova-xic-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("results.json"), r#"{"mzml_paths": ["file:///C:/nowhere/a.raw", "file:///C:/nowhere/b.raw", "file:///C:/nowhere/c.raw"]}"#).unwrap();
+        std::fs::write(
+            dir.join("results.sage.tsv"),
+            "filename\tscannr\trank\tlabel\tpeptide\tproteins\tcharge\tcalc_mz\trt\thyperscore\tspectrum_q\tpeptide_q\n\
+             a.raw\t10\t1\t1\tPEPTIDEK\tP1\t3\t310.5\t20.0\t40\t0.001\t0.001\n\
+             a.raw\t11\t1\t1\tPEPTIDEK\tP1\t2\t465.2\t20.2\t30\t0.002\t0.001\n\
+             c.raw\t12\t1\t1\tPEPTIDEK\tP1\t2\t465.2\t21.5\t20\t0.003\t0.001\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("lfq_long.tsv"),
+            "peptide\tcharge\tproteins\tfilename\tintensity\tms2_confirmed\tapex_rt\trt_start\trt_end\textraction_q\n\
+             PEPTIDEK\t-1\tP1\ta.raw\t1000\t1\t20.1\t19.8\t20.4\t0.001\n\
+             PEPTIDEK\t-1\tP1\tb.raw\t800\t0\t20.6\t20.3\t20.9\t0.004\n\
+             OTHERK\t-1\tP2\ta.raw\t5\t1\t50\t49\t51\t0.001\n",
+        )
+        .unwrap();
+        let folder = Folder::load(&dir, 1).unwrap();
+        let plan = folder.xic_plan(&json!({"kind": "peptide", "peptide": "PEPTIDEK"})).unwrap();
+        assert_eq!((plan.charge, plan.mz), (3, 310.5), "the best match's charge and m/z");
+        assert_eq!(plan.source.as_deref(), Some("lfq_long.tsv"));
+        assert_eq!(plan.runs.len(), 3);
+        let run = |f: &str| plan.runs.iter().find(|r| r.file == f).unwrap();
+        assert_eq!(run("a.raw").lfq.as_ref().unwrap()["ms2"], true);
+        assert_eq!(run("b.raw").lfq.as_ref().unwrap()["ms2"], false, "matched between runs");
+        assert!(run("c.raw").lfq.is_none());
+        assert_eq!((run("a.raw").ids.len(), run("b.raw").ids.len(), run("c.raw").ids.len()), (2, 0, 1));
+        assert!(plan.window.0 <= 18.81 && plan.window.1 >= 22.49, "around every peak and match: {:?}", plan.window);
+        assert!(!run("a.raw").readable || run("a.raw").path.is_none(), "not found here");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The evidence of a peptide (its rank-1 target PSMs, the lowest
+    /// spectrum q-value first) and of a crosslink (its CSMs with the same
+    /// peptides and link sites, in either order; a loop-link's own)
+    #[test]
+    fn evidence_of_a_peptide_and_of_a_crosslink() {
+        let dir = std::env::temp_dir().join(format!("xnova-evidence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("results.json"), "{}").unwrap();
+        std::fs::write(
+            dir.join("results.sage.tsv"),
+            "filename\tscannr\trank\tlabel\tpeptide\tproteins\tcharge\trt\thyperscore\tspectrum_q\tpeptide_q\tprecursor_ppm\n\
+             a.raw\t10\t1\t1\tPEPTIDEK\tP1\t2\t10.5\t30\t0.002\t0.001\t1.5\n\
+             a.raw\t11\t1\t1\tPEPTIDEK\tP1\t3\t10.6\t40\t0.001\t0.001\t-0.5\n\
+             b.raw\t12\t1\t1\tPEPTIDEK\tP1\t2\t11.0\t20\t0.2\t0.001\t3\n\
+             b.raw\t13\t2\t1\tPEPTIDEK\tP1\t2\t11.1\t50\t0.001\t0.001\t0\n\
+             b.raw\t14\t1\t-1\tPEPTIDEK\trev_P1\t2\t11.2\t50\t0.5\t0.5\t0\n\
+             b.raw\t15\t1\t1\tPEPTIDEKK\tP1\t2\t11.3\t50\t0.001\t0.001\t0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crosslinks.sage.tsv"),
+            "filename\tscannr\trank\tlabel\tlink_type\tpeptide_a\tpeptide_b\tlink_a\tlink_b\tproteins_a\tproteins_b\tspecies\tcharge\trt\thyperscore\tspectrum_q\tcrosslink_q\tprecursor_ppm\n\
+             a.raw\t20\t1\t1\tcrosslink\tAKR\tBKR\t2\t2\tP1\tP2\t\t3\t20\t100\t0\t0\t1\n\
+             a.raw\t21\t1\t1\tcrosslink\tBKR\tAKR\t2\t2\tP2\tP1\t\t4\t21\t90\t0\t0\t1\n\
+             a.raw\t22\t1\t1\tcrosslink\tAKR\tBKR\t2\t1\tP1\tP2\t\t3\t22\t95\t0\t0\t1\n\
+             a.raw\t23\t1\t1\tloop\tAKKR\t\t2\t3\tP1\t\t\t3\t23\t80\t0\t0\t1\n\
+             a.raw\t24\t1\t-1\tcrosslink\tAKR\tBKR\t2\t2\tP1\trev_P2\t\t3\t24\t99\t0.3\t0.3\t1\n\
+             a.raw\t25\t2\t1\tcrosslink\tAKR\tBKR\t2\t2\tP1\tP2\t\t3\t25\t98\t0\t0\t1\n",
+        )
+        .unwrap();
+        let folder = Folder::load(&dir, 1).unwrap();
+        let scans = |ev: &Value| -> Vec<String> {
+            ev["rows"].as_array().unwrap().iter().map(|r| r["scan"].as_str().unwrap().to_string()).collect()
+        };
+
+        let ev = folder.evidence(&json!({"kind": "peptide", "peptide": "PEPTIDEK"})).unwrap();
+        assert_eq!(scans(&ev), ["11", "10", "12"], "rank-1 targets of this peptide only, the lowest spectrum q first");
+        assert_eq!((ev["total"].as_u64(), ev["accepted"].as_u64()), (Some(3), Some(2)));
+        assert_eq!(ev["table"], "results.sage.tsv");
+        let best = &ev["rows"][0];
+        assert_eq!((best["row"].as_u64(), best["charge"].as_f64(), best["ppm"].as_f64()), (Some(1), Some(3.0), Some(-0.5)));
+        assert_eq!(best["im"], Value::Null, "no ion mobility column");
+        // the runs: not found (results.json names none), so not readable
+        assert_eq!(ev["runs"].as_array().unwrap().len(), 2);
+        assert_eq!(ev["runs"][0], json!({"name": "a.raw", "found": false, "readable": false}));
+
+        // a crosslink from any of its CSMs: the same peptides and link sites, either way round
+        for seed in ["20", "21"] {
+            let ev = folder.evidence(&json!({"kind": "crosslink", "file": "a.raw", "scan": seed})).unwrap();
+            assert_eq!(scans(&ev), ["20", "21"], "the best score first at equal q");
+            assert_eq!(ev["table"], "crosslinks.sage.tsv");
+        }
+        let ev = folder.evidence(&json!({"kind": "crosslink", "file": "a.raw", "scan": "22"})).unwrap();
+        assert_eq!(scans(&ev), ["22"], "another link site is another crosslink");
+        let ev = folder.evidence(&json!({"kind": "crosslink", "file": "a.raw", "scan": "23"})).unwrap();
+        assert_eq!(scans(&ev), ["23"], "a loop-link");
+
+        assert!(folder.evidence(&json!({"kind": "crosslink", "file": "b.raw", "scan": "20"})).is_err());
+        assert!(folder.evidence(&json!({"kind": "peptide", "peptide": ""})).is_err());
+        assert!(folder.evidence(&json!({"kind": "protein", "protein": "P1"})).is_err());
+        assert_eq!(folder.evidence(&json!({"kind": "peptide", "peptide": "NOTHERE"})).unwrap()["total"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A real results folder (`XNOVA_RAWVIEW_RESULTS`, timsTOF or Thermo runs
     /// where the search read them): the panels of a CSM and of a linear PSM,

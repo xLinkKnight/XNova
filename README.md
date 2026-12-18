@@ -33,7 +33,7 @@ Download `XNova-vX.Y.Z-windows-x64.zip` from the [latest release](https://github
 | [Progress](docs/progress.md) | a search as it runs, its log and its report |
 | [Annotated spectra](docs/annotated-spectra.md) | annotated spectra, crosslink plots, protein networks, FDR figures and xiVIEW |
 | [Raw-data viewer](docs/raw-data-viewer.md) | timsTOF and Thermo runs, with every match on its raw data |
-| [Results explorer](docs/explorer.md) | `explorer.html`: the experiment, its methods and design, QC over acquisition time, and statistics with figures for publication, in your web browser |
+| [Results explorer](docs/explorer.md) | `explorer.html`: the experiment, its methods and design, QC over acquisition time, statistics (limma, vsn) with figures for publication, pathway enrichment, the search's diagnostics, and each peptide's and crosslink's spectra and chromatograms in their raw data, in your web browser |
 
 ## What XNova does
 

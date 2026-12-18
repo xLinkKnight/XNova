@@ -282,6 +282,22 @@ impl Table {
         self.columns.iter().position(|c| c.name == name)
     }
 
+    /// The rows whose column holds exactly this text (a text column: by its
+    /// codes, without reading the rows as text)
+    pub fn rows_with_text(&self, col: usize, value: &str) -> Vec<usize> {
+        let column = &self.columns[col];
+        match &column.data {
+            Data::Text { codes, dict } => {
+                let hit: Vec<bool> = dict.iter().map(|d| d == value).collect();
+                if !hit.contains(&true) {
+                    return Vec::new();
+                }
+                codes.iter().enumerate().filter(|(_, &c)| hit[c as usize]).map(|(r, _)| r).collect()
+            }
+            Data::Num(_) => (0..self.rows).filter(|&r| column.text(r) == value).collect(),
+        }
+    }
+
     fn test(&self, filter: &Filter) -> Result<Option<Test>, String> {
         let Some(c) = self.column(filter.col()) else { return Ok(None) };
         let column = &self.columns[c];
@@ -528,6 +544,25 @@ mod test {
         let t = Table::read(&path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         t
+    }
+
+    /// The rows holding exactly a text: by its codes in a text column, as
+    /// written in a number column
+    #[test]
+    fn rows_with_a_text() {
+        let t = table(
+            "filename\tscannr\tpeptide\n\
+             a.raw\t10\tPEPTIDEK\n\
+             a.raw\t11\tPEPTIDEKK\n\
+             b.raw\t12\tPEPTIDEK\n",
+            "text.sage.tsv",
+        );
+        let pep = t.column("peptide").unwrap();
+        assert_eq!(t.rows_with_text(pep, "PEPTIDEK"), vec![0, 2], "the whole text, not a part");
+        assert!(t.rows_with_text(pep, "PEPTIDE").is_empty());
+        let scan = t.column("scannr").unwrap();
+        assert!(t.columns[scan].is_number());
+        assert_eq!(t.rows_with_text(scan, "11"), vec![1]);
     }
 
     #[test]

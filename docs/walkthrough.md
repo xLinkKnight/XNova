@@ -42,7 +42,7 @@ Every search writes `explorer.html` into its output folder: one page that holds 
 
 - **Right after a search:** press **Open results explorer** in the bar at the bottom of the window (the Progress tab has the same button).
 - **Later, from XNova:** choose the results folder as the **Output folder** on the [Files](files.md) tab, then press **Open results explorer**. For a folder searched with an older XNova, or searched again since, XNova writes the explorer first, which takes a few seconds.
-- **Without XNova:** double-click `explorer.html` in the results folder, or send it to someone: it opens in any recent browser (Chrome or Edge 80, Firefox 113, Safari 16.4 or later) and holds everything it shows.
+- **Without XNova:** double-click `explorer.html` in the results folder, or send it to someone: it opens in any recent browser (Chrome or Edge 80, Firefox 113, Safari 16.4 or later) and holds everything it shows but the spectra, which XNova reads from the runs when it opens the page (step 6).
 - **From the command line:** `sage.exe --explorer <results folder>` writes it for a folder searched before.
 
 A very large experiment's page reads its tables from the `explorer` folder beside it instead of holding them; XNova opens it through its own local server (keep XNova open while you use it), and a double-clicked page asks you to choose that folder. See [large experiments](explorer.md#large-experiments).
@@ -53,7 +53,7 @@ The page opens on the **Overview**: the runs, what was identified and quantified
   <a href="images/explorer-overview.png?raw=true"><img src="images/explorer-overview.png" alt="The results explorer's Overview for the example: 12 runs, the identifications at 1% FDR, PSMs per run over acquisition time, two drifts that need attention, the HY vs H volcano plot and the samples' PCA"></a>
 </p>
 
-Whatever you change on the page (the design, comparisons, figures) is kept in your browser for this results folder and comes back when you open the page again. Each browser keeps its own changes; to give someone your design, export it (step 4).
+Whatever you change on the page (the design, comparisons, figures) is kept in your browser for this results folder and comes back when you open the page again. Each browser keeps its own changes, and so do the page XNova opens and the double-clicked file; to give someone your design, export it (step 4).
 
 ## 4. Check the experiment and its design
 
@@ -87,6 +87,12 @@ In the example, the HY runs identify more peptides than the H runs (the yeast pr
 
 **Proteins**, **Peptides** and (for crosslink searches) **Crosslinks** list the identifications at 1% FDR. Type in the filter, sort by any column, and click a row for its details: its values in every sample by condition, its comparisons and, for a protein, its **sequence view**.
 
+**Check the evidence.** When XNova opened the page, a peptide's details end with its **Spectra**: its PSMs in every run, best first. **Best spectrum**, or a click on one, opens it in its raw data: the annotated MS2, the precursor in its MS1 scan with the isolation window, and the chromatogram of its isotopes (for timsTOF runs also its ion mobility peak). ↑ and ↓ step through the PSMs, so a peptide can be checked run by run; Esc closes the window. A crosslink's details list its CSMs the same way. **Across runs** shows the peptide's chromatogram in all twelve runs, with the peak the quantification took in each and whether that run identified it or the value was matched between runs (here HY_4's). Under the spectrum, **What if…** tries the peptide with a modification moved to another residue. See [spectra](explorer.md#spectra) and [chromatograms across runs](explorer.md#chromatograms-across-runs).
+
+<p align="center">
+  <a href="images/explorer-spectra.png?raw=true"><img src="images/explorer-spectra.png" alt="The spectrum window of the explorer for a GAPDH peptide of the example: its PSMs in the twelve runs on the left, and the best one's annotated MS2, precursor and isotope chromatogram on the right"></a>
+</p>
+
 The sequence view maps the protein's peptides, modification sites and crosslinks onto its sequence. Colour it by coverage depth, abundance, shared or unique peptides, confidence (the best q-value), PTM localization or crosslink sites; hover a residue or peptide for its values, and click a peptide to open it. **Full width** shows it across the window, and **SVG** saves it.
 
 <p align="center">
@@ -112,6 +118,10 @@ In the example, HY vs H finds only 2 proteins changed at first: the yeast protei
 
 **Ratios**, below the results table, shows the distribution of the fold changes, by organism when the database has several: here the human proteins centred on zero and the yeast proteins far to the right.
 
+**Which test.** limma's moderated t-test (the **Test** setting) borrows strength from every protein's variance, which helps with few replicates; vsn or quantile normalization and MinProb or k-nearest-neighbour imputation are under **Normalization** and **Missing values**. With the yeast proteins absent from H, MinProb imputation lets them be tested: 420 up of 4,296 with limma. **Derived…** sums the modified peptides into proteins, or makes modification sites relative to their protein. See [comparisons](explorer.md#comparisons).
+
+**Pathways** then tests the changed genes against gene sets you import (a GMT file): see [pathway enrichment](explorer.md#pathway-enrichment).
+
 ### Compare several conditions
 
 **Across conditions**, on the same page, tests every protein over three or more conditions at once (one-way ANOVA or Kruskal-Wallis, Benjamini-Hochberg corrected) and draws the strongest as a heat map. Click conditions to include or leave them out of the test.
@@ -123,6 +133,8 @@ In the example, HY vs H finds only 2 proteins changed at first: the yeast protei
 <p align="center">
   <a href="images/explorer-pca.png?raw=true"><img src="images/explorer-pca.png" alt="The example's PCA: the six H samples and the six HY samples apart along the first component, each condition with its ellipse, and the proteins that weigh most in the first component"></a>
 </p>
+
+**Multidimensional scaling**, beside the PCA, places the samples as limma's plotMDS does.
 
 ### Check reproducibility and completeness
 

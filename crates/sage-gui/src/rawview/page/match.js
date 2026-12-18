@@ -15,6 +15,14 @@ class MatchView {
     this.mob = new Plot($("m-mob"), { xLabel: "1/K0 (V·s/cm²)", yLabel: "intensity", formatX: (v) => fmt(v, 4) });
     this.xic = new Plot($("m-xic"), { xLabel: "RT (min)", yLabel: "intensity", formatX: (v) => fmt(v, 3) });
     this.ms2 = new Plot($("m-ms2"), { xLabel: "m/z", yLabel: "intensity" });
+    // what-if: the same spectrum annotated with an edited peptide, mirrored under it (zooming together)
+    this.mirror = new Plot($("m-mirror"), { xLabel: "m/z", yLabel: "intensity", invert: true });
+    this.ms2.opts.onZoom = (v) => { if (this.mirror.data) { this.mirror.view = v.slice(); this.mirror.draw(); } };
+    this.mirror.opts.onZoom = (v) => { if (this.ms2.data) { this.ms2.view = v.slice(); this.ms2.draw(); } };
+    this.whatif = null;
+    $("w-go").addEventListener("click", () => this.annotateWhatIf());
+    $("w-proforma").addEventListener("keydown", (e) => { if (e.key === "Enter") this.annotateWhatIf(); });
+    $("w-reset").addEventListener("click", () => { if (this.panel) this.startWhatIf(this.panel); });
     this.panel = null;
     this.request = null;
     $("m-model").addEventListener("change", () => this.reload());
@@ -24,12 +32,15 @@ class MatchView {
   }
 
   async open(folderId, table, row) {
+    this.retrace = null;
     this.request = { folderId, table, row };
     await this.reload();
   }
 
   async reload() {
     if (!this.request) return;
+    // a spectrum traced by hand: annotated again (ion types), not a match's panels
+    if (this.request.row < 0) { if (this.retrace) await this.retrace(); return; }
     const { folderId, table, row } = this.request;
     const card = $("match-card");
     card.classList.add("shown");
@@ -40,14 +51,28 @@ class MatchView {
       const panel = await api(`results/${folderId}/panel?${query({ table, row, model: $("m-model").value, ppm: $("m-ppm").value })}`);
       if (token !== this.loading) return;
       if (panel.not_tims) {
-        $("m-title").textContent = panel.not_tims + " is not a timsTOF run: the raw-data viewer reads timsTOF (.d) runs only for now.";
+        $("m-title").textContent = panel.not_tims + " is neither a timsTOF (.d) nor a Thermo (.raw) run, the runs the raw-data viewer reads.";
         $("m-facts").append(el("p", { class: "muted", text: "Its annotated spectrum is on XNova's Annotated spectra tab." }));
         for (const p of [this.ms1, this.mob, this.xic, this.ms2]) p.clear("");
         return;
       }
       if (panel.missing_run) {
         $("m-title").textContent = panel.missing_run + " was not found where the search read it.";
-        $("m-facts").append(el("p", { class: "muted", text: "Use “Locate runs…” in the Results card to say where the runs are now." }));
+        if (EMBED) {
+          // no Results card here: the folder picker from this card
+          const note = el("p", { class: "muted", text: "Say which folder holds the runs now: XNova looks there, and in the folders inside it, for every run it did not find." });
+          const locate = el("button", { class: "solid", text: "Locate runs…" });
+          locate.onclick = async () => {
+            locate.disabled = true;
+            try {
+              const info = await api(`results/${folderId}/locate`, { method: "POST", body: {} });
+              if (!info.cancelled) { if (info.found) await this.reload(); else note.textContent = "No run of these results was found there."; }
+            } catch (e) { note.textContent = e.message; }
+            locate.disabled = false;
+          };
+          $("m-facts").append(note, locate);
+        }
+        else $("m-facts").append(el("p", { class: "muted", text: "Use “Locate runs…” in the Results card to say where the runs are now." }));
         for (const p of [this.ms1, this.mob, this.xic, this.ms2]) p.clear("");
         return;
       }
@@ -62,6 +87,8 @@ class MatchView {
 
   render(p) {
     const m = p.match;
+    // in a results explorer: no mobilogram for a run without ion mobility
+    if (EMBED) $("app").classList.toggle("nomob", !m.im);
     $("m-title").textContent = m.title;
     const pill = $("m-class");
     pill.textContent = m.class;
@@ -157,6 +184,8 @@ class MatchView {
         : `${fmtInt(p.ms2.explained_peaks)} of ${fmtInt(pk.length)} peaks explained (${fmt(p.ms2.explained_intensity * 100, 1)}% of the intensity). ${p.ms2.proforma}`;
     }
 
+    this.startWhatIf(p);
+
     // other spectra of the same match
     const ev = $("m-evidence");
     ev.innerHTML = "";
@@ -172,5 +201,86 @@ class MatchView {
     $("m-evidence-note").textContent = p.evidence.length
       ? `${p.evidence.length} target spectra of the same ${m.kind === "Linear" ? "peptide" : "peptides"} in the results (best first); click one to open it.`
       : "";
+  }
+
+  // ---- what-if ----
+  startWhatIf(p) {
+    const box = document.querySelector(".m-whatif");
+    const linear = p.match.kind === "Linear" && p.ms2 && p.ms2.proforma && !p.ms2.error;
+    box.classList.toggle("off", !linear);
+    if (!linear) return;
+    this.whatif = { pick: -1 };
+    $("w-proforma").value = p.ms2.proforma;
+    $("w-charge").value = p.match.charge;
+    this.drawSequence();
+    this.mirror.clear("Edit the peptide (or click a modified residue, then another one), then Annotate.");
+    $("w-note").textContent = "";
+  }
+
+  // ProForma, simply: an N-terminal [mod]-, residues with their [mods], a C-terminal -[mod]
+  parseProforma(text) {
+    const out = { nterm: "", res: [], cterm: "" };
+    let t = text.trim();
+    const n = t.match(/^((?:\[[^\]]+\])+)-/);
+    if (n) { out.nterm = n[1]; t = t.slice(n[0].length); }
+    const c = t.match(/-((?:\[[^\]]+\])+)$/);
+    if (c) { out.cterm = c[1]; t = t.slice(0, -c[0].length); }
+    const re = /([A-Z])((?:\[[^\]]+\])*)/g;
+    let m;
+    while ((m = re.exec(t))) out.res.push({ aa: m[1], mods: m[2] || "" });
+    return out;
+  }
+
+  joinProforma(p) {
+    return (p.nterm ? p.nterm + "-" : "") + p.res.map((r) => r.aa + r.mods).join("") + (p.cterm ? "-" + p.cterm : "");
+  }
+
+  drawSequence() {
+    const host = $("w-seq");
+    host.innerHTML = "";
+    const p = this.parseProforma($("w-proforma").value);
+    if (!p.res.length || /\/\//.test($("w-proforma").value)) return;
+    p.res.forEach((r, i) => {
+      const b = el("b", { class: (r.mods ? "mod" : "") + (i === this.whatif.pick ? " pick" : ""), title: r.aa + (i + 1) + (r.mods ? " " + r.mods : ""), text: r.aa });
+      b.onclick = () => {
+        const w = this.whatif;
+        if (w.pick < 0) { if (r.mods) { w.pick = i; this.drawSequence(); } return; }
+        if (w.pick === i) { w.pick = -1; this.drawSequence(); return; }
+        // the picked residue's modifications move here
+        p.res[i].mods += p.res[w.pick].mods;
+        p.res[w.pick].mods = "";
+        w.pick = -1;
+        $("w-proforma").value = this.joinProforma(p);
+        this.drawSequence();
+        this.annotateWhatIf();
+      };
+      host.append(b);
+    });
+  }
+
+  async annotateWhatIf() {
+    const p = this.panel;
+    if (!p || !this.request) return;
+    const proforma = $("w-proforma").value.trim(), charge = parseInt($("w-charge").value, 10) || p.match.charge;
+    if (!proforma) return;
+    this.drawSequence();
+    $("w-note").textContent = "Annotating…";
+    try {
+      const a = await api(`results/${this.request.folderId}/annotate?${query({ file: p.match.file, scan: p.match.scan, proforma, charge, model: $("m-model").value })}`);
+      const pk = a.peaks;
+      const x = pk.map((q) => q[0]), y = pk.map((q) => q[1]);
+      const colors = pk.map((q) => (q[3] ? seriesColor(q[3]) : "#b4b4b4"));
+      const texts = pk.filter((q) => q[2]).map((q) => ({ x: q[0], y: q[1], text: q[2].split(", ")[0], color: seriesColor(q[3]) }));
+      const range = this.ms2.data ? this.ms2.data.x.slice() : [0, Math.max(...x, 100) * 1.04];
+      this.mirror.set({ x: range, series: [{ kind: "sticks", x, y, colors, labels: pk.map((q) => q[2]) }], texts,
+        marks: a.precursor_mz ? [{ x: a.precursor_mz, color: "MS2C", dash: [5, 4] }] : [] });
+      if (this.ms2.view) { this.mirror.view = this.ms2.view.slice(); this.mirror.draw(); }
+      const o = p.ms2;
+      $("w-note").textContent = `${fmtInt(a.explained_peaks)} of ${fmtInt(pk.length)} peaks explained (${fmt(a.explained_intensity * 100, 1)}% of the intensity) by ${a.proforma}, ${charge}+; ` +
+        `the match: ${fmtInt(o.explained_peaks)} (${fmt(o.explained_intensity * 100, 1)}%). Only the annotation changes: the results do not.`;
+    } catch (e) {
+      this.mirror.clear("");
+      $("w-note").textContent = e.message;
+    }
   }
 }

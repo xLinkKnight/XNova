@@ -285,6 +285,52 @@ body[data-theme="light"] .scrim { background: rgba(40, 20, 25, 0.18); }
 .preview { max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; font-size: 12.5px; }
 .preview div { display: flex; gap: 10px; padding: 4px 10px; border-bottom: 1px solid var(--border); }
 .preview div span:first-child { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+/* evidence: a peptide's or crosslink's Spectra, and the spectrum window (the raw-data viewer's match card in a frame) */
+.dh3 { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .7px; margin: 16px 0 8px; }
+.evtop { margin-bottom: 8px; font-size: 12.5px; }
+.evtable .vt .vtrow > div, .evlist .vt .vtrow > div { padding: 0 6px; }
+.evtable .vt .vthead div, .evlist .vt .vthead div { padding: 9px 6px; }
+.evdot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+.note .spin, .evwait .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; margin-right: 8px; vertical-align: -2px; }
+.drawer .note, .evscrim .note { color: var(--muted); font-size: 12.5px; line-height: 1.5; margin: 8px 0 0; }
+.note.bad { color: var(--bad); }
+.evscrim { z-index: 50; padding: 2vh 1.5vw; }
+.evbox { width: 100%; height: 100%; max-width: 1900px; display: flex; flex-direction: column; padding: 12px 14px; }
+.evhead { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; min-width: 0; }
+.evhead h2 { margin: 0; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.evbody { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(260px, 370px) minmax(0, 1fr); gap: 12px; }
+.evside { display: flex; flex-direction: column; min-height: 0; }
+.evside .note { margin: 8px 2px 0; }
+.evlist { flex: 1; min-height: 0; display: flex; }
+.evlist .vt { flex: 1; }
+.evlist .vtbody { flex: 1; height: auto !important; }
+.evmain { min-height: 0; min-width: 0; }
+#evframe { width: 100%; height: 100%; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--solid); }
+.evruns { height: 100%; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--solid); padding: 12px 14px; }
+.evrunshead { font-size: 12.5px; margin-bottom: 6px; }
+.evlegend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; margin-bottom: 10px; }
+.evlegend i { display: inline-block; width: 14px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
+.evlegend i.box { height: 10px; width: 14px; background: color-mix(in srgb, var(--accent) 18%, transparent); border: 1px dashed var(--muted); }
+.evtiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.evtile { border: 1px solid var(--border); border-radius: 12px; padding: 7px 8px 2px; background: var(--input); min-width: 0; }
+.evtile.click { cursor: pointer; }
+.evtile.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.input.mono { font-family: var(--mono); font-size: 12.5px; }
+.evtile.click:hover { border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
+.evtilehead { display: flex; align-items: center; gap: 6px; font-size: 12px; min-width: 0; }
+.evtilehead b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.evsvg { width: 100%; height: 118px; display: block; overflow: visible; }
+.evtilemsg { height: 118px; display: grid; place-items: center; color: var(--faint); font-size: 12px; }
+.evbadge { font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 6px; letter-spacing: .3px; flex: none; }
+.evbadge.ms2 { color: var(--ok); background: color-mix(in srgb, var(--ok) 15%, transparent); }
+.evbadge.mbr { color: var(--warn); background: color-mix(in srgb, var(--warn) 16%, transparent); }
+.evbadge.none { color: var(--faint); }
+@media (max-width: 900px) { .evbody { grid-template-columns: 1fr; grid-template-rows: 180px minmax(0, 1fr); } }
+/* the search's steps (QC page) */
+.steps { display: flex; gap: 3px; border-radius: 12px; overflow: hidden; min-height: 46px; }
+.step { min-width: 0; padding: 7px 10px; color: #fff; display: flex; flex-direction: column; justify-content: center; font-size: 12px; overflow: hidden; }
+.step b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.step span { opacity: .85; white-space: nowrap; }
 #toasts { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 70; display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; }
 .toast { padding: 9px 16px; border-radius: 12px; font-size: 13px; background: var(--glass-strong); border: 1px solid var(--border); box-shadow: var(--shadow); animation: rise .2s ease; }
 
@@ -335,3 +381,27 @@ body[data-theme="light"] .scrim { background: rgba(40, 20, 25, 0.18); }
 .pickfolder h2 { margin: 0 0 8px; font-size: 18px; }
 .pickfolder p { color: var(--muted); line-height: 1.55; font-size: 13.5px; }
 #boot.over .pickfolder { outline: 2px dashed var(--accent); outline-offset: 6px; }
+
+/* help on the cards */
+.helpq { width: 18px; height: 18px; border-radius: 50%; border: 1px solid var(--border); background: var(--input); color: var(--muted); font-size: 11px; font-weight: 700; line-height: 1; cursor: pointer; padding: 0; flex: none; margin-left: 6px; }
+.helpq:hover { color: var(--text); border-color: var(--accent); }
+.pagehead h1 + .helpq { vertical-align: 4px; }
+.helppop { position: fixed; z-index: 80; max-width: 380px; padding: 12px 14px; font-size: 12.5px; line-height: 1.5; box-shadow: var(--shadow); }
+.helppop b { font-size: 13px; }
+.helppop p { margin: 6px 0 0; color: var(--muted); }
+
+/* the side panel's links (view file, print) */
+.sidelinks { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 2px 4px; }
+.sidelinks a { color: var(--accent-text); }
+
+/* printed (or saved as a PDF): the page shown, light, without the side panel and controls */
+@media print {
+  #bg, .side, .top .search, .top .btn, .drawer, .scrim, #toasts, #tip, .fig .tools, .seg, .vt .vtfoot a { display: none !important; }
+  body { background: #fff !important; }
+  .app { display: block !important; }
+  .main { padding: 0 !important; }
+  .top { position: static !important; box-shadow: none !important; }
+  .glass { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; background: #fff !important; box-shadow: none !important; border-color: #ddd !important; }
+  .card { break-inside: avoid; }
+  .vt .vtbody { height: auto !important; max-height: none !important; overflow: visible !important; }
+}

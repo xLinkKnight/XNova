@@ -75,10 +75,18 @@ function applyTheme() {
   $("title").addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); ev.target.blur(); } });
   $("title").addEventListener("blur", ev => { const t = ev.target.textContent.trim(); S.title = t || S.data.experiment.name; ev.target.textContent = S.title; document.title = S.title + " - XNova results explorer"; save(); invalidate("overview", "experiment"); });
   document.title = S.title + " - XNova results explorer";
-  $("sidefoot").innerHTML = `<b>XNova ${esc(data.xnova)}</b><br>Page made ${esc(data.created)}<br>${store.persistent ? "Changes are kept in this browser." : "Changes last until the page is closed."}`;
+  $("sidefoot").innerHTML = `<b>XNova ${esc(data.xnova)}</b><br>Page made ${esc(data.created)}<br>${store.persistent ? "Changes are kept in this browser." : "Changes last until the page is closed."}
+    <div class="sidelinks"><a href="#" data-a="saveview" title="The design, comparisons, derived quantities and figure settings as a file: to give with the page, or to keep">Save view…</a> · <a href="#" data-a="openview" title="A view file saved from this experiment's page">Open view…</a> · <a href="#" data-a="print" title="The page shown, for a PDF (your browser's Save as PDF)">Print / PDF</a></div>`;
+  $("sidefoot").querySelector('[data-a="saveview"]').onclick = ev => { ev.preventDefault(); exportView(); };
+  $("sidefoot").querySelector('[data-a="openview"]').onclick = ev => { ev.preventDefault(); importView(); };
+  $("sidefoot").querySelector('[data-a="print"]').onclick = ev => { ev.preventDefault(); window.print(); };
+  // printed in the light theme (ink, paper), then back
+  let printTheme = null;
+  window.addEventListener("beforeprint", () => { if (S.theme !== "light") { printTheme = S.theme; S.theme = "light"; applyTheme(); redrawFigures(); } });
+  window.addEventListener("afterprint", () => { if (printTheme) { S.theme = printTheme; printTheme = null; applyTheme(); redrawFigures(); } });
   buildNav();
   wireSearch();
-  $("themebtn").onclick = () => { S.theme = S.theme === "dark" ? "light" : "dark"; applyTheme(); save(); background.retheme(); invalidate(); };
+  $("themebtn").onclick = () => { S.theme = S.theme === "dark" ? "light" : "dark"; applyTheme(); save(); background.retheme(); invalidate(); evidenceTheme(); };
   $("motionbtn").onclick = () => { S.motion = background.toggle(); save(); toast(S.motion ? "The background moves." : "The background is still."); };
   bus.on("design", why => {
     qcCache.version = -1;

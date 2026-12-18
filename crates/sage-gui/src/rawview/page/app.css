@@ -198,6 +198,37 @@ body.loaded .drop strong { margin: 0; font-size: .95em; }
 body.loaded .drop .hint { display: none; }
 /* XNova stopped answering: the page is out of date */
 body.offline #app, body.offline .openers, body.offline .pathrow { opacity: .45; pointer-events: none; }
+
+/* what-if: the match's spectrum with another peptide, mirrored */
+.mgrid > .m-whatif { grid-column: 1 / -1 !important; }
+.m-whatif.off { display: none !important; }
+.wsub { font-weight: 400; color: var(--muted); }
+.wctl { margin-bottom: 6px; }
+.wctl #w-proforma { flex: 1; min-width: 260px; font-family: Consolas, "Cascadia Mono", monospace; }
+.wctl #w-charge { width: 4em; }
+.wseq { font-family: Consolas, "Cascadia Mono", monospace; display: inline-flex; flex-wrap: wrap; gap: 1px; }
+.wseq b { padding: 2px 3px; border-radius: 4px; cursor: pointer; font-weight: 600; color: var(--ink); }
+.wseq b.mod { background: var(--accent-bg); color: var(--accent-text); }
+.wseq b.pick { outline: 2px solid var(--accent); }
+.wseq b:hover { background: var(--hover); }
+#m-mirror { width: 100%; height: 220px; display: block; }
+body.embed #m-mirror { height: clamp(200px, 26vh, 380px); }
+
+/* in a frame of a results explorer's spectrum window: the match card alone */
+body.embed { background: var(--card); }
+body.embed .bar, body.embed > .wrap, body.embed #raw, body.embed #tablesec, body.embed .embed-off, body.embed #m-spectrum { display: none !important; }
+body.embed #app { display: block; margin: 0; }
+body.embed #app > .wrap { max-width: none; padding: 0 12px; }
+body.embed #match-card { display: block; border: none; border-radius: 0; margin: 0; padding: 12px 4px 18px; background: transparent; }
+/* the annotated MS2 first, across; below it the precursor, its chromatogram (and mobilogram) side by side */
+body.embed .mgrid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+body.embed #app.nomob .mgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+body.embed .mgrid > div { grid-column: auto !important; }
+body.embed .mgrid > .m-ms2box { order: -2; grid-column: 1 / -1 !important; }
+body.embed .mgrid > .m-whatif { order: -1; grid-column: 1 / -1 !important; }
+body.embed .mgrid h3 { margin-top: 10px; }
+body.embed #m-ms1, body.embed #m-mob, body.embed #m-xic { height: clamp(220px, 26vh, 360px); }
+body.embed #m-ms2 { height: clamp(300px, 38vh, 540px); }
 body.offline #status { position: sticky; top: 8px; z-index: 30; }
 /* the summed-over range row */
 #hm-range input[type=number] { width: 7em; }

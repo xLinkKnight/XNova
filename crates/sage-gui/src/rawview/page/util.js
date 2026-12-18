@@ -4,6 +4,9 @@
 
 const $ = (id) => document.getElementById(id);
 const TOKEN = new URLSearchParams(location.search).get("t") || "";
+// in a frame of a results explorer's spectrum window: the match card alone,
+// opened (and stepped through) by the explorer
+const EMBED = new URLSearchParams(location.search).get("embed") === "match" && window.parent !== window;
 
 // ---- XNova's colours (app.css), read again when the theme changes ----
 const AXIS_FONT = "11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";

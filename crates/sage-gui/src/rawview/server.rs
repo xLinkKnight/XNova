@@ -1,20 +1,25 @@
-//! The raw-data viewer's local server: 127.0.0.1 only, on a free port, for as
-//! long as sage-gui runs. It serves the viewer's page (built into sage-gui)
-//! and its API under `/api/`: runs (`.d` folders), their heat maps, spectra
-//! and traces, results folders, their tables and the panels of one match.
+//! The raw-data viewer's local server: 127.0.0.1 only, on port 47913 (any
+//! free port when that one is taken), for as long as sage-gui runs. It
+//! serves the viewer's page (built into sage-gui) and its API under `/api/`:
+//! runs (`.d` folders), their heat maps, spectra and traces, results
+//! folders, their tables and the panels of one match.
 //!
 //! Binding to 127.0.0.1 keeps other computers out, but not other web pages
 //! open in the same browser: they could send requests to this port too. So
 //! every API request must carry this session's random token (the page gets
 //! it in its address), and requests whose `Host` or `Origin` is not this
-//! server are refused (DNS rebinding). The page also forbids being framed.
+//! server are refused (DNS rebinding). Its pages may be framed by this
+//! server's own pages only (a results explorer shows a match's panels in a
+//! frame of the viewer's page).
 //!
 //! It also serves results explorers too large to hold their data in one page
 //! (`open_explorer`): the page reads Parquet tables from the `explorer`
 //! folder beside it, which a browser does not allow a `file://` page to do.
 //! Their addresses carry the token in the path, since the page's own
 //! requests are relative to it, and only `explorer.html` and the files under
-//! `explorer/` are served.
+//! `explorer/` are served. sage-gui opens every results explorer this way:
+//! an explorer served here shows the evidence of its identifications (their
+//! PSMs and CSMs, and each one's panels in its raw data).
 
 use super::picker;
 use super::results::{Folder, PanelSettings};
@@ -62,6 +67,12 @@ pub struct Server {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// The port the server asks for first: pages it serves keep their address
+/// from one session to the next, and so what the browser keeps for them (a
+/// results explorer's changes). Any free port when it is taken (another
+/// sage-gui), and always in tests
+const PREFERRED_PORT: u16 = 47_913;
+
 /// A random token (128 bits, hex)
 fn new_token() -> Result<String, String> {
     let mut bytes = [0u8; 16];
@@ -71,7 +82,9 @@ fn new_token() -> Result<String, String> {
 
 impl Server {
     pub fn start() -> Result<Server, String> {
-        let http = Arc::new(tiny_http::Server::http("127.0.0.1:0").map_err(|e| format!("raw-data viewer server: {e}"))?);
+        let bind = |port: u16| tiny_http::Server::http(("127.0.0.1", port));
+        let http = if cfg!(test) { bind(0) } else { bind(PREFERRED_PORT).or_else(|_| bind(0)) };
+        let http = Arc::new(http.map_err(|e| format!("raw-data viewer server: {e}"))?);
         let port = http.server_addr().to_ip().map(|a| a.port()).ok_or("raw-data viewer server: no port")?;
         let state = Arc::new(State {
             port,
@@ -229,10 +242,10 @@ fn respond(request: tiny_http::Request, status: u16, kind: &str, body: Vec<u8>, 
         .with_header(header("Cache-Control", "no-store"))
         .with_header(header("X-Content-Type-Options", "nosniff"))
         .with_header(header("Referrer-Policy", "no-referrer"))
-        .with_header(header("X-Frame-Options", "DENY"))
+        .with_header(header("X-Frame-Options", "SAMEORIGIN"))
         .with_header(header(
             "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; \
+            "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; \
              base-uri 'none'; form-action 'none'",
         ));
     for (k, v) in extra {
@@ -242,9 +255,9 @@ fn respond(request: tiny_http::Request, status: u16, kind: &str, body: Vec<u8>, 
 }
 
 /// A results explorer's page holds its scripts and styles (no other site's);
-/// it reads only from this server
+/// it reads only from this server, and frames only the viewer's page
 const EXPLORER_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; \
-                            connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+                            connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 /// A file of a results explorer, streamed from disk
 fn respond_file(request: tiny_http::Request, kind: &str, file: std::fs::File) {
@@ -442,6 +455,70 @@ fn get_folder(state: &State, id: &str) -> Result<Arc<Folder>, (u16, String)> {
     state.folders.read().ok().and_then(|f| f.iter().find(|f| f.id == i).cloned()).ok_or((404, "no such results folder".into()))
 }
 
+/// A canonical Windows path as people write it (without `\\?\` before a drive)
+fn plain_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// The gene sets folder: `XNOVA_GENESETS`, else `genesets` beside sage-gui
+fn genesets_folder() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XNOVA_GENESETS") {
+        return Some(PathBuf::from(dir));
+    }
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join("genesets")).filter(|d| d.is_dir())
+}
+
+/// The GMT files of the gene sets folder: name and size
+fn geneset_files() -> Vec<(String, u64)> {
+    let Some(dir) = genesets_folder() else { return Vec::new() };
+    let mut out: Vec<(String, u64)> = std::fs::read_dir(dir)
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("gmt")))
+                .filter_map(|e| Some((e.file_name().to_str()?.to_string(), e.metadata().ok()?.len())))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// Reading a results folder for its evidence holds its match tables in
+/// memory, about three times their size: refuse those that would take more
+/// than half of this computer's memory
+fn fits_in_memory(folder: &Path) -> Result<(), String> {
+    let bytes: u64 = ["results.sage.tsv", "crosslinks.sage.tsv"]
+        .iter()
+        .filter_map(|f| std::fs::metadata(folder.join(f)).ok())
+        .map(|m| m.len())
+        .sum();
+    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+    match crate::system::total_ram() {
+        Some(ram) if bytes.saturating_mul(3) > ram / 2 => Err(format!(
+            "this search's match tables ({:.1} GB) are too large to read for its spectra on this computer ({:.0} GB of memory)",
+            gb(bytes),
+            gb(ram)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The fragmentation a request names (CID/HCD by default)
+fn model_of(params: &HashMap<String, String>) -> Model {
+    match params.get("model").map(String::as_str) {
+        Some("ethcd") => Model::EThcd,
+        Some("etd") => Model::Etd,
+        Some("ead") => Model::Ead,
+        Some("all") => Model::All,
+        _ => Model::CidHcd,
+    }
+}
+
 fn body_json(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or(Value::Null)
 }
@@ -500,6 +577,169 @@ fn route(state: &State, parts: &[&str], params: &HashMap<String, String>, body: 
         ["results", id, "info"] => {
             let folder = get_folder(state, id)?;
             Ok(Reply::Json(folder_info(&folder)))
+        }
+        // a results explorer served here: its folder, read for its evidence
+        ["explorer", id, "results"] => {
+            let path = id
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| state.explorers.read().ok()?.get(i).cloned())
+                .ok_or((404, "no such results explorer: open it from XNova again".to_string()))?;
+            let path = plain_path(&path);
+            let open = state.folders.read().ok().and_then(|f| f.iter().find(|f| f.path == path).cloned());
+            let folder = match open {
+                Some(f) => f,
+                None => {
+                    fits_in_memory(&path).map_err(|e| (413, e))?;
+                    open_folder(state, &path).map_err(bad)?
+                }
+            };
+            Ok(Reply::Json(folder_info(&folder)))
+        }
+        // a spectrum annotated with any peptide: a match's what-if, a peptide traced by hand
+        ["results", id, "annotate"] => {
+            let folder = get_folder(state, id)?;
+            let text = |k: &str| params.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).ok_or_else(|| bad(format!("no {k}")));
+            let (file, scan, proforma) = (text("file")?, text("scan")?, text("proforma")?);
+            let charge = num(params, "charge").filter(|z| *z >= 1.0 && *z <= 50.0).ok_or_else(|| bad("no charge"))? as u8;
+            let path = folder.run_path(&file).ok_or((404, format!("{file}: not found where the search read it; use Locate runs")))?;
+            let run = open_run(state, &path).map_err(bad)?;
+            Ok(Reply::Json(folder.annotate_scan(&run, &file, &scan, &proforma, charge, model_of(params)).map_err(bad)?))
+        }
+        // a peptide traced by hand (ProForma, charge) in every run of the results
+        ["results", id, "trace"] => {
+            let folder = get_folder(state, id)?;
+            let req = body_json(body);
+            let proforma = req["proforma"].as_str().unwrap_or("").trim().to_string();
+            let charge = req["charge"].as_f64().filter(|z| *z >= 1.0 && *z <= 50.0).ok_or_else(|| bad("no charge"))? as u8;
+            let ppm = req["ppm"].as_f64().filter(|p| *p > 0.0 && *p < 200.0).unwrap_or(10.0);
+            let im = req["im"].as_f64().filter(|v| *v > 0.0);
+            let mass = crate::viewer::model::peptide_mass(&proforma).ok_or_else(|| bad(format!("{proforma}: not a peptide XNova can read (ProForma)")))?;
+            let z = charge as f64;
+            let mz = (mass + z * super::run::PROTON) / z;
+            let runs = folder.runs();
+            let opened: Vec<Option<Result<Arc<Run>, String>>> = runs
+                .iter()
+                .map(|r| match (&r.path, r.tims) {
+                    (Some(path), true) => Some(open_run(state, path)),
+                    _ => None,
+                })
+                .collect();
+            let traced: Vec<Option<Result<Value, String>>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = opened
+                    .iter()
+                    .map(|o| o.as_ref().map(|run| scope.spawn(move || match run {
+                        Ok(run) => Folder::trace_run(run, mz, charge, ppm, im),
+                        Err(e) => Err(e.clone()),
+                    })))
+                    .collect();
+                handles.into_iter().map(|h| h.map(|h| h.join().unwrap_or_else(|_| Err("the trace failed".to_string())))).collect()
+            });
+            let out: Vec<Value> = runs
+                .iter()
+                .zip(traced)
+                .map(|(r, t)| {
+                    let mut v = json!({"name": r.name, "found": r.path.is_some(), "readable": r.tims});
+                    match t {
+                        Some(Ok(x)) => {
+                            for k in ["rt", "series", "apex", "apex_intensity", "isolated", "candidates"] {
+                                v[k] = x[k].clone();
+                            }
+                        }
+                        Some(Err(e)) => v["error"] = json!(e),
+                        None => {}
+                    }
+                    v
+                })
+                .collect();
+            Ok(Reply::Json(json!({"proforma": proforma, "mass": mass, "mz": mz, "charge": charge, "ppm": ppm, "runs": out})))
+        }
+        // diagnostic ions in every MS2 spectrum of one run
+        ["results", id, "diagnostic"] => {
+            let folder = get_folder(state, id)?;
+            let req = body_json(body);
+            let file = req["file"].as_str().unwrap_or("").to_string();
+            let ions: Vec<f64> = req["ions"].as_array().into_iter().flatten().filter_map(Value::as_f64).filter(|m| *m > 0.0).take(20).collect();
+            if ions.is_empty() {
+                return Err(bad("no ions"));
+            }
+            let ppm = req["ppm"].as_f64().filter(|p| *p > 0.0 && *p < 200.0).unwrap_or(10.0);
+            let path = folder.run_path(&file).ok_or((404, format!("{file}: not found where the search read it; use Locate runs")))?;
+            let run = open_run(state, &path).map_err(bad)?;
+            Ok(Reply::Json(folder.diagnostic_scan(&run, &file, &ions, ppm, 200_000).map_err(bad)?))
+        }
+        // the gene sets beside XNova (GMT files), for the explorer's pathway enrichment
+        ["genesets"] => {
+            let list: Vec<Value> = geneset_files()
+                .into_iter()
+                .map(|(name, bytes)| json!({"name": name, "bytes": bytes}))
+                .collect();
+            Ok(Reply::Json(json!({"folder": genesets_folder().map(|f| f.display().to_string()), "sets": list})))
+        }
+        ["genesets", name] => {
+            let known = geneset_files().into_iter().any(|(n, _)| n == *name);
+            let path = genesets_folder().filter(|_| known).map(|f| f.join(name)).ok_or((404, format!("{name}: no such gene set file")))?;
+            let bytes = std::fs::read(&path).map_err(|e| (500, format!("{name}: {e}")))?;
+            Ok(Reply::Bytes("text/plain; charset=utf-8", bytes, vec![]))
+        }
+        // an identification's chromatograms across every run
+        ["results", id, "xics"] => {
+            let folder = get_folder(state, id)?;
+            let plan = folder.xic_plan(&body_json(body)).map_err(bad)?;
+            let ppm = num(params, "ppm").filter(|p| *p > 0.0 && *p < 200.0).unwrap_or(15.0);
+            // the runs open one at a time (a second or two each), then trace at once
+            let opened: Vec<Option<Result<Arc<Run>, String>>> = plan
+                .runs
+                .iter()
+                .map(|r| match (&r.path, r.readable) {
+                    (Some(path), true) => Some(open_run(state, path)),
+                    _ => None,
+                })
+                .collect();
+            let traced: Vec<Option<Result<Value, String>>> = std::thread::scope(|scope| {
+                let plan = &plan;
+                let handles: Vec<_> = opened
+                    .iter()
+                    .map(|o| {
+                        o.as_ref().map(|run| {
+                            scope.spawn(move || match run {
+                                Ok(run) => Folder::xic_of(run, plan, ppm),
+                                Err(e) => Err(e.clone()),
+                            })
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.map(|h| h.join().unwrap_or_else(|_| Err("the trace failed".to_string()))))
+                    .collect()
+            });
+            let runs: Vec<Value> = plan
+                .runs
+                .iter()
+                .zip(traced)
+                .map(|(r, t)| {
+                    let mut v = json!({"name": r.file, "found": r.path.is_some(), "readable": r.readable, "lfq": r.lfq, "ids": r.ids});
+                    match t {
+                        Some(Ok(x)) => {
+                            v["rt"] = x["rt"].clone();
+                            v["series"] = x["series"].clone();
+                        }
+                        Some(Err(e)) => v["error"] = json!(e),
+                        None => {}
+                    }
+                    v
+                })
+                .collect();
+            Ok(Reply::Json(json!({
+                "kind": plan.kind, "mz": plan.mz, "charge": plan.charge, "im": plan.im,
+                "window": [plan.window.0, plan.window.1], "source": plan.source, "ppm": ppm, "runs": runs,
+            })))
+        }
+        // the PSMs of a peptide, or the CSMs of a crosslink
+        ["results", id, "evidence"] => {
+            let folder = get_folder(state, id)?;
+            Ok(Reply::Json(folder.evidence(&body_json(body)).map_err(bad)?))
         }
         ["results", id, "locate"] => {
             let folder = get_folder(state, id)?;
@@ -599,13 +839,7 @@ fn route(state: &State, parts: &[&str], params: &HashMap<String, String>, body: 
             if let Some(w) = num(params, "rtw").filter(|w| *w > 0.0 && *w < 3600.0) {
                 settings.rt_window = w;
             }
-            settings.model = match params.get("model").map(String::as_str) {
-                Some("ethcd") => Model::EThcd,
-                Some("etd") => Model::Etd,
-                Some("ead") => Model::Ead,
-                Some("all") => Model::All,
-                _ => Model::CidHcd,
-            };
+            settings.model = model_of(params);
             let mut panel = folder.panel(&run, &table, row, settings).map_err(bad)?;
             panel["run"] = json!({"id": run_id(state, &run), "name": run.name});
             Ok(Reply::Json(panel))
@@ -874,6 +1108,24 @@ mod test {
         out
     }
 
+    fn post(port: u16, path: &str, host: &str, body: &str) -> String {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            s,
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    /// The JSON body of a response
+    fn body(response: &str) -> Value {
+        serde_json::from_str(response.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("")).unwrap_or(Value::Null)
+    }
+
     #[test]
     fn only_its_own_page_gets_in() {
         let server = Server::start().unwrap();
@@ -895,7 +1147,8 @@ mod test {
         assert!(get(port, &format!("/api/state?t={token}"), &host, Some("http://evil.example")).starts_with("HTTP/1.1 403"));
         assert!(get(port, &format!("/api/state?t={token}"), &host, Some(&format!("http://127.0.0.1:{port}"))).starts_with("HTTP/1.1 200"));
         let page = get(port, "/", &host, None);
-        assert!(page.contains("frame-ancestors 'none'"));
+        // framed by this server's own pages only (a results explorer's spectrum window)
+        assert!(page.contains("frame-ancestors 'self'") && page.contains("SAMEORIGIN"), "{page}");
         assert!(server.url(&[]).contains(&token));
     }
 
@@ -918,6 +1171,7 @@ mod test {
         let base = format!("/explorer/{token}/0");
         let page = get(port, &format!("{base}/explorer.html"), &host, None);
         assert!(page.starts_with("HTTP/1.1 200") && page.contains("the page") && page.contains("script-src 'unsafe-inline'"), "{page}");
+        assert!(page.contains("frame-src 'self'") && page.contains("frame-ancestors 'none'"), "{page}");
         let manifest = get(port, &format!("{base}/explorer/manifest.json"), &host, None);
         assert!(manifest.starts_with("HTTP/1.1 200") && manifest.contains("application/json"), "{manifest}");
         assert!(get(port, &format!("{base}/explorer/runs/part-00000.parquet"), &host, None).contains("PAR1 PAR1"));
@@ -936,6 +1190,54 @@ mod test {
         // another token, or another host name: refused
         assert!(get(port, &format!("/explorer/{token}x/0/explorer.html"), &host, None).starts_with("HTTP/1.1 403"));
         assert!(get(port, &format!("{base}/explorer.html"), &format!("evil.example:{port}"), None).starts_with("HTTP/1.1 403"));
+
+        // its evidence: the explorer's folder read (with the token), then a peptide's PSMs
+        std::fs::write(
+            dir.join("results.sage.tsv"),
+            "filename\tscannr\trank\tlabel\tpeptide\tproteins\tcharge\trt\thyperscore\tspectrum_q\tpeptide_q\n\
+             a.raw\t10\t1\t1\tPEPTIDEK\tP1\t2\t10.5\t30\t0.002\t0.001\n\
+             a.raw\t11\t1\t1\tPEPTIDEK\tP1\t2\t10.6\t40\t0.001\t0.001\n",
+        )
+        .unwrap();
+        assert!(get(port, "/api/explorer/0/results", &host, None).starts_with("HTTP/1.1 403"), "the token is needed");
+        assert!(get(port, &format!("/api/explorer/1/results?t={token}"), &host, None).starts_with("HTTP/1.1 404"));
+        let folder = get(port, &format!("/api/explorer/0/results?t={token}"), &host, None);
+        assert!(folder.starts_with("HTTP/1.1 200"), "{folder}");
+        let folder = body(&folder);
+        let path = folder["path"].as_str().unwrap();
+        assert!(!path.starts_with(r"\\?\"), "the folder as people write it: {path}");
+        let id = folder["id"].as_u64().unwrap();
+        let ev = post(port, &format!("/api/results/{id}/evidence?t={token}"), &host, r#"{"kind": "peptide", "peptide": "PEPTIDEK"}"#);
+        assert!(ev.starts_with("HTTP/1.1 200"), "{ev}");
+        let ev = body(&ev);
+        assert_eq!((ev["total"].as_u64(), ev["rows"][0]["scan"].as_str()), (Some(2), Some("11")));
+        let bad = post(port, &format!("/api/results/{id}/evidence?t={token}"), &host, r#"{"kind": "protein"}"#);
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The gene sets folder's GMT files, listed and read; nothing else
+    #[test]
+    fn gene_sets_beside_xnova() {
+        let dir = std::env::temp_dir().join(format!("xnova-genesets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("go.gmt"), "SET\tdesc\tA\tB\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a gene set").unwrap();
+        std::env::set_var("XNOVA_GENESETS", &dir);
+        let server = Server::start().unwrap();
+        let (port, token) = (server.state.port, server.state.token.clone());
+        let host = format!("127.0.0.1:{port}");
+        let list = body(&get(port, &format!("/api/genesets?t={token}"), &host, None));
+        assert_eq!(list["sets"], json!([{"name": "go.gmt", "bytes": 13}]));
+        let text = get(port, &format!("/api/genesets/go.gmt?t={token}"), &host, None);
+        assert!(text.starts_with("HTTP/1.1 200") && text.ends_with("SET\tdesc\tA\tB\n"), "{text}");
+        for name in ["notes.txt", "..%2Fgo.gmt", "missing.gmt"] {
+            assert!(get(port, &format!("/api/genesets/{name}?t={token}"), &host, None).starts_with("HTTP/1.1 404"), "{name}");
+        }
+        assert!(get(port, "/api/genesets", &host, None).starts_with("HTTP/1.1 403"));
+        std::env::remove_var("XNOVA_GENESETS");
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -950,7 +1252,8 @@ mod test {
     /// Serve the viewer until stopped, for trying the page in a browser:
     /// `XNOVA_RAWVIEW_SECONDS=600 cargo test -p sage-gui serve_raw_viewer -- --ignored --nocapture`
     /// (`XNOVA_RAWVIEW_RESULTS`: a results folder opened first;
-    /// `XNOVA_EXPLORER_FOLDER`: a results folder whose explorer is served)
+    /// `XNOVA_EXPLORER_FOLDER`: results folders whose explorers are served,
+    /// separated by `;`)
     #[test]
     #[ignore]
     fn serve_raw_viewer() {
@@ -961,8 +1264,11 @@ mod test {
             extra.push(("results", id.to_string()));
         }
         println!("{}", server.url(&extra));
-        if let Some(folder) = std::env::var_os("XNOVA_EXPLORER_FOLDER") {
-            println!("{}", server.open_explorer(Path::new(&folder)).unwrap());
+        // several folders: separated by `;`
+        if let Ok(folders) = std::env::var("XNOVA_EXPLORER_FOLDER") {
+            for folder in folders.split(';').filter(|f| !f.trim().is_empty()) {
+                println!("{}", server.open_explorer(Path::new(folder.trim())).unwrap());
+            }
         }
         let seconds: u64 = std::env::var("XNOVA_RAWVIEW_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
         std::thread::sleep(std::time::Duration::from_secs(seconds));

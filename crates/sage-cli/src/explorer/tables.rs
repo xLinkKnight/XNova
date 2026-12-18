@@ -585,7 +585,7 @@ impl SampleLookup {
 pub struct Dataset {
     pub id: String,
     pub label: String,
-    /// `protein`, `gene`, `peptide`, `residue_pair`, `protein_pair`
+    /// `protein`, `gene`, `peptide`, `site`, `residue_pair`, `protein_pair`
     pub level: &'static str,
     /// `intensity` (linear), `log2` or `log2ratio`
     pub scale: &'static str,
@@ -764,6 +764,48 @@ pub fn datasets(dir: &Path, results: &Value, lookup: &SampleLookup, notes: &mut 
                     scale: "intensity",
                     quant: "lfq",
                     source: "lfq_proteins.tsv".into(),
+                    samples,
+                    ids: m.ids,
+                    protein: m.protein,
+                    extra: m.extra,
+                    values: m.values,
+                },
+            );
+        }
+    }
+
+    // label-free modification sites (lfq_sites.tsv): MaxLFQ where it was computed, else summed
+    let path = dir.join("lfq_sites.tsv");
+    if let Some(mut tsv) = Tsv::open(&path) {
+        let maxlfq = sample_columns(tsv.headers(), " maxlfq_intensity", lookup);
+        let summed = sample_columns(tsv.headers(), " intensity", lookup);
+        let (columns, label) = match fuller(&path, maxlfq, summed) {
+            (c, true) => (c, "Modification sites (MaxLFQ)"),
+            (c, false) => (c, "Modification sites (intensity)"),
+        };
+        if !columns.is_empty() {
+            let samples = samples_of(&columns);
+            let (p, residue, position, modification, gene) =
+                (tsv.col("protein"), tsv.col("residue"), tsv.col("position"), tsv.col("modification"), tsv.col("gene"));
+            let m = read_matrix(
+                &mut tsv,
+                &columns,
+                &samples,
+                |r| format!("{}:{}{} {}", lead(r.text(p)), r.text(residue), r.text(position), r.text(modification)),
+                |r| lead(r.text(p)).to_string(),
+                &[("gene", gene)],
+                positive,
+            );
+            push(
+                &mut out,
+                notes,
+                Dataset {
+                    id: "lfq_sites".into(),
+                    label: label.into(),
+                    level: "site",
+                    scale: "intensity",
+                    quant: "lfq",
+                    source: "lfq_sites.tsv".into(),
                     samples,
                     ids: m.ids,
                     protein: m.protein,

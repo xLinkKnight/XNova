@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Spectra in the results explorer**: when XNova opens the explorer, a peptide's details (and a quantified peptide's) end with its PSMs in every run, and a crosslink's (and a residue pair's) with its CSMs (the same two peptides and link sites, either way round), best first, at any q-value, with each run's sample, scan, charge, retention time, mass error, score and q-value. **Best spectrum**, or a click on one, opens a spectrum window: the list beside the raw-data viewer's panels of the match (the annotated MS2 first, the precursor in its MS1 scan or frame with the isolation window, the chromatogram of its isotopes, and for timsTOF runs the mobilogram with its fitted peak), stepped with the arrow keys, saved as SVG, PDF or PNG, or opened in the whole raw-data viewer. Runs moved since the search are marked and can be located from the window. XNova reads the search's matches once, when the first list is asked for (PRIDE PXD014415: 660,445 PSMs in 2 s).
+
+- **Chromatograms across runs**: a peptide's or crosslink's precursor in every run over one retention-time window (its first three isotopes), with where each run identified it, the label-free peak taken (from `lfq_long.tsv`) and whether that run identified it or the peak was matched between runs, its intensity and apex; from the Spectra section and the spectrum window (PXD014415: 12 Thermo runs traced in 8 s).
+- **What if…** under a linear match's annotated MS2 (raw-data viewer and explorer): the same spectrum annotated with an edited peptide (a modification moved by clicking residues, or any ProForma, another charge), mirrored under the match's, with the peaks and intensity each explains.
+- **Statistics**: limma's moderated t-test and moderated paired t-test (Smyth 2004, fitFDist prior; p-values within 0.03% of limma 3.58.1 on PXD014415), vsn (as vsn 3.70's justvsn, within 0.0002 log2) and quantile normalization (preprocessCore), MinProb and k-nearest-neighbour imputation, multidimensional scaling as limma's plotMDS; label-free modification sites as quantities (`lfq_sites.tsv`); derived quantities (peptides or sites summed into proteins or genes, or relative to their protein); profiles of up to 20 rows across the samples.
+- **Pathways** page: over-representation (hypergeometric, Benjamini-Hochberg, odds ratio) and 1D annotation enrichment (Cox & Mann 2012: Mann-Whitney U, score) of a comparison's genes against GMT gene sets, imported into the browser or from a `genesets` folder beside sage-gui; dot plot, table, each set's genes.
+- **Search diagnostics** on the QC page: the search's steps from its log, target and decoy scores, precursor and fragment mass errors (overall, per run, against m/z), identifications in RT x m/z, charges, lengths and missed cleavages.
+- **Trace** page (when XNova serves the page): any ProForma peptide traced in every run (isotope XICs over the whole runs, apex, the MS2 spectra that isolated it, the nearest annotated), and diagnostic ions in every MS2 spectrum of a run (86,863 spectra in 6 s).
+- Help (**?**) on the cards; **Save view… / Open view…** (the page's changes as a file); **Print / PDF** in the light theme; a pop-out window for every figure.
+
+### Changed
+- sage-gui opens every results explorer through its local server (before: only very large experiments'), on port 47913 (another free port if that one is taken), so that the page keeps its address, and the changes the browser keeps for it, from one session to the next. Changes made in a double-clicked `explorer.html` stay with the file's page. The raw-data viewer's page may be framed by this server's own pages only.
+
 ## [v2.8.1] - 2026-12-17
 
 ### Fixed

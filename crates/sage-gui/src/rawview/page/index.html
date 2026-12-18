@@ -184,14 +184,20 @@
       </div>
       <div id="m-facts" class="meta"></div>
       <div class="mgrid">
-        <div><h3 id="m-ms1-head">Precursor in its MS1 frame</h3><canvas id="m-ms1"></canvas><p class="note" id="m-ms1-note"></p></div>
+        <div class="m-ms1box"><h3 id="m-ms1-head">Precursor in its MS1 frame</h3><canvas id="m-ms1"></canvas><p class="note" id="m-ms1-note"></p></div>
         <div class="mob-only"><h3>Mobilogram</h3><canvas id="m-mob"></canvas><p class="note" id="m-mob-note"></p></div>
-        <div class="full"><h3>XIC of its isotopes</h3><canvas id="m-xic"></canvas><p class="note" id="m-xic-note"></p></div>
-        <div class="full"><h3>MS2, annotated</h3><canvas id="m-ms2"></canvas><p class="note" id="m-ms2-note"></p></div>
+        <div class="full m-xicbox"><h3>XIC of its isotopes</h3><canvas id="m-xic"></canvas><p class="note" id="m-xic-note"></p></div>
+        <div class="full m-ms2box"><h3>MS2, annotated</h3><canvas id="m-ms2"></canvas><p class="note" id="m-ms2-note"></p></div>
+        <div class="full m-whatif"><h3>What if… <span class="wsub">the same spectrum with another peptide, modification or site, mirrored under it</span></h3>
+          <div class="hmctl wctl"><span id="w-seq" class="wseq" title="Click a modified residue, then another residue: its modification moves there"></span>
+            <input id="w-proforma" type="text" spellcheck="false" placeholder="ProForma, e.g. PEPM[Oxidation]TIDEK or PEPM[+15.9949]TIDEK">
+            <label>charge <input type="number" id="w-charge" min="1" max="20" step="1"></label>
+            <button id="w-go" class="solid">Annotate</button><button id="w-reset" title="Back to the match's peptide">As matched</button></div>
+          <canvas id="m-mirror"></canvas><p class="note" id="w-note"></p></div>
       </div>
-      <h3>Other spectra of the same match</h3>
-      <p class="note" id="m-evidence-note"></p>
-      <div class="evidence"><table id="m-evidence"></table></div>
+      <h3 class="embed-off">Other spectra of the same match</h3>
+      <p class="note embed-off" id="m-evidence-note"></p>
+      <div class="evidence embed-off"><table id="m-evidence"></table></div>
     </div>
   </div>
 </div>

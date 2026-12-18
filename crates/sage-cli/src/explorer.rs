@@ -25,6 +25,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod diagnostics;
 mod methods;
 mod parquet;
 mod runs;
@@ -49,7 +50,13 @@ const SCRIPTS: &[&str] = &[
     include_str!("explorer/web/design.js"),
     include_str!("explorer/web/pages.js"),
     include_str!("explorer/web/analysis.js"),
+    include_str!("explorer/web/derived.js"),
     include_str!("explorer/web/sequence.js"),
+    include_str!("explorer/web/evidence.js"),
+    include_str!("explorer/web/pathways.js"),
+    include_str!("explorer/web/diagnostics.js"),
+    include_str!("explorer/web/trace.js"),
+    include_str!("explorer/web/help.js"),
     include_str!("explorer/web/parquet.js"),
     include_str!("explorer/web/background.js"),
     include_str!("explorer/web/main.js"),
@@ -83,6 +90,9 @@ struct Data {
     protein_info: BTreeMap<String, tables::ProteinInfo>,
     /// What was left out of the page, and why
     notes: Vec<String>,
+    /// The search's diagnostics (scores, mass errors, maps, steps)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<diagnostics::Diagnostics>,
 }
 
 #[derive(Serialize)]
@@ -387,6 +397,9 @@ fn collect(dir: &Path, results: &Value) -> anyhow::Result<Data> {
         tables::coverage(p, pep, &fasta);
     }
     log::info!("results explorer: read the results tables in {:.1} s", started.elapsed().as_secs_f32());
+    let started = Instant::now();
+    let diagnostics = diagnostics::collect(dir, &files);
+    log::info!("results explorer: the search's diagnostics in {:.1} s", started.elapsed().as_secs_f32());
 
     let mut quant = Vec::new();
     for d in &datasets {
@@ -423,6 +436,7 @@ fn collect(dir: &Path, results: &Value) -> anyhow::Result<Data> {
         sites,
         protein_info: fasta.info,
         notes,
+        diagnostics,
     })
 }
 

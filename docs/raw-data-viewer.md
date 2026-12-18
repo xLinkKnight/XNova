@@ -42,6 +42,8 @@ Its best crosslink in its raw data: the precursor in its MS1 frame within its io
   <a href="images/rawview-timstof-match.png?raw=true"><img src="images/rawview-timstof-match.png" alt="The raw-data viewer in the dark theme on one crosslink of the timsTOF run: its precursor, isotope XIC, mobilogram and annotated MS2"></a>
 </p>
 
+The [results explorer](explorer.md#spectra) shows the same match panels for a peptide's PSMs and a crosslink's CSMs, beside their list. Under a linear peptide's annotated MS2, **What if…** annotates the same spectrum with another peptide or modification site, mirrored under it.
+
 See [what XNova does](features.md#raw-data-viewer-timstof-and-thermo-runs-and-every-match-in-its-raw-data) for more.
 
 <!-- pager -->

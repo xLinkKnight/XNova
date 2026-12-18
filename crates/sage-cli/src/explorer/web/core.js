@@ -154,18 +154,45 @@ function prepare(data) {
   S.motion = saved.motion !== false;
   S.figures = saved.figures || {};
   S.design = applySaved(S.base, saved.design);
+  restoreDerived(saved.derived);
   S.comparisons = Array.isArray(saved.comparisons) ? saved.comparisons : [];
   if (saved.dataset && S.datasets.some(d => d.id === saved.dataset)) S.active.dataset = saved.dataset;
   if (!S.comparisons.length) S.comparisons = defaultComparisons();
   S.active.comparison = (S.comparisons.find(c => c.id === saved.comparison) || S.comparisons[0] || {}).id || null;
 }
 
-const save = debounce(() => {
+/* everything the page keeps of its changes (and a view file holds) */
+function viewState() {
   const design = { samples: {}, order: S.design.conditions.map(c => c.name), colors: {} };
   for (const s of S.design.samples) design.samples[s.name] = { condition: s.condition, include: s.include, bio_rep: s.bio_rep, batch: s.batch };
   for (const c of S.design.conditions) design.colors[c.name] = c.color;
-  store.set(S.key, { v: 1, title: S.title, theme: S.theme, motion: S.motion, figures: S.figures, design, comparisons: S.comparisons, comparison: S.active.comparison, dataset: S.active.dataset });
-}, 300);
+  return { v: 1, title: S.title, theme: S.theme, motion: S.motion, figures: S.figures, design, comparisons: S.comparisons, comparison: S.active.comparison, dataset: S.active.dataset, derived: S.derived || [] };
+}
+const save = debounce(() => store.set(S.key, viewState()), 300);
+/* the view as a file, to give someone (with the page) or to keep: design,
+   comparisons, derived quantities, figure settings, title */
+function exportView() {
+  const view = { kind: "xnova-explorer-view", experiment: S.data.experiment.name, saved: new Date().toISOString(), xnova: S.data.xnova, ...viewState() };
+  download(`${String(S.title).replace(/[^\w.-]+/g, "_")}.xnova-view.json`, JSON.stringify(view, null, 1), "application/json");
+}
+function importView() {
+  const input = el("input", { type: "file", accept: ".json,application/json" });
+  input.onchange = async () => {
+    const file = input.files[0];
+    if (!file) return;
+    let view;
+    try { view = JSON.parse(await file.text()); } catch (e) { toast(`${file.name}: not a view file`); return; }
+    if (!view || view.kind !== "xnova-explorer-view" || !view.design) { toast(`${file.name}: not a results explorer view`); return; }
+    const known = new Set(S.samples.map(s => s.name)), theirs = Object.keys(view.design.samples || {});
+    const shared = theirs.filter(n => known.has(n)).length;
+    if (!shared) { toast(`${file.name}: none of its samples are in this page`); return; }
+    if (view.experiment !== S.data.experiment.name && !confirm(`This view was saved for "${view.experiment}"; ${shared} of its ${theirs.length} samples are here. Use it?`)) return;
+    const { kind, experiment, saved, xnova, ...state } = view;
+    store.set(S.key, state);
+    location.reload();
+  };
+  input.click();
+}
 
 /* ---------- the design: samples, conditions, which samples count ---------- */
 function baseDesign() {
@@ -283,6 +310,9 @@ const ICONS = {
   peptides: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h10M4 17h13"/></svg>',
   crosslinks: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h7M13 18h7M8 6c0 6 8 6 8 12"/></svg>',
   compare: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 21h18M5 18l3-6M19 18l-3-6M12 18V4"/><circle cx="7" cy="8" r="1.4"/><circle cx="17" cy="6" r="1.4"/></svg>',
+  popout: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
+  trace: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 18h3l3-11 4 15 3-9 2 5h3"/></svg>',
+  pathways: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M7 6h10M6 8l5 8M18 8l-5 8"/></svg>',
   multivariate: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><ellipse cx="9" cy="10" rx="5" ry="4"/><ellipse cx="16" cy="15" rx="4" ry="3"/><circle cx="8" cy="10" r=".8"/><circle cx="16" cy="15" r=".8"/></svg>',
   distributions: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 3c-3 6 3 12 0 18M12 3c-4 6 4 12 0 18M18 3c-2 6 2 12 0 18"/></svg>',
   edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"/></svg>',
@@ -297,9 +327,11 @@ const PAGES = [
   { id: "proteins", label: "Proteins", group: "Results", when: () => tableLength(S.data.proteins) > 0, count: () => tableLength(S.data.proteins) },
   { id: "peptides", label: "Peptides", group: "Results", when: () => tableLength(S.data.peptides) > 0, count: () => tableLength(S.data.peptides) },
   { id: "crosslinks", label: "Crosslinks", group: "Results", when: () => tableLength(S.data.crosslinks) > 0, count: () => tableLength(S.data.crosslinks) },
+  { id: "trace", label: "Trace", group: "Results", when: () => typeof XN !== "undefined" && !!XN },
   { id: "compare", label: "Comparisons", group: "Statistics", when: () => S.datasets.length > 0 },
   { id: "multivariate", label: "Multivariate", group: "Statistics", when: () => S.datasets.length > 0 },
   { id: "distributions", label: "Distributions", group: "Statistics", when: () => S.datasets.length > 0 },
+  { id: "pathways", label: "Pathways", group: "Statistics", when: () => S.datasets.length > 0 },
 ];
 const RENDER = {};          // page id -> render function (set by the page scripts)
 const dirty = new Set();    // pages to render again when shown
@@ -332,7 +364,7 @@ function show(id) {
 function render(id) {
   const sec = $("page-" + id);
   if (!sec || !RENDER[id]) return;
-  try { RENDER[id](sec); } catch (e) { console.error(e); sec.innerHTML = `<div class="card glass"><div class="empty">This page could not be drawn: ${esc(e.message)}</div></div>`; }
+  try { RENDER[id](sec); addHelp(sec); } catch (e) { console.error(e); sec.innerHTML = `<div class="card glass"><div class="empty">This page could not be drawn: ${esc(e.message)}</div></div>`; }
 }
 /* a change that affects pages: the one shown is drawn again now, the others when shown */
 function invalidate(...ids) {

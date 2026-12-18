@@ -440,13 +440,14 @@ class Figure {
   constructor(host, id, opts = {}) {
     this.id = id; this.opts = opts; this.uid = "f" + uid();
     this.root = el("div", { class: "fig" });
-    this.root.innerHTML = `<div class="fbar"><div class="ftitle"></div><span class="spacer"></span><div class="tools"><button class="btn sm icon ghost" data-a="edit" title="Edit the figure: text, fonts, sizes, colours, export">${ICONS.edit}</button><button class="btn sm icon ghost" data-a="png" title="Download as PNG (2x); more formats in the editor">${ICONS.download}</button></div></div>
+    this.root.innerHTML = `<div class="fbar"><div class="ftitle"></div><span class="spacer"></span><div class="tools"><button class="btn sm icon ghost" data-a="edit" title="Edit the figure: text, fonts, sizes, colours, export">${ICONS.edit}</button><button class="btn sm icon ghost" data-a="png" title="Download as PNG (2x); more formats in the editor">${ICONS.download}</button><button class="btn sm icon ghost" data-a="pop" title="In a window of its own, as large as the window">${ICONS.popout}</button></div></div>
       <div class="fscroll"><div class="plotbox"></div></div><div class="fnote hidden"></div><div class="legend"></div>`;
     host.appendChild(this.root);
     this.scroller = this.root.querySelector(".fscroll");
     this.box = this.root.querySelector(".plotbox");
     this.root.querySelector('[data-a="edit"]').onclick = () => openFigureEditor(this);
     this.root.querySelector('[data-a="png"]').onclick = () => this.export("png", 2);
+    this.root.querySelector('[data-a="pop"]').onclick = () => popOutFigure(this);
     this.width = 0; this.avail = 0;
     this.ro = new ResizeObserver(debounce(() => { const w = this.scroller.clientWidth; if (w && Math.abs(w - this.avail) > 2) this.redraw(); }, 120));
     this.ro.observe(this.scroller);

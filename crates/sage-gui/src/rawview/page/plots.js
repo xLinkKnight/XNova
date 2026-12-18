@@ -89,7 +89,8 @@ class Plot {
     const [x0, x1] = this.view;
     const [y0, y1] = this.yRange();
     const X = (v) => f.x + ((v - x0) / (x1 - x0)) * f.w;
-    const Y = (v) => f.y + f.h - ((v - y0) / (y1 - y0)) * f.h;
+    // a mirror (opts.invert): zero at the top, values downwards
+    const Y = this.opts.invert ? (v) => f.y + ((v - y0) / (y1 - y0)) * f.h : (v) => f.y + f.h - ((v - y0) / (y1 - y0)) * f.h;
     const yr = [y0, y1];
     if (live) { this.X = X; this.Y = Y; this.yr = yr; }
 
@@ -259,13 +260,14 @@ class Plot {
     if (!texts || !texts.length) return;
     const [x0, x1] = this.view;
     ctx.font = "10.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-    ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+    const inv = !!this.opts.invert;
+    ctx.textAlign = "center"; ctx.textBaseline = inv ? "top" : "bottom";
     const placed = [];
     const sorted = texts.filter((t) => t.x >= x0 && t.x <= x1).sort((a, b) => b.y - a.y);
     for (const t of sorted.slice(0, 400)) {
-      const px = X(t.x), py = Math.max(f.y + 12, Y(t.y) - 2);
+      const px = X(t.x), py = inv ? Math.min(f.y + f.h - 12, Y(t.y) + 2) : Math.max(f.y + 12, Y(t.y) - 2);
       const w = ctx.measureText(t.text).width + 4;
-      const box = [px - w / 2, py - 12, px + w / 2, py];
+      const box = inv ? [px - w / 2, py, px + w / 2, py + 12] : [px - w / 2, py - 12, px + w / 2, py];
       if (placed.some((b) => !(box[2] < b[0] || box[0] > b[2] || box[3] < b[1] || box[1] > b[3]))) continue;
       placed.push(box);
       ctx.fillStyle = themed(t.color) || INK;

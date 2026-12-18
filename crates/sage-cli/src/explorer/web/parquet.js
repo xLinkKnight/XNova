@@ -257,7 +257,7 @@ async function loadFolder(src, status) {
     for (const e of d.extra || []) extra[e] = t.columns[e] || [];
     datasets.push({ id: d.id, label: d.label, level: d.level, scale: d.scale, quant: d.quant, source: d.source, samples: d.samples, ids: t.columns.id, protein: t.columns.protein, extra, log2 });
   }
-  return { schema: man.schema, xnova: man.xnova, created: man.created, experiment: man.experiment, settings: man.settings, qc: man.qc, methods: man.methods || [], notes: man.notes || [],
+  return { schema: man.schema, xnova: man.xnova, created: man.created, experiment: man.experiment, settings: man.settings, qc: man.qc, methods: man.methods || [], notes: man.notes || [], diagnostics: man.diagnostics || null,
     runs, samples, datasets, proteins, peptides, crosslinks, sites, protein_info, folderMode: true };
 }
 

@@ -13,8 +13,12 @@ function cached(key, fn) {
 function usedColumns(ds) { const out = []; for (let j = 0; j < ds.m; j++) { const s = ds.sampleIndex[j]; if (s >= 0 && included(s)) out.push(j); } return out; }
 function columnsOf(ds, conds) { return usedColumns(ds).filter(j => conds.includes(sampleOf(ds.sampleIndex[j]).condition)); }
 function colSample(ds, j) { return S.samples[ds.sampleIndex[j]]; }
-/* log2 values; `median`: each sample's median moved to the samples' mean median */
+/* log2 values; `median`: each sample's median moved to the samples' mean
+   median; `quantile`: the used samples' quantile functions made one;
+   `vsn`: variance-stabilized (intensities only) */
 function prepared(ds, normalize) {
+  if (normalize === "quantile") return cached(`qnorm:${ds.id}`, () => quantileNormalize(ds.log2, ds.n, ds.m, usedColumns(ds)));
+  if (normalize === "vsn") return ds.scale === "intensity" ? cached(`vsn:${ds.id}`, () => vsnNormalize(ds.log2, ds.n, ds.m, usedColumns(ds))) : ds.log2;
   if (normalize !== "median") return ds.log2;
   return cached(`norm:${ds.id}`, () => {
     const { n, m, log2 } = ds, med = new Float64Array(m), has = [];
@@ -28,6 +32,8 @@ function prepared(ds, normalize) {
    drawn from a down-shifted normal (Perseus: 1.8 SD down, 0.3 SD wide) */
 function imputed(V, ds, cols, mode) {
   if (mode === "none") return V;
+  if (mode === "minprob") return imputeMinProb(V, ds.n, ds.m, cols);
+  if (mode === "knn") return imputeKnn(V, ds.n, ds.m, cols);
   const { n, m } = ds, out = Float32Array.from(V);
   if (mode === "halfmin") {
     for (let i = 0; i < n; i++) {
@@ -45,6 +51,7 @@ function imputed(V, ds, cols, mode) {
 }
 function rowLabel(ds, i) {
   if (ds.level === "protein" || ds.level === "gene") return ds.level === "gene" ? ds.ids[i] : geneOf(ds.protein[i]) || ds.ids[i];
+  if (ds.level === "site") return `${geneOf(ds.protein[i]) || accession(ds.protein[i])} ${String(ds.ids[i]).replace(/^.*:/, "")}`;
   if (ds.level === "residue_pair" || ds.level === "protein_pair") return ds.ids[i].replace(/\b(sp|tr|sg)\|[^|]+\|/g, "").replace(/_[A-Z0-9]+(?=[: ]|$)/g, "");
   return ds.ids[i];
 }
@@ -64,7 +71,8 @@ function compareResult(c) {
     const V = imputed(prepared(ds, c.normalize), ds, [...A, ...B], c.impute);
     const { n, m } = ds;
     let pairs = null;
-    if (c.test === "paired") {
+    const moderated = c.test === "limma" || c.test === "limma_paired";
+    if (c.test === "paired" || c.test === "limma_paired") {
       const repA = new Map(A.map(j => [sampleOf(ds.sampleIndex[j]).bio_rep, j])), repB = new Map(B.map(j => [sampleOf(ds.sampleIndex[j]).bio_rep, j]));
       pairs = [...repA.keys()].filter(r => r && repB.has(r)).map(r => [repA.get(r), repB.get(r)]);
       if (pairs.length < 2) return fail("A paired test needs replicates numbered alike on both sides (set them on the Experiment page).");
@@ -75,6 +83,8 @@ function compareResult(c) {
     const cv = vals => { let k = 0, mu = 0, m2 = 0; for (const x of vals) { const l = 2 ** x, d = l - mu; k++; mu += d / k; m2 += d * (l - mu); } return k >= 2 && mu > 0 ? 100 * Math.sqrt(m2 / (k - 1)) / mu : NaN; };
     // each row's values on each side, in buffers used again for every row
     const bufA = new Float64Array(A.length), bufB = new Float64Array(B.length);
+    // limma: each row's coefficient, its unscaled standard error, residual variance and df
+    const lm = moderated ? { coef: new Float64Array(n).fill(NaN), un: new Float64Array(n).fill(NaN), s2: new Float64Array(n).fill(NaN), df: new Float64Array(n).fill(NaN) } : null;
     for (let i = 0; i < n; i++) {
       const base = i * m;
       let ka = 0, kb = 0;
@@ -90,10 +100,23 @@ function compareResult(c) {
       let r;
       if (c.test === "student") r = student(a, b);
       else if (c.test === "mwu") r = mannWhitney(a, b);
+      else if (c.test === "limma") {
+        const df = a.length + b.length - 2;
+        if (df > 0) { const ma = mean(a), mb = mean(b); let ss = 0; for (const x of a) ss += (x - ma) ** 2; for (const x of b) ss += (x - mb) ** 2; lm.coef[i] = ma - mb; lm.un[i] = Math.sqrt(1 / a.length + 1 / b.length); lm.s2[i] = ss / df; lm.df[i] = df; }
+        continue;
+      }
+      else if (c.test === "limma_paired") {
+        const d = pairs.map(([x, y]) => V[i * m + x] - V[i * m + y]).filter(isNum);
+        if (d.length) fc[i] = mean(d);
+        if (d.length >= Math.max(2, c.minValid)) { lm.coef[i] = mean(d); lm.un[i] = 1 / Math.sqrt(d.length); lm.s2[i] = variance(d); lm.df[i] = d.length - 1; }
+        continue;
+      }
       else if (c.test === "paired") { const pr = pairs.map(([x, y]) => [V[i * m + x], V[i * m + y]]).filter(([x, y]) => isNum(x) && isNum(y)); r = pr.length >= Math.max(2, c.minValid) ? paired(pr) : { p: NaN }; if (pr.length) fc[i] = mean(pr.map(([x, y]) => x - y)); }
       else r = welch(a, b);
       p[i] = r.p;
     }
+    let prior = null;
+    if (moderated) { const r = moderatedT(lm.coef, lm.un, lm.s2, lm.df); p.set(r.p); prior = { d0: r.d0, s0sq: r.s0sq }; }
     const q = c.correction === "bonferroni" ? bonferroni(p) : c.correction === "none" ? Float64Array.from(p) : bh(p);
     const call = new Int8Array(n);
     let up = 0, down = 0, tested = 0;
@@ -102,13 +125,13 @@ function compareResult(c) {
       const s = c.useP ? p[i] : q[i];
       if (isNum(s) && s <= c.q && Math.abs(fc[i]) >= c.fc) { call[i] = fc[i] > 0 ? 1 : -1; if (call[i] > 0) up++; else down++; }
     }
-    return { ok: true, ds, A, B, fc, p, q, call, up, down, tested, meanA, meanB, nA, nB, cvA, cvB };
+    return { ok: true, ds, A, B, fc, p, q, call, up, down, tested, meanA, meanB, nA, nB, cvA, cvB, prior };
   });
 }
-const TESTS = [["welch", "Welch's t-test"], ["student", "Student's t-test"], ["paired", "Paired t-test (by replicate)"], ["mwu", "Mann-Whitney U"]];
+const TESTS = [["welch", "Welch's t-test"], ["student", "Student's t-test"], ["limma", "Moderated t-test (limma)"], ["paired", "Paired t-test (by replicate)"], ["limma_paired", "Moderated paired t-test (limma, by replicate)"], ["mwu", "Mann-Whitney U"]];
 const CORRECTIONS = [["bh", "Benjamini-Hochberg (FDR)"], ["bonferroni", "Bonferroni"], ["none", "None"]];
-const IMPUTE = [["none", "None: test the values measured"], ["halfmin", "Half the protein's minimum"], ["normal", "Down-shifted normal (Perseus)"]];
-const NORMALIZE = [["none", "As quantified"], ["median", "Median-centred per sample"]];
+const IMPUTE = [["none", "None: test the values measured"], ["halfmin", "Half the protein's minimum"], ["normal", "Down-shifted normal (Perseus)"], ["minprob", "MinProb (each sample's 1% quantile)"], ["knn", "k nearest neighbours (k = 10)"]];
+const NORMALIZE = [["none", "As quantified"], ["median", "Median-centred per sample"], ["quantile", "Quantile"], ["vsn", "Variance-stabilizing (vsn; intensities)"]];
 
 /* ---------- volcano ---------- */
 const VOLCANO_DEFAULTS = { labels: 12, colorBy: "call", yAxis: "p", pointSize: 3 };
@@ -175,7 +198,7 @@ RENDER.compare = sec => {
       <div class="card glass"><div class="head"><h2 id="cmptitle">Volcano plot</h2><span class="sub" id="cmpsub"></span></div><div id="volcano"></div><p class="note">Hover for the values, click a point for its details, drag a rectangle to pick several (the table below then shows those).</p></div>
     </div>
     <div class="card glass"><div class="head"><h2>Results</h2><span class="sub" id="ressub"></span>
-      <div class="right"><input class="input sm" id="resq" placeholder="Filter" style="width:200px" value="${esc(CMPUI.q)}"><div class="seg" id="resf"><button data-f="all">All</button><button data-f="changed">Changed</button><button data-f="up">Up</button><button data-f="down">Down</button><button data-f="brushed">Picked</button></div></div></div><div id="restable"></div></div>
+      <div class="right"><input class="input sm" id="resq" placeholder="Filter" style="width:200px" value="${esc(CMPUI.q)}"><div class="seg" id="resf"><button data-f="all">All</button><button data-f="changed">Changed</button><button data-f="up">Up</button><button data-f="down">Down</button><button data-f="brushed">Picked</button></div><button class="btn sm" id="resprof" title="The first 20 rows shown (pick some on the volcano plot, or filter), across the samples">Profiles</button></div></div><div id="restable"></div></div>
     <div class="grid g2">
       <div class="card glass"><div class="head"><h2>Ratios</h2><span class="sub">the distribution of log2 fold changes${""}</span></div><div id="ratios"></div><div id="ratiotable"></div></div>
       <div class="card glass"><div class="head"><h2>Across conditions</h2><span class="sub">one-way ANOVA or Kruskal-Wallis</span></div><div id="anova"></div></div>
@@ -210,7 +233,7 @@ function drawComparisonSide(sec) {
   side.innerHTML = `<div class="head"><h2>Comparisons</h2><span class="sub">${S.comparisons.length}</span></div>
     <div class="cmplist">${list || `<div class="empty">None yet. Add one above${groupConditions().length < 2 ? ", after grouping samples into conditions on the Experiment page" : ""}.</div>`}</div>
     ${c ? `<h3>This comparison</h3>
-    <div class="field"><span>Quantities</span><select class="input" data-k="dataset">${S.datasets.map(d => `<option value="${d.id}"${d.id === c.dataset ? " selected" : ""}>${esc(d.label)}</option>`).join("")}</select></div>
+    <div class="field"><span>Quantities</span><div class="row" style="flex-wrap:nowrap"><select class="input" data-k="dataset" style="flex:1;min-width:0">${S.datasets.map(d => `<option value="${d.id}"${d.id === c.dataset ? " selected" : ""}>${esc(d.label)}</option>`).join("")}</select><button class="btn sm" data-a="derive" title="Peptides or sites summed into proteins or genes, or relative to their protein">Derived…</button></div></div>
     <div class="vs" style="margin:10px 0"><div class="field"><span>Numerator (A)</span><div class="picker">${chips("num", c.num)}</div></div><div class="mid">vs</div><div class="field"><span>Denominator (B)</span><div class="picker">${chips("den", c.den)}</div></div></div>
     <div class="grid g2" style="gap:10px">
       <label class="field"><span>Test</span><select class="input" data-k="test">${opt(TESTS, c.test)}</select></label>
@@ -223,6 +246,8 @@ function drawComparisonSide(sec) {
       <label class="check" style="margin-top:18px"><input type="checkbox" data-k="useP"${c.useP ? " checked" : ""}> Cut on p, not q</label>
     </div>
     <p class="note">The fold change is the difference of the sides' mean log2 values (the ratio of geometric means). Imputed values change the test, not which proteins were measured; leave imputation off unless the missing values are below detection.</p>` : ""}`;
+  const derive = side.querySelector('[data-a="derive"]');
+  if (derive) derive.onclick = () => derivedDialog(d => { if (d) c.dataset = d.id; save(); drawComparisonSide(sec); drawComparison(sec); invalidate("overview", "proteins"); });
   side.querySelectorAll(".cmp").forEach(e => e.onclick = ev => { if (ev.target.closest("[data-del]")) return; S.active.comparison = e.dataset.id; save(); drawComparisonSide(sec); drawComparison(sec); invalidate("overview", "proteins"); });
   side.querySelectorAll("[data-del]").forEach(b => b.onclick = () => { S.comparisons = S.comparisons.filter(x => x.id !== b.dataset.del); if (S.active.comparison === b.dataset.del) S.active.comparison = (S.comparisons[0] || {}).id || null; save(); invalidate("compare", "overview", "proteins"); });
   side.querySelectorAll("[data-side]").forEach(ch => ch.onclick = () => {
@@ -251,7 +276,7 @@ function drawComparison(sec) {
     return;
   }
   const ds = res.ds;
-  sec.querySelector("#cmpsub").textContent = `${ds.label} · ${res.A.length} vs ${res.B.length} samples · ${fmtInt(res.tested)} tested · ${TESTS.find(t => t[0] === c.test)[1]}, ${CORRECTIONS.find(t => t[0] === c.correction)[1]}`;
+  sec.querySelector("#cmpsub").textContent = `${ds.label} · ${res.A.length} vs ${res.B.length} samples · ${fmtInt(res.tested)} tested · ${TESTS.find(t => t[0] === c.test)[1]}${res.prior ? ` (prior: d0 ${isFinite(res.prior.d0) ? fmtNum(res.prior.d0, 2) : "∞"}, s0 ${fmtSig(Math.sqrt(res.prior.s0sq), 3)})` : ""}, ${CORRECTIONS.find(t => t[0] === c.correction)[1]}${c.normalize === "vsn" && ds.scale !== "intensity" ? " · vsn needs intensities: as quantified" : ""}`;
   figure(vol, "volcano", st => volcanoSpec(st, c, res, {}), VOLCANO_DEFAULTS);
   drawResultTable(sec, c, res);
   drawRatios(sec, c, res);
@@ -286,10 +311,57 @@ function drawResultTable(sec, c, res) {
     sec.querySelectorAll("#resf button").forEach(b => b.classList.toggle("on", b.dataset.f === f));
   };
   sec.querySelectorAll("#resf button").forEach(b => b.onclick = () => { CMPUI.filter = b.dataset.f; apply(); });
+  sec.querySelector("#resprof").onclick = () => openProfiles(ds, CMPUI.table.view.slice(0, 20), comparisonName(c));
   sec.querySelector("#resq").oninput = debounce(ev => { CMPUI.q = ev.target.value; apply(); }, 150);
   sec.querySelector("#ressub").textContent = `${fmtInt(res.up)} up, ${fmtInt(res.down)} down at |log2 FC| ≥ ${c.fc} and ${c.useP ? "p" : "q"} ≤ ${c.q}`;
   CMPUI.apply = apply;
   apply();
+}
+/* several rows across the samples used (condition order), or each
+   condition's mean ± SD: up to 20, each its colour; gaps where a sample has
+   no value */
+const PROFILE = { mode: "samples" };
+function openProfiles(ds, rows, title) {
+  if (!rows.length) { toast("No rows shown to plot."); return; }
+  rows = rows.slice(0, 20);
+  const scrim = el("div", { class: "scrim" });
+  scrim.innerHTML = `<div class="dialog glass" role="dialog" style="width:min(1200px,100%)"><div class="dhead row" style="justify-content:space-between"><h2>Profiles: ${esc(title || ds.label)}</h2>
+    <div class="row"><div class="seg" id="profmode"><button data-m="samples">Each sample</button><button data-m="conditions">Condition means ± SD</button></div><button class="btn sm icon ghost" data-a="close">${ICONS.close}</button></div></div>
+    <p>${rows.length} rows of ${esc(ds.label)} (log2${ds.scale === "log2ratio" ? " ratios" : ""}), the samples used in condition order.</p><div id="profplot"></div></div>`;
+  document.body.appendChild(scrim);
+  const close = () => scrim.remove();
+  scrim.addEventListener("mousedown", ev => { if (ev.target === scrim) close(); });
+  scrim.querySelector('[data-a="close"]').onclick = close;
+  const draw = () => {
+    scrim.querySelectorAll("#profmode button").forEach(b => b.classList.toggle("on", b.dataset.m === PROFILE.mode));
+    const conds = S.design.conditions.map(c => c.name);
+    const cols = usedColumns(ds).slice().sort((a, b) => conds.indexOf(sampleOf(ds.sampleIndex[a]).condition) - conds.indexOf(sampleOf(ds.sampleIndex[b]).condition));
+    const byCond = PROFILE.mode === "conditions";
+    const keys = byCond ? conds.filter(c => cols.some(j => sampleOf(ds.sampleIndex[j]).condition === c)) : cols.map(j => S.samples[ds.sampleIndex[j]].name);
+    const value = (i, key) => {
+      if (!byCond) { const j = cols[keys.indexOf(key)]; return ds.log2[i * ds.m + j]; }
+      const v = cols.filter(j => sampleOf(ds.sampleIndex[j]).condition === key).map(j => ds.log2[i * ds.m + j]).filter(isNum);
+      return v.length ? mean(v) : NaN;
+    };
+    const sdOf = (i, key) => { const v = cols.filter(j => sampleOf(ds.sampleIndex[j]).condition === key).map(j => ds.log2[i * ds.m + j]).filter(isNum); return v.length >= 2 ? sd(v) : 0; };
+    const layers = [], all = [];
+    rows.forEach((i, k) => {
+      const color = paletteColor(k);
+      let run = [];
+      const flush = () => { if (run.length > 1) layers.push({ type: "line", points: run, color, width: 1.4, tip: p => `<b>${esc(rowLabel(ds, i))}</b><br>${esc(p[0])}: ${fmtNum(p[1], 2)}` }); run = []; };
+      for (const key of keys) { const v = value(i, key); if (isNum(v)) { run.push([key, v]); all.push(v); if (byCond) { const e = sdOf(i, key); if (e) { layers.push({ type: "line", points: [[key, v - e], [key, v + e]], color, width: 1, opacity: 0.6 }); all.push(v - e, v + e); } } } else flush(); }
+      flush();
+      layers.push({ type: "points", data: keys.filter(key => isNum(value(i, key))), x: key => key, y: key => value(i, key), fill: () => color, r: () => 0.8, tip: key => `<b>${esc(rowLabel(ds, i))}</b><br>${esc(key)}: ${fmtNum(value(i, key), 2)}`, click: () => openFeature(ds, i) });
+    });
+    figure(scrim.querySelector("#profplot"), "profiles", st => ({
+      title: `Profiles, ${ds.label}`, height: 420, size: (avail, s2) => ({ width: bandWidth(keys.length, avail, byCond ? 90 : 34), height: s2.height || 420 }),
+      x: { type: "band", domain: keys, padding: 0.2, labelChars: 18 }, y: { type: "linear", domain: extent(all, 0.08), label: ds.scale === "log2ratio" ? "log2 ratio" : "log2 value" },
+      layers, legend: rows.map((i, k) => ({ key: String(i), label: rowLabel(ds, i), color: paletteColor(k) })),
+      csv: () => rows.map(i => Object.fromEntries([["row", rowLabel(ds, i)], ...keys.map(key => [key, value(i, key)])])),
+    }), { pointSize: 4 });
+  };
+  scrim.querySelectorAll("#profmode button").forEach(b => b.onclick = () => { PROFILE.mode = b.dataset.m; draw(); });
+  draw();
 }
 /* the fold changes' distribution, by organism where there are several */
 function drawRatios(sec, c, res) {
@@ -484,6 +556,38 @@ function openSample(s) {
 }
 
 /* ---------- dataset picker ---------- */
+/* MDS of the samples used (limma's plotMDS): the rows measured in all of them */
+function mdsResult(ds) {
+  return cached(`mds:${ds.id}`, () => {
+    const cols = usedColumns(ds), { n, m } = ds, rows = [];
+    for (let i = 0; i < n; i++) if (cols.every(j => isNum(ds.log2[i * m + j]))) rows.push(i);
+    if (cols.length < 3) return { ok: false, message: "MDS needs three samples or more." };
+    if (rows.length < 10) return { ok: false, message: "Too few rows measured in every sample used." };
+    const X = cols.map(j => Float64Array.from(rows, i => ds.log2[i * m + j]));
+    const r = mds(X, 500);
+    return r ? { ok: true, cols, rows, ...r } : { ok: false, message: "No MDS for these samples." };
+  });
+}
+function drawMds(sec, ds) {
+  const host = sec.querySelector("#mds");
+  if (!host || !ds) return;
+  const r = mdsResult(ds);
+  if (!r.ok) { host.innerHTML = `<div class="empty">${esc(r.message)}</div>`; return; }
+  sec.querySelector("#mdssub").textContent = `${fmtInt(r.rows.length)} rows measured in all ${r.cols.length} samples used; distances from the ${r.top} largest log2 differences ${r.pairwise ? "of each pair" : "(the most variable rows)"}, as limma's plotMDS`;
+  const pts = r.cols.map((j, k) => ({ s: ds.sampleIndex[j], x: r.x[k], y: r.y[k] }));
+  figure(host, "mds", st => ({
+    title: "Multidimensional scaling", height: 380,
+    x: { type: "linear", domain: extent(pts.map(p => p.x), 0.12), label: `Leading log2 FC dim 1 (${fmtNum(100 * r.share[0], 0)}%)` },
+    y: { type: "linear", domain: extent(pts.map(p => p.y), 0.12), label: `Leading log2 FC dim 2 (${fmtNum(100 * r.share[1], 0)}%)` },
+    size: (avail, s2) => { const h = s2.height || 380; return { width: Math.min(avail, Math.round(h * 1.9)), height: h }; },
+    layers: [{ type: "points", data: pts, x: p => p.x, y: p => p.y, fill: p => conditionColor(sampleOf(p.s).condition),
+      tip: p => `<b>${esc(S.samples[p.s].name)}</b><br>${esc(sampleOf(p.s).condition)}<br><span class="m">dim 1 ${fmtNum(p.x, 2)}, dim 2 ${fmtNum(p.y, 2)}</span>`, click: p => openSample(p.s),
+      labels: st.names ? { items: pts, text: p => S.samples[p.s].name.slice(-16) } : null }],
+    legend: S.design.conditions.filter(c => pts.some(p => sampleOf(p.s).condition === c.name)).map(c => ({ key: c.name, label: c.name, color: c.color, condition: true })),
+    extras: [{ key: "names", label: "Sample names", type: "check" }],
+    csv: () => pts.map(p => ({ sample: S.samples[p.s].name, condition: sampleOf(p.s).condition, dim1: p.x, dim2: p.y })),
+  }), { pointSize: 6, names: true });
+}
 function datasetPicker(id) {
   return `<select class="input" id="${id}" title="Which quantities">${S.datasets.map(d => `<option value="${d.id}"${d.id === S.active.dataset ? " selected" : ""}>${esc(d.label)} · ${fmtInt(d.n)}</option>`).join("")}</select>`;
 }
@@ -501,9 +605,11 @@ RENDER.multivariate = sec => {
     <div class="pagehead"><div><h1>Multivariate</h1><p>How the samples relate: principal components, correlations and clustering, on the samples used.</p></div><div class="right">${datasetPicker("mvds")}</div></div>
     <div class="grid g-3-2"><div class="card glass"><div class="head"><h2>Principal components</h2><span class="sub">${p.ok ? esc(p.note) + (st.scale ? ", scaled" : ", centred") : ""}</span></div><div id="pca"></div></div>
       <div class="card glass"><div class="head"><h2>What drives PC${st.pcx}</h2><span class="sub">the largest loadings</span></div><div id="loadings"></div><div id="scree"></div></div></div>
+    <div class="card glass"><div class="head"><h2>Multidimensional scaling</h2><span class="sub" id="mdssub"></span></div><div id="mds"></div></div>
     <div class="card glass"><div class="head"><h2>Sample correlation</h2><span class="sub" id="corsub"></span><div class="right"><div class="seg" id="cormethod"><button data-m="pearson">Pearson</button><button data-m="spearman">Spearman</button></div><div class="seg" id="cororder"><button data-o="cluster">Clustered</button><button data-o="condition">By condition</button></div></div></div><div id="corr"></div></div>
     <div class="card glass"><div class="head"><h2>Clustered heat map</h2><span class="sub" id="hmsub"></span><div class="right"><select class="input sm" id="hmn" title="How many rows"><option value="25">25 rows</option><option value="50">50 rows</option><option value="100">100 rows</option><option value="200">200 rows</option><option value="500">500 rows</option></select><select class="input sm" id="hmwhich"><option value="var">most variable</option><option value="sig">changed in the comparison</option></select><select class="input sm" id="hmcols" title="Columns"><option value="auto">columns: automatic</option><option value="samples">each sample</option><option value="means">condition means</option></select></div></div><div id="heat"></div></div>`;
   wirePicker(sec, "mvds");
+  drawMds(sec, ds);
   if (!p.ok) { sec.querySelector("#pca").innerHTML = `<div class="empty">${esc(p.message)}</div>`; }
   else {
     figure(sec.querySelector("#pca"), "pca", s2 => { const q = pcaResult(ds, !!s2.scale); return q.ok ? pcaSpec(s2, q) : null; }, PCA_DEFAULTS);
@@ -728,11 +834,12 @@ function openFeature(ds, row) {
   if (ds.level === "protein") return openProtein(ds.protein[row], null, ds, row);
   const dr = $("detail");
   dr.innerHTML = `<div class="dhead"><h2>${esc(rowLabel(ds, row))}</h2><span class="spacer"></span><button class="btn sm icon ghost" data-a="close">${ICONS.close}</button></div>
-    <p class="dsub">${esc(ds.label)}${ds.protein[row] ? " · " + esc(geneOf(ds.protein[row])) + " " + esc(accession(ds.protein[row])) : ""}</p><div id="fvals"></div><div id="fcmp"></div>`;
+    <p class="dsub">${esc(ds.label)}${ds.protein[row] ? " · " + esc(geneOf(ds.protein[row])) + " " + esc(accession(ds.protein[row])) : ""}</p><div id="fvals"></div><div id="fcmp"></div><div id="fev"></div>`;
   dr.classList.add("on");
   dr.querySelector('[data-a="close"]').onclick = () => dr.classList.remove("on");
   featureValues(dr.querySelector("#fvals"), ds, row);
   featureComparisons(dr.querySelector("#fcmp"), ds, row);
+  featureEvidence(dr.querySelector("#fev"), ds, row);
 }
 /* each sample's value of a row, by condition */
 function featureValues(host, ds, row) {
@@ -812,11 +919,12 @@ function openPeptide(k) {
   dr.innerHTML = `<div class="dhead"><h2>${peptideHtml(pep)}</h2><span class="spacer"></span><button class="btn sm icon ghost" data-a="close">${ICONS.close}</button></div>
     <p class="dsub"><a href="#" data-prot>${esc(geneOf(prot))} ${esc(accession(prot))}</a>${isNum(c("start") && c("start")[k]) ? ` · residues ${c("start")[k]}-${c("start")[k] + c("sequence")[k].length - 1}` : ""}</p>
     <div class="facts">${[["q-value", fmtP(c("q")[k])], ["PSMs", fmtInt(c("psms")[k])], ["Charges", c("charges")[k]], ["Missed cleavages", c("missed_cleavages")[k]], ["Score", fmtNum(c("score")[k], 1)], ["RT", fmtNum(c("rt")[k], 2) + " min"], ["m/z", fmtNum(c("mz")[k], 4)]].map(([a, b]) => `<div class="fact"><div class="k">${a}</div><div class="v">${esc(b)}</div></div>`).join("")}</div>
-    <div id="fvals" style="margin-top:12px"></div><div id="fcmp"></div>`;
+    <div id="fvals" style="margin-top:12px"></div><div id="fcmp"></div><div id="fev"></div>`;
   dr.classList.add("on");
   dr.querySelector('[data-a="close"]').onclick = () => dr.classList.remove("on");
   dr.querySelector("[data-prot]").onclick = ev => { ev.preventDefault(); openProtein(prot); };
   if (ds && row >= 0) { featureValues(dr.querySelector("#fvals"), ds, row); featureComparisons(dr.querySelector("#fcmp"), ds, row); }
+  evidenceSection(dr.querySelector("#fev"), { kind: "peptide", peptide: pep }, peptideHtml(pep));
 }
 function openCrosslink(r) {
   const T = S.data.crosslinks, c = n => col(T, n), dr = $("detail");
@@ -830,9 +938,10 @@ function openCrosslink(r) {
       .map(([a, b]) => `<div class="fact"><div class="k">${a}</div><div class="v">${esc(b)}</div></div>`).join("")}</div>
     <div class="facts" style="margin-top:10px"><div class="fact"><div class="k">Peptide A</div><div class="v mono">${esc(c("peptide_a")[r])}</div></div><div class="fact"><div class="k">Peptide B</div><div class="v mono">${esc(c("peptide_b")[r])}</div></div></div>
     <div class="row" style="margin-top:10px"><button class="btn sm" data-seq="${esc(pa)}">${esc(geneOf(pa))}: its sequence and crosslinks</button>${pb !== pa ? `<button class="btn sm" data-seq="${esc(pb)}">${esc(geneOf(pb))}: its sequence and crosslinks</button>` : ""}</div>
-    <div id="fvals" style="margin-top:12px"></div><div id="fcmp"></div>`;
+    <div id="fvals" style="margin-top:12px"></div><div id="fcmp"></div><div id="fev"></div>`;
   dr.classList.add("on");
   dr.querySelector('[data-a="close"]').onclick = () => dr.classList.remove("on");
   if (ds && row >= 0) { featureValues(dr.querySelector("#fvals"), ds, row); featureComparisons(dr.querySelector("#fcmp"), ds, row); }
+  if (c("best_file") && c("best_file")[r]) evidenceSection(dr.querySelector("#fev"), { kind: "crosslink", file: c("best_file")[r], scan: String(c("best_scan")[r]) }, `${esc(geneOf(pa))} ${esc(sa)} – ${esc(geneOf(pb))} ${esc(sb)}`);
   dr.querySelectorAll("[data-seq]").forEach(b => b.onclick = () => { SEQUI.mode = "crosslinks"; openProtein(b.dataset.seq); });
 }

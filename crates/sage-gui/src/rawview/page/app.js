@@ -651,7 +651,7 @@ async function openMatch(tableName, row) {
   $("match-card").classList.add("shown");
   await matchView.open(S.folder.id, tableName, row);
   const p = matchView.panel;
-  if (!p || !p.match) return;
+  if (EMBED || !p || !p.match) return;
   // the maps follow: the match's run, crosshair and selection
   if (!S.run || S.run.id !== p.run.id) {
     const info = await api(`runs/${p.run.id}/info`);
@@ -732,7 +732,8 @@ function init() {
   specPlot = new Plot($("plot"), { xLabel: "m/z", yLabel: "intensity", onClick: (x) => { if (S.spectrum) select(x, S.spectrum.rt * 60); } });
   table = new ResultsTable({ onRow: (file, row) => openMatch(file, row) });
   matchView = new MatchView({
-    onShow: (p) => showMatchOnMaps(p),
+    // in a results explorer: the whole viewer at this match, in a new tab
+    onShow: (p) => EMBED ? p.match.row >= 0 && window.open(`./?${query({ t: TOKEN, results: S.folder.id, table: p.match.table, row: p.match.row })}`, "_blank", "noopener") : showMatchOnMaps(p),
     onEvidence: (file, scan) => openMatchAt(file, scan),
     onSpectrum: (p) => { setTab("raw"); showSpectrum({ precursor: p.precursor.id }); $("spectrum-card").scrollIntoView({ behavior: "smooth" }); },
   });
@@ -833,6 +834,14 @@ function init() {
   $("idx").addEventListener("change", () => showSpectrum({ index: parseInt($("idx").value, 10) || 0 }));
   document.addEventListener("keydown", (e) => {
     const tag = (document.activeElement && document.activeElement.tagName) || "";
+    if (EMBED) {
+      // the explorer steps through its list (up, down) and closes (Escape)
+      if (!/INPUT|SELECT|TEXTAREA/.test(tag) && ["ArrowUp", "ArrowDown", "Escape"].includes(e.key)) {
+        parent.postMessage({ xnova: "key", key: e.key }, location.origin);
+        e.preventDefault();
+      }
+      return;
+    }
     if (/INPUT|SELECT|TEXTAREA/.test(tag) || $("raw").hidden) return;
     if (document.activeElement && document.activeElement.id === "tbl-grid") return;
     if (e.key === "ArrowRight") { step(1, e.shiftKey); e.preventDefault(); }
@@ -865,11 +874,59 @@ function init() {
   for (const b of document.querySelectorAll("#tabs button")) b.addEventListener("click", () => setTab(b.dataset.tab));
   addFigureButtons();
 
+  if (EMBED && TOKEN) { startEmbed(); return; }
   if (location.protocol === "file:" || !TOKEN) {
     status("Open this page from XNova (Raw data viewer… at the top of its window): XNova serves it and reads the data. Opened from a file, or without XNova's address, it cannot reach XNova.", "err");
     return;
   }
   start();
+}
+
+// in a results explorer's spectrum window: the match card alone; the
+// explorer opens its matches (window.xnovaMatch) and sets the theme
+async function startEmbed() {
+  document.body.classList.add("embed");
+  $("app").classList.add("shown");
+  $("match-card").classList.add("shown");
+  $("m-show").textContent = "Open in the raw-data viewer";
+  $("m-show").title = "This match in the whole raw-data viewer (its run's heat maps, spectra and results table), in a new tab";
+  const params = new URLSearchParams(location.search);
+  let ready = null;
+  window.xnovaMatch = {
+    open: async (table, row) => { await ready; return openMatch(table, row); },
+    openScan: async (file, scan, proforma, charge, info) => { await ready; return openScanPanel(file, scan, proforma, charge, info); },
+    theme: (name) => { if (name === "dark" || name === "light") { applyTheme(name); redrawAll(); } },
+  };
+  ready = api(`results/${params.get("results")}/info`).then((info) => { S.folder = info; });
+  try {
+    await ready;
+    const t = params.get("table"), row = params.get("row");
+    if (t && row !== null) await openMatch(t, parseInt(row, 10));
+  } catch (e) {
+    $("m-title").textContent = e.message;
+  }
+}
+
+// a spectrum annotated with a peptide traced by hand (no match): its MS2,
+// and the what-if box to try another
+async function openScanPanel(file, scan, proforma, charge, info = {}) {
+  $("match-card").classList.add("shown");
+  $("m-title").textContent = "Reading the spectrum…";
+  try {
+    const a = await api(`results/${S.folder.id}/annotate?${query({ file, scan, proforma, charge, model: $("m-model").value })}`);
+    const here = "A peptide traced by hand: its chromatogram in every run is in the explorer.";
+    const p = {
+      match: { title: `${proforma}, ${charge}+ (traced by hand)`, kind: "Linear", class: "Traced", peptide: proforma, partner: "", proteins: "", file, scan, charge,
+        rt: info.rt, exp_mz: info.mz, calc_mz: info.mz, ppm: 0, im: null, score: NaN, spectrum_q: NaN, q: NaN, target: true, table: "", row: -1 },
+      precursor: null, ms1: { error: here }, xic: { error: here }, mobilogram: { error: here }, ms2: a, evidence: [],
+    };
+    matchView.request = { folderId: S.folder.id, table: "", row: -1 };
+    matchView.retrace = () => openScanPanel(file, scan, proforma, charge, info);
+    matchView.panel = p;
+    matchView.render(p);
+  } catch (e) {
+    $("m-title").textContent = e.message;
+  }
 }
 
 async function start() {

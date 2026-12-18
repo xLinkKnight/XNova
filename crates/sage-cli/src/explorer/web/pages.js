@@ -411,7 +411,8 @@ RENDER.qc = sec => {
     <div class="card glass"><div class="head"><h2>What stands out</h2><span class="sub">robust z beyond 3.5, drift (Spearman's ρ over the sequence, p &lt; 0.01), and outliers within a condition (Dixon's Q for 3 to 10 samples, Grubbs above)</span></div><div id="qcflags"></div></div>
     ${S.runs.some(r => r.tic && r.tic.length) ? `<div class="card glass"><div class="head"><h2>MS1 total ion current</h2><span class="sub">each run's chromatogram, coloured by condition</span></div><div id="qctic"></div></div>` : ""}
     <div class="card glass"><div class="head"><h2>Every metric, every run</h2><span class="sub">robust z of each metric against the runs used (red above, blue below the median); runs in acquisition order</span></div><div id="qcheat"></div></div>
-    <div class="card glass"><div class="head"><h2>Runs</h2><span class="sub">every metric; click a run for its details</span></div><div id="qctable"></div></div>`;
+    <div class="card glass"><div class="head"><h2>Runs</h2><span class="sub">every metric; click a run for its details</span></div><div id="qctable"></div></div>
+    ${S.data.diagnostics ? `<div id="qcdiag"></div>` : ""}`;
   sec.querySelector("#qcmetric").onchange = ev => { QCUI.metric = ev.target.value; drawQcMain(sec); };
   sec.querySelectorAll("#qcx button").forEach(b => b.onclick = () => { if (b.disabled) return; QCUI.x = b.dataset.x; sec.querySelectorAll("#qcx button").forEach(x => x.classList.toggle("on", x === b)); drawQcMain(sec); drawTic(sec); });
   sec.querySelectorAll("#qccolor button").forEach(b => b.onclick = () => { QCUI.colorBy = b.dataset.c; sec.querySelectorAll("#qccolor button").forEach(x => x.classList.toggle("on", x === b)); drawQcMain(sec); });
@@ -425,6 +426,7 @@ RENDER.qc = sec => {
   drawTic(sec);
   drawQcHeat(sec, avail);
   drawRunTable(sec, avail);
+  drawDiagnostics(sec);
 };
 function drawQcMain(sec) {
   sec.querySelector("#qctitle").textContent = metric(QCUI.metric).label;

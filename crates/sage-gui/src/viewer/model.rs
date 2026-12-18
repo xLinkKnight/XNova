@@ -1497,7 +1497,7 @@ fn find_multi_stub_ions(views: &mut [PeakView], link: &Link, charge: u8, model: 
 }
 
 /// The monoisotopic (neutral) mass of a peptide in ProForma
-fn peptide_mass(proforma: &str) -> Option<f64> {
+pub fn peptide_mass(proforma: &str) -> Option<f64> {
     let (ions, _) = PeptidoformIonSet::pro_forma(proforma, &mzcore::ontology::STATIC_ONTOLOGIES).ok()?;
     ions.formulas().first().map(|f| f.monoisotopic_mass().value)
 }

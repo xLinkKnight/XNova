@@ -762,19 +762,23 @@ impl SageGui {
     }
 
     fn show_explorer(&mut self, page: &Path) {
-        // a large experiment's page reads its tables from the folder beside
-        // it, which a browser allows over http only: through the local server
-        if explorer_reads_folder(page) {
-            let folder = page.parent().unwrap_or(Path::new("."));
-            let url = self.local_server().and_then(|server| server.open_explorer(folder));
-            self.explorer_message = Some(match url.and_then(|url| open_url(&url).map_err(|e| format!("your web browser did not open ({e})"))) {
-                Ok(()) => (false, "Results explorer opened in your web browser (it reads its tables through XNova: keep XNova open while you use it)".into()),
-                Err(e) => (true, format!("Results explorer: {e}")),
+        // through the local server: the page shows its identifications'
+        // spectra from there, and a large experiment's page reads its tables
+        // from the folder beside it (a browser allows both over http only)
+        let folder = page.parent().unwrap_or(Path::new("."));
+        let served = self.local_server().and_then(|server| server.open_explorer(folder));
+        if let Ok(url) = served {
+            self.explorer_message = Some(match open_url(&url) {
+                Ok(()) => (false, "Results explorer opened in your web browser (its spectra come through XNova: keep XNova open while you use it)".into()),
+                Err(e) => (true, format!("Results explorer: your web browser did not open ({e})")),
             });
             return;
         }
+        // no local server: the page itself, without spectra (and a large
+        // experiment's page cannot read its tables)
+        let note = if explorer_reads_folder(page) { "; this experiment's page reads its tables through XNova, which could not serve it" } else { "" };
         self.explorer_message = Some(match open_url(&file_url(page)) {
-            Ok(()) => (false, "Results explorer opened in your web browser".into()),
+            Ok(()) => (!note.is_empty(), format!("Results explorer opened in your web browser{note}")),
             Err(e) => (true, format!("Results explorer: your web browser did not open ({e}); open {} yourself", page.display())),
         });
     }

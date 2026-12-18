@@ -384,7 +384,7 @@ pub fn write_all(folder: &Path, data: &Data) -> anyhow::Result<usize> {
 
     let manifest = json!({
         "schema": super::SCHEMA, "xnova": data.xnova, "created": data.created, "experiment": data.experiment,
-        "settings": data.settings, "qc": data.qc, "methods": data.methods, "notes": data.notes,
+        "settings": data.settings, "qc": data.qc, "methods": data.methods, "notes": data.notes, "diagnostics": data.diagnostics,
         "tables": tables, "datasets": datasets,
         "about": "Each folder is a Delta Lake table of one Parquet file; the page reads these files when the experiment is too large to hold in explorer.html. DuckDB: SELECT * FROM 'explorer/proteins/*.parquet' or delta_scan('explorer/proteins').",
     });
