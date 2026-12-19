@@ -577,6 +577,44 @@ fn window_picture(images: &Path, name: &str, tab: Tab, size: egui::Vec2, s: &Set
     println!("{}", path.display());
 }
 
+/// The FASTA fields' Download window over the Files tab (UniProt's
+/// proteomes now, else the cached ones), saved as `images/fasta-download.png`
+fn download_picture(images: &Path, s: &Settings, sage: &str) {
+    let (settings, sage) = (s.clone(), sage.to_string());
+    let catalog = databases::picture_catalog();
+    let folder = databases::default_folder(&sage).display().to_string();
+    let mut app: Option<SageGui> = None;
+    let mut harness = Harness::builder().with_size(egui::vec2(1100.0, 860.0)).with_pixels_per_point(1.25).build_state(
+        move |ctx, _: &mut bool| {
+            let Some(app) = app.as_mut() else {
+                let mut new = example_app(ctx, &settings, &sage);
+                new.tab = Tab::Files;
+                let upid = catalog.proteomes.first().map(|p| p.upid.clone()).unwrap_or_default();
+                new.fasta_download.open_with(databases::Target::Fasta, &folder, catalog.clone());
+                let options = databases::Options { reviewed: true, isoforms: false, trembl: false, irt: false, contaminants: true };
+                new.fasta_download.preview(&upid, options, false, false);
+                app = Some(new);
+                return;
+            };
+            app.draw(ctx);
+        },
+        false,
+    );
+    harness.run_steps(8);
+    let path = images.join("fasta-download.png");
+    harness.render().expect("render").save(&path).unwrap();
+    println!("{}", path.display());
+}
+
+/// The Download window's picture alone (`guide_pictures` makes it with the others)
+#[test]
+#[ignore]
+fn guide_download_picture() {
+    let docs = PathBuf::from(std::env::var("SAGE_GUI_GUIDE").expect("set SAGE_GUI_GUIDE"));
+    let dir = example_dir();
+    download_picture(&docs.join("images"), &example_settings(&dir), &example_sage(&dir));
+}
+
 #[test]
 fn tables_merge_what_each_drawing_showed() {
     let row = |l: &str| Item::Row { label: l.into(), tip: format!("tip {l}") };
@@ -702,6 +740,8 @@ fn guide_pictures() {
     // the whole window, and the example's results on the Annotated spectra tab
     window_picture(&images, "window", Tab::Files, egui::vec2(1100.0, 760.0), &s, &sage);
     window_picture(&images, "tab-annotated-spectra", Tab::Viewer, egui::vec2(1300.0, 900.0), &s, &sage);
+    // the FASTA fields' Download window
+    download_picture(&images, &s, &sage);
     fill_navigation(&docs);
 }
 

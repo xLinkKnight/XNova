@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Download a protein database from UniProt** (Files tab): **Download…** beside the FASTA file, Database 1 and Database 2 opens a list of 30 organisms most studied by mass spectrometry (the ten with most PRIDE datasets first) with their UniProt reference proteomes, sequences and last update, asked from UniProt when the window opens (each organism's current reference proteome: dog's and Chinese hamster's have changed); any other organism by name or taxon ID. In the file: reviewed entries (Swiss-Prot), their isoforms, unreviewed ones (TrEMBL), the Biognosys iRT peptides and common contaminants (the GPM's cRAP, 115 proteins, headers `contam_`, those already in the proteome left out). It goes to a `Databases` folder beside sage.exe under a name that says what it holds (both can be changed), is checked against UniProt's count, and fills the field; a `.json` beside it records the UniProt release, proteome, query and counts.
+
 ## [v2.8.2] - 2026-12-18
 
 ### Added

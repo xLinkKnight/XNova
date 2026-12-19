@@ -10,13 +10,27 @@ What to search, where the results go, which programs XNova uses, and how much of
   <a href="images/tab-files.png?raw=true"><img src="images/tab-files.png" alt="The Files tab in the dark theme, with the example's FASTA file, Thermo raw file and results folder"></a>
 </p>
 
-- **Protein database:** one FASTA file, or two for a [database vs. database](features.md#database-vs-database-searches) crosslink search (Database 1 and Database 2). Give a FASTA without decoys: XNova makes its own.
+- **Protein database:** one FASTA file, or two for a [database vs. database](features.md#database-vs-database-searches) crosslink search (Database 1 and Database 2). Give a FASTA without decoys: XNova makes its own. **Download…** gets one from UniProt ([below](#downloading-a-protein-database)).
 - **Spectrum files:** **Add files…** adds mzML (also gzipped), MGF and Thermo `.raw` files, **Add Bruker .d folder…** timsTOF runs, and **Clear list** empties the list. Files and `.d` folders can also be dropped onto the window.
 - **Results:** the folder XNova writes into, made if it does not exist.
 - **Programs:** the `sage.exe` that runs the search, how Thermo `.raw` files are read, and whether XNova may look for [new versions or send usage statistics](features.md#new-versions-and-usage-statistics-if-you-agree) (both only if you agree).
 - **Resources:** CPU threads, a memory limit, the memory allocator, how much the log says, the database's size before a search (**Estimate**), and the GPU.
 
 In the example: `ribosome_171.fasta`, one Thermo `.raw` file read directly, and the folder `results`.
+
+## Downloading a protein database
+
+**Download…** beside each FASTA field (the FASTA file, Database 1 and Database 2) gets an organism's proteome from [UniProt](https://www.uniprot.org) into a FASTA file:
+
+<p align="center">
+  <a href="images/fasta-download.png?raw=true"><img src="images/fasta-download.png" alt="The Download window over the Files tab: the organisms most used in mass spectrometry with their UniProt reference proteomes, sequences and dates, and the options Reviewed, Isoforms, TrEMBL, iRT peptides and Common contaminants"></a>
+</p>
+
+- **The organisms:** 30 of those most studied by mass spectrometry, each with its UniProt reference proteome: common and scientific name, organism (taxon) ID, sequences and when UniProt last updated it. The ten with the most datasets in [PRIDE](https://www.ebi.ac.uk/pride/) come first (human, mouse, baker's yeast, *Arabidopsis*, rat, *E. coli*, cattle, fruit fly, pig, *C. elegans*), the others after them; a click on a column's title sorts each part by it (**The 10 most used in MS first** off: all together). Type in **Filter** to narrow the list, and use **Other organism** to find any other organism's reference proteome by its name or taxon ID.
+- **What goes in the file:** **Reviewed** (Swiss-Prot's curated entries), their **Isoforms**, **TrEMBL** (the proteome's unreviewed entries, many more), the **iRT peptides** of the Biognosys kit (its 11 retention-time peptides as one entry; Escher et al., *Proteomics* 2012, [doi:10.1002/pmic.201100463](https://doi.org/10.1002/pmic.201100463)) and **Common contaminants**: the 115 proteins of the GPM's [cRAP](https://www.thegpm.org/crap/) list (enzymes, keratins, BSA, caseins, standards), their current sequences from UniProt, each header starting with `contam_`; those already in the proteome are left out.
+- **Next** (or Enter) asks where the file goes: a name that says what it holds, such as `Human_UP000005640_reviewed_UniProt-2026_04.fasta`, in a `Databases` folder beside `sage.exe`; change either. **Download** writes the file, checks it (as many sequences as UniProt counts, every header UniProt's), and puts it in the field (unless you untick that). A `.json` file beside it records the UniProt release, the proteome, the query and the counts.
+
+XNova asks UniProt (`rest.uniprot.org`) for the proteomes and their counts when the window opens, and for the sequences when you download; it sends organism and proteome IDs only. Without a connection the window shows the counts it last had. UniProt's data are under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): cite UniProt (see the README).
 
 ## Every option
 
@@ -25,7 +39,7 @@ In the example: `ribosome_171.fasta`, one Thermo `.raw` file read directly, and 
 
 | Option | What it does |
 |---|---|
-| **FASTA file** | Protein sequences to search against, e.g. C:\db\human_uniprot_2026.fasta.<br>Use a database WITHOUT decoys: Sage generates reversed decoys itself (Database tab > Generate decoys). |
+| **FASTA file** | Protein sequences to search against, e.g. C:\db\human_uniprot_2026.fasta.<br>Use a database WITHOUT decoys: Sage generates reversed decoys itself (Database tab > Generate decoys).<br>Download… gets an organism's proteome from UniProt. |
 | **Database 1** | Proteins on one side of the crosslinks (e.g. complex 1). A protein in both files links to either side. |
 | **Database 2** | Proteins on the other side of the crosslinks (e.g. complex 2). |
 

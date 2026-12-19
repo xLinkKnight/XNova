@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod clock;
+mod databases;
 mod design;
 mod design_ui;
 mod display;
@@ -313,6 +314,8 @@ struct SageGui {
     explorer_message: Option<(bool, String)>,
     /// Whether to look for a new XNova version, and what was found (update.rs)
     updates: update::Updates,
+    /// The FASTA fields' Download window: UniProt proteomes (databases.rs)
+    fasta_download: databases::DownloadWindow,
 }
 
 /// Where the GUI remembers its last settings and tool paths between runs
@@ -455,6 +458,7 @@ impl SageGui {
             explorer_loading: None,
             explorer_message: None,
             updates: update::Updates::load(),
+            fasta_download: Default::default(),
         };
         if let Some(state) = state_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -1194,6 +1198,15 @@ impl SageGui {
         // a new XNova version: asked once at start, after the user's yes
         self.updates.poll();
         self.updates.start(ctx);
+        // the FASTA fields' Download window: a finished download fills its field
+        if let Some((target, path)) = self.fasta_download.show(ctx) {
+            let path = path.display().to_string();
+            match target {
+                databases::Target::Fasta => self.s.fasta = path,
+                databases::Target::Database1 => self.s.database_1 = path,
+                databases::Target::Database2 => self.s.database_2 = path,
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             if let Some(job) = &self.job {
                 job.cancel();
@@ -1631,6 +1644,22 @@ fn tolerance(ui: &mut Ui, id: &str, t: &mut Tolerance) -> Response {
     r
 }
 
+/// A FASTA file's field: its path, Browse… and Download… (a proteome from
+/// UniProt, databases.rs); `download` is set when Download… is clicked
+fn fasta_field(ui: &mut Ui, value: &mut String, hint: &str, download: &mut bool) -> Response {
+    let pick = || rfd::FileDialog::new().add_filter("FASTA", &["fasta", "fa", "faa", "fas"]).add_filter("All files", &["*"]).pick_file();
+    let mut r = path_field(ui, value, hint, pick);
+    let d = ui.button("Download…").on_hover_text(
+        "Download an organism's proteome from UniProt into a FASTA file: reviewed (Swiss-Prot), isoforms, \
+         unreviewed (TrEMBL), and the iRT peptides and common contaminants if you like.",
+    );
+    if d.clicked() {
+        *download = true;
+    }
+    r |= d;
+    r
+}
+
 fn path_field(ui: &mut Ui, value: &mut String, hint: &str, pick: impl FnOnce() -> Option<PathBuf>) -> Response {
     let mut r = ui.add(TextEdit::singleline(value).hint_text(hint).desired_width(520.0));
     let browse = ui.button("Browse…");
@@ -1648,8 +1677,10 @@ fn path_field(ui: &mut Ui, value: &mut String, hint: &str, pick: impl FnOnce() -
 
 /// Files tab: two FASTA files for a crosslink search between them, e.g. two
 /// complexes. Crosslinks only between a Database 1 and a Database 2 protein;
-/// linear peptides in both, as one database.
-fn crosslink_databases(ui: &mut Ui, s: &mut Settings) {
+/// linear peptides in both, as one database. Returns the database whose
+/// Download… was clicked.
+fn crosslink_databases(ui: &mut Ui, s: &mut Settings) -> Option<databases::Target> {
+    let (mut d1, mut d2) = (false, false);
     let accent = theme::accent(ui);
     egui::Frame::group(ui.style())
         .stroke(egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.6)))
@@ -1672,24 +1703,18 @@ fn crosslink_databases(ui: &mut Ui, s: &mut Settings) {
                  and loop-links, are not searched. Linear peptides are searched in both, as one database. Setting \
                  either file replaces the FASTA file above.",
             );
-            let pick = || {
-                rfd::FileDialog::new()
-                    .add_filter("FASTA", &["fasta", "fa", "faa", "fas"])
-                    .add_filter("All files", &["*"])
-                    .pick_file()
-            };
             grid(ui, "crosslink_databases", |ui| {
                 row(
                     ui,
                     "Database 1",
                     "Proteins on one side of the crosslinks (e.g. complex 1). A protein in both files links to either side.",
-                    |ui| path_field(ui, &mut s.database_1, "C:\\db\\complex1.fasta", pick),
+                    |ui| fasta_field(ui, &mut s.database_1, "C:\\db\\complex1.fasta", &mut d1),
                 );
                 row(
                     ui,
                     "Database 2",
                     "Proteins on the other side of the crosslinks (e.g. complex 2).",
-                    |ui| path_field(ui, &mut s.database_2, "C:\\db\\complex2.fasta", pick),
+                    |ui| fasta_field(ui, &mut s.database_2, "C:\\db\\complex2.fasta", &mut d2),
                 );
             });
             if s.two_databases() {
@@ -1707,6 +1732,13 @@ fn crosslink_databases(ui: &mut Ui, s: &mut Settings) {
                 });
             }
         });
+    if d1 {
+        Some(databases::Target::Database1)
+    } else if d2 {
+        Some(databases::Target::Database2)
+    } else {
+        None
+    }
 }
 
 const SPECTRA_TIP: &str = "Mass spectrometry runs to search.\n\
@@ -1721,6 +1753,7 @@ impl SageGui {
         heading(ui, "Protein database");
         // Database 1 / 2 set: the FASTA file is not searched
         let two = self.s.two_databases();
+        let mut download = false;
         ui.add_enabled_ui(!two, |ui| {
             grid(ui, "fasta", |ui| {
                 row(
@@ -1728,23 +1761,22 @@ impl SageGui {
                     "FASTA file",
                     "Protein sequences to search against, e.g. C:\\db\\human_uniprot_2026.fasta.\n\
                      Use a database WITHOUT decoys: Sage generates reversed decoys itself \
-                     (Database tab > Generate decoys).",
-                    |ui| {
-                        path_field(ui, &mut self.s.fasta, "C:\\db\\proteome.fasta", || {
-                            rfd::FileDialog::new()
-                                .add_filter("FASTA", &["fasta", "fa", "faa", "fas"])
-                                .add_filter("All files", &["*"])
-                                .pick_file()
-                        })
-                    },
+                     (Database tab > Generate decoys).\n\
+                     Download… gets an organism's proteome from UniProt.",
+                    |ui| fasta_field(ui, &mut self.s.fasta, "C:\\db\\proteome.fasta", &mut download),
                 );
             });
         });
+        if download {
+            self.fasta_download.open(databases::Target::Fasta, &self.sage_exe, ui.ctx());
+        }
         if two {
             note(ui, "Not searched: Database 1 and Database 2 below replace the FASTA file. Clear both to use it.");
         }
         ui.add_space(6.0);
-        crosslink_databases(ui, &mut self.s);
+        if let Some(target) = crosslink_databases(ui, &mut self.s) {
+            self.fasta_download.open(target, &self.sage_exe, ui.ctx());
+        }
 
         heading(ui, "Spectrum files");
         ui.horizontal(|ui| {
@@ -5129,6 +5161,49 @@ mod screenshots {
                 harness.run_steps(6);
                 let theme = if dark { "dark" } else { "light" };
                 let path = out.join(format!("window_{name}_{theme}.png"));
+                harness.render().expect("render").save(&path).unwrap();
+                println!("{}", path.display());
+            }
+        }
+    }
+
+    /// The FASTA fields' Download window (UniProt's proteomes now, else the
+    /// cached ones): the organisms and options, then where the file goes, light
+    /// and dark: `SAGE_GUI_FIGURES=<folder> cargo test -p sage-gui fasta_download_previews -- --ignored`
+    #[test]
+    #[ignore]
+    fn fasta_download_previews() {
+        let out = std::path::PathBuf::from(std::env::var("SAGE_GUI_FIGURES").expect("set SAGE_GUI_FIGURES"));
+        std::fs::create_dir_all(&out).unwrap();
+        let catalog = databases::picture_catalog();
+        println!("release {:?}: {} proteomes", catalog.release, catalog.proteomes.len());
+        let options = databases::Options { reviewed: true, isoforms: false, trembl: false, irt: true, contaminants: true };
+        for dark in [false, true] {
+            for (save, sorted, name) in [(false, false, "choose"), (true, false, "save"), (false, true, "sorted")] {
+                let catalog = catalog.clone();
+                let mut app: Option<SageGui> = None;
+                let mut harness = Harness::builder()
+                    .with_size(egui::vec2(1100.0, 860.0))
+                    .with_pixels_per_point(1.25)
+                    .build(move |ctx| {
+                        let Some(app) = app.as_mut() else {
+                            theme::install(ctx, dark);
+                            let mut new = SageGui::new(ctx);
+                            new.dark = dark;
+                            theme::set_dark(ctx, dark);
+                            new.tab = Tab::Files;
+                            new.fit_step = FIT_STEPS;
+                            let upid = catalog.proteomes.first().map(|p| p.upid.clone()).unwrap_or_default();
+                            new.fasta_download.open_with(databases::Target::Fasta, "D:\\XNova-v2.8.2-windows-x64\\Databases", catalog.clone());
+                            new.fasta_download.preview(&upid, options, save, sorted);
+                            app = Some(new);
+                            return;
+                        };
+                        app.draw(ctx);
+                    });
+                harness.run_steps(6);
+                let theme = if dark { "dark" } else { "light" };
+                let path = out.join(format!("fasta_download_{name}_{theme}.png"));
                 harness.render().expect("render").save(&path).unwrap();
                 println!("{}", path.display());
             }
