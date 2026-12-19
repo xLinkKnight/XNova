@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v2.8.2] - 2026-12-18
 
 ### Added
 - **Spectra in the results explorer**: when XNova opens the explorer, a peptide's details (and a quantified peptide's) end with its PSMs in every run, and a crosslink's (and a residue pair's) with its CSMs (the same two peptides and link sites, either way round), best first, at any q-value, with each run's sample, scan, charge, retention time, mass error, score and q-value. **Best spectrum**, or a click on one, opens a spectrum window: the list beside the raw-data viewer's panels of the match (the annotated MS2 first, the precursor in its MS1 scan or frame with the isolation window, the chromatogram of its isotopes, and for timsTOF runs the mobilogram with its fitted peak), stepped with the arrow keys, saved as SVG, PDF or PNG, or opened in the whole raw-data viewer. Runs moved since the search are marked and can be located from the window. XNova reads the search's matches once, when the first list is asked for (PRIDE PXD014415: 660,445 PSMs in 2 s).
