@@ -145,19 +145,21 @@ function overlayOpened(reopen) {
   NAV.overlay = id;
   navPush(navState({ xnFrom: NAV.detail }));
 }
-/* closed by the user: a step back when the view was opened from the page */
+/* closed by the user: a step back when the view was opened from the page. Decided
+   once the code that closed it has run (this runs as a microtask): when that code
+   moved to another page, as "Show in the design" does, the new page keeps its step */
 function detailClosed() {
   if (NAV.restoring || !NAV.detail) return;
-  const st = history.state || {};
+  const st = history.state || {}, id = NAV.detail;
   NAV.detail = 0;
-  if (st.xnDetail && st.xnFrom === 0 && !st.xnOverlay && st.xnPage === pageOfHash()) history.back();
-  else navReplace({ ...st, xnDetail: 0 });
+  if (st.xnDetail === id && st.xnFrom === 0 && !st.xnOverlay && st.xnPage === pageOfHash()) history.back();
+  else navReplace({ ...st, ...navState({ xnFrom: st.xnFrom || 0 }) });
 }
 function overlayClosed() {
   if (NAV.restoring || !NAV.overlay) return;
-  const st = history.state || {};
+  const id = NAV.overlay;
   NAV.overlay = 0;
-  if (st.xnOverlay) history.back();
+  queueMicrotask(() => { const st = history.state || {}; if (st.xnOverlay === id) history.back(); else if (st.xnOverlay) navReplace({ ...st, xnOverlay: 0 }); });
 }
 /* a step retraced: its details view (or none), and the spectrum window open or not */
 function navRestore(st) {
